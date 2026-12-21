@@ -1173,21 +1173,7 @@ const SGOV_EVENT_TYPES=[
   {value:'sell',label:'卖出 SGOV'},
   {value:'assignment',label:'卖出补接货'},
 ];
-const DEFAULT_SGOV_MONTHLY=[
-  {month:'2026-03',shares:0,grossDividend:0,annualIncome:0,referencePrice:DEFAULT_SGOV_UNIT_PRICE,source:'statement'},
-  {month:'2026-04',shares:145,grossDividend:0,annualIncome:509.28,referencePrice:100.67,source:'statement'},
-  {month:'2026-05',shares:292,grossDividend:43.20,annualIncome:1043.91,referencePrice:100.67,source:'statement'},
-  {month:'2026-06',shares:701,grossDividend:87.45,annualIncome:2519.33,referencePrice:100.67,source:'statement'},
-  {month:'2026-07',shares:701,grossDividend:207.33,annualIncome:2711.26,referencePrice:100.71,source:'statement'},
-  {month:'2026-08',shares:'',grossDividend:'',annualIncome:'',referencePrice:100.71,source:'manual'},
-];
-const sgovMonthlyRecords=(value)=>{
-  const rows=Array.isArray(value?.monthlyRecords)&&value.monthlyRecords.length?value.monthlyRecords:DEFAULT_SGOV_MONTHLY;
-  return rows.map(row=>{
-    const preset=DEFAULT_SGOV_MONTHLY.find(item=>item.month===row?.month);
-    return preset?{...preset,...row,annualIncome:row?.annualIncome??preset.annualIncome}:row;
-  });
-};
+const sgovMonthlyRecords=(value)=>Array.isArray(value?.monthlyRecords)?value.monthlyRecords:[];
 const sgovEvents=(value)=>Array.isArray(value?.events)?value.events:[];
 const sgovCurrentPrice=(value)=>{
   const s=value||{};
@@ -1195,9 +1181,10 @@ const sgovCurrentPrice=(value)=>{
 };
 const sgovCurrentShares=(value)=>{
   const s=value||{};
-  const explicit=Number(s.shares);
-  const baseShares=Number.isFinite(explicit)&&explicit>=0?explicit:null;
-  const latest=[...sgovMonthlyRecords(s)].filter(row=>/^\d{4}-\d{2}$/.test(String(row?.month||''))&&Number(row?.shares)>0)
+  const hasExplicit=s.shares!==''&&s.shares!==null&&s.shares!==undefined&&Number.isFinite(Number(s.shares))&&Number(s.shares)>=0;
+  const baseShares=hasExplicit?Number(s.shares):null;
+  const latest=[...sgovMonthlyRecords(s)]
+    .filter(row=>/^\d{4}-\d{2}$/.test(String(row?.month||''))&&row?.shares!==''&&row?.shares!=null&&Number.isFinite(Number(row.shares))&&Number(row.shares)>=0)
     .sort((a,b)=>String(a.month).localeCompare(String(b.month))).pop();
   const baseline=baseShares??(latest?Math.max(0,Number(latest.shares)||0):0);
   const eventDelta=sgovUnappliedEventDelta(s);
@@ -1298,7 +1285,7 @@ function calcSgovMonthly(sgov){
   const netAnnualIncome=latestIncomeRow?.netAnnualIncome||0;
   const annual=annualBasisValue>0?netAnnualIncome/annualBasisValue*100:null;
   const annualGross=annualBasisValue>0?grossAnnualIncome/annualBasisValue*100:null;
-  const currentRecord=[...rows].filter(row=>row.month<=today().slice(0,7)&&row.shares>0).sort((a,b)=>a.month.localeCompare(b.month)).pop();
+  const currentRecord=[...rows].filter(row=>row.month<=today().slice(0,7)&&row?.shares!==''&&row?.shares!=null&&Number.isFinite(Number(row.shares))).sort((a,b)=>a.month.localeCompare(b.month)).pop();
   return{
     rows,
     taxRate,
@@ -1314,9 +1301,9 @@ function calcSgovMonthly(sgov){
     netAnnualIncome,
     annualBasisValue,
     annualBasisMonth:latestIncomeRow?.month||null,
-    currentShares:fallbackShares||(currentRecord?.shares||0),
+    currentShares:fallbackShares,
     currentPrice:fallbackPrice,
-    currentMarketValue:fallbackShares>0&&fallbackPrice>0?fallbackShares*fallbackPrice:null,
+    currentMarketValue:fallbackShares>0&&fallbackPrice>0?fallbackShares*fallbackPrice:0,
     events,
     referencePrice:fallbackPrice,
   };
@@ -2824,7 +2811,7 @@ function SgovMonthlyPanel({sgov,onUpdate,totalMarginUsed,showToast}){
   const stats=calcSgovMonthly({...s,monthlyRecords:records});
   const currentPrice=stats.currentPrice;
   const currentShares=stats.currentShares;
-  const currentMarketValue=currentShares>0&&currentPrice>0?currentShares*currentPrice:null;
+  const currentMarketValue=currentShares>0&&currentPrice>0?currentShares*currentPrice:0;
   const [detailsOpen,setDetailsOpen]=useState(false);
   const [eventsOpen,setEventsOpen]=useState(false);
   const [refreshingPrice,setRefreshingPrice]=useState(false);
