@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { QQQ_STRATEGY_DATA } from './qqqStrategyData';
 import { isSchwabStatementJson, reconcileSchwabTransactions } from './schwabReconcile';
 
@@ -2859,8 +2859,8 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     </button>
   );
 
-  const chipBtn=(activeChip,onClick,label)=>(
-    <button onClick={onClick} style={{padding:'5px 12px',borderRadius:20,fontSize:12,fontWeight:activeChip?600:500,cursor:'pointer',
+  const chipBtn=(activeChip,onClick,label,key)=>(
+    <button key={key} onClick={onClick} style={{padding:'5px 12px',borderRadius:20,fontSize:12,fontWeight:activeChip?600:500,cursor:'pointer',
       background:activeChip?ACC.amberSoft:V('surface'),color:activeChip?ACC.amber:V('dim'),
       border:`1px solid ${activeChip?ACC.amber+'55':V('line')}`}}>{label}</button>
   );
@@ -3050,7 +3050,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
               <div style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
                 {portfolioCtx.corePool.map(t=>{
                   const held=portfolioCtx.heldMap.get(t);
-                  return chipBtn(chainTicker===t,()=>loadSingleChain(t,chainMode),`${t}${held?` (${held.shares}股)`:''}`);
+                  return chipBtn(chainTicker===t,()=>loadSingleChain(t,chainMode),`${t}${held?` (${held.shares}股)`:''}`,t);
                 })}
               </div>
               <div style={{display:'flex',gap:6,alignItems:'center'}}>
@@ -3089,7 +3089,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
                 <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
                   {chainData.expiries.map(exp=>{
                     const dte=chainData.rows.find(x=>x.expiry===exp)?.dte;
-                    return chipBtn(chainExp===exp,()=>setChainExp(exp),`${exp} (${dte}d)`);
+                    return chipBtn(chainExp===exp,()=>setChainExp(exp),`${exp} (${dte}d)`,exp);
                   })}
                 </div>
                 <div style={{display:'flex',gap:6}}>
