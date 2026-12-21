@@ -509,3 +509,10 @@ export function buildShortPutPayoff(spot, strike, premium, multiplier = 100) {
   const legs = [{ kind: 'option', type: 'P', side: 'short', strike, price: premium }];
   return buildPayoffSeries(legs, spot, [be], multiplier);
 }
+
+export function buildLongCallPayoff(spot, strike, premium, multiplier = 100) {
+  if (!(spot > 0 && strike > 0 && premium > 0)) return null;
+  const be = strike + premium;
+  const legs = [{ kind: 'option', type: 'C', side: 'long', strike, price: premium }];
+  return buildPayoffSeries(legs, spot, [be, spot * 1.25], multiplier);
+}

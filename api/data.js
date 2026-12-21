@@ -3071,7 +3071,8 @@ async function persistCnOptionSnapshot(snapshot, cacheKey, options = {}) {
 }
 
 async function runCnOptionEodSync(symbol) {
-  const configuredMonths = fallbackOptionMonths();
+  const normSymbol = String(symbol || '').toUpperCase();
+  const configuredMonths = normSymbol === 'MO' ? fallbackCffexOptionMonths() : fallbackOptionMonths();
   const months = process.env.CN_OPTION_EOD_ALL_MONTHS === '1'
     ? configuredMonths
     : configuredMonths.slice(0, 2);
@@ -3081,15 +3082,15 @@ async function runCnOptionEodSync(symbol) {
   for (const month of months) {
     try {
       // 收盘任务不请求腾讯盘中价，保证 ETF、期权链和 Greeks 使用同一交易日口径。
-      const payload = await fetchCnOptionChain(symbol, month, true, false, { persist: false });
+      const payload = await fetchCnOptionChain(normSymbol, month, true, false, { persist: false });
       const saved = await persistCnOptionSnapshot({
         ...payload,
         snapshotMode: 'eod',
         fetchedAt: new Date().toISOString(),
-      }, `${symbol}-${month}-official`);
-      results.push({ symbol, month, dataDate: saved.dataDate, contracts: payload.contracts?.length || 0 });
+      }, `${normSymbol}-${month}-official`);
+      results.push({ symbol: normSymbol, month, dataDate: saved.dataDate, contracts: payload.contracts?.length || 0 });
     } catch (error) {
-      errors.push({ symbol, month, error: error.message });
+      errors.push({ symbol: normSymbol, month, error: error.message });
     }
   }
   return {
@@ -3104,7 +3105,8 @@ async function runCnOptionEodSync(symbol) {
 }
 
 async function runCnOptionPrecloseSync(symbol) {
-  const months = fallbackOptionMonths().slice(0, 2);
+  const normSymbol = String(symbol || '').toUpperCase();
+  const months = (normSymbol === 'MO' ? fallbackCffexOptionMonths() : fallbackOptionMonths()).slice(0, 2);
   const startedAt = new Date().toISOString();
   const results = [];
   const errors = [];
@@ -3169,9 +3171,9 @@ module.exports = async function handler(req, res) {
       return res.status(401).json({ error: 'Cron secret 不正确' });
     }
     const cronUrl = new URL(reqUrl, 'http://localhost');
-    const symbol = cronUrl.searchParams.get('symbol')
+    const symbol = (cronUrl.searchParams.get('symbol')
       || cronUrl.searchParams.get('cronSymbol')
-      || (reqUrl.includes('588000') ? '588000' : reqUrl.includes('159922') ? '159922' : '510500');
+      || (reqUrl.toUpperCase().includes('-MO') ? 'MO' : reqUrl.includes('588000') ? '588000' : reqUrl.includes('159922') ? '159922' : '510500')).toUpperCase();
     try {
       const result = reqUrl.includes('preclose') || cronUrl.searchParams.get('cronMode') === 'preclose'
         ? await runCnOptionPrecloseSync(symbol)

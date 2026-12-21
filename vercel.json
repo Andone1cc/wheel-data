@@ -28,6 +28,10 @@
       "schedule": "15 8 * * 1-5"
     },
     {
+      "path": "/api/cron/cn-options-MO",
+      "schedule": "25 8 * * 1-5"
+    },
+    {
       "path": "/api/cron/qqq-strategy",
       "schedule": "15 12 * * 1-5"
     }
@@ -40,6 +44,7 @@
     { "source": "/api/cron/cn-options-510500", "destination": "/api/data?cronSymbol=510500" },
     { "source": "/api/cron/cn-options-159922", "destination": "/api/data?cronSymbol=159922" },
     { "source": "/api/cron/cn-options-588000", "destination": "/api/data?cronSymbol=588000" },
+    { "source": "/api/cron/cn-options-MO",     "destination": "/api/data?cronSymbol=MO" },
     { "source": "/api/cron/qqq-strategy", "destination": "/api/data?cronQqqStrategy=1" },
     { "source": "/api/qqq-strategy/refresh", "destination": "/api/data?manualQqqStrategy=1" },
     { "source": "/api/qqq-strategy", "destination": "/api/data" },
