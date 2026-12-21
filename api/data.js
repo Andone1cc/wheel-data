@@ -2646,6 +2646,12 @@ async function fetchSseOfficialChain(config, month, months) {
   };
 }
 
+function withUpstreamErrors(errors, fallbackMessage) {
+  const error = errors[errors.length - 1] || new Error(fallbackMessage);
+  error.upstreamErrors = errors.map((err) => String(err?.message || err).slice(0, 160));
+  return error;
+}
+
 async function fetchSseChain(config, requestedMonth, realtime = true) {
   const months = await getSseMonths();
   const requested = /^\d{6}$/.test(String(requestedMonth || '')) ? String(requestedMonth) : '';
@@ -2657,11 +2663,11 @@ async function fetchSseChain(config, requestedMonth, realtime = true) {
   const loaders = realtime
     ? [() => fetchSinaOptionChain(config, month, months), () => fetchSseOfficialChain(config, month, months)]
     : [() => fetchSseOfficialChain(config, month, months), () => fetchSinaOptionChain(config, month, months)];
-  let lastError;
+  const errors = [];
   for (const loader of loaders) {
-    try { return await loader(); } catch (err) { lastError = err; }
+    try { return await loader(); } catch (err) { errors.push(err); }
   }
-  throw lastError || new Error(`${config.symbol} 上交所期权链拉取失败`);
+  throw withUpstreamErrors(errors, `${config.symbol} 上交所期权链拉取失败`);
 }
 
 async function fetchSzseChain(config, requestedMonth, realtime = false) {
@@ -2675,11 +2681,11 @@ async function fetchSzseChain(config, requestedMonth, realtime = false) {
   const loaders = realtime
     ? [() => fetchSinaOptionChain(config, month, months), () => fetchSzseOfficialCloseChain(config, month, months, realtime)]
     : [() => fetchSzseOfficialCloseChain(config, month, months, realtime), () => fetchSinaOptionChain(config, month, months)];
-  let lastError;
+  const errors = [];
   for (const loader of loaders) {
-    try { return await loader(); } catch (err) { lastError = err; }
+    try { return await loader(); } catch (err) { errors.push(err); }
   }
-  throw lastError || new Error(`${config.symbol} 深交所期权链拉取失败`);
+  throw withUpstreamErrors(errors, `${config.symbol} 深交所期权链拉取失败`);
 }
 
 async function fetchCnOptionChain(symbol, month, force = false, realtime = false, options = {}) {
@@ -2767,6 +2773,7 @@ async function fetchCnOptionChain(symbol, month, force = false, realtime = false
         freshness: 'stale',
         cacheScope: cached ? 'memory' : 'shared',
         staleReason: isSzseClose ? 'official-close-lag' : 'upstream-unavailable',
+        upstreamErrors: error?.upstreamErrors || [String(error?.message || error).slice(0, 160)],
         warning: isSzseClose
           ? `深交所期权链为日终口径，最新官方发布日为 ${snapshotTime}；当前为云端保存的官方快照。`
           : `实时行情源暂时不可用，已返回云端最近快照（${snapshotTime}）。`,
@@ -3540,7 +3547,7 @@ module.exports = async function handler(req, res) {
         : 'public, s-maxage=30, stale-while-revalidate=300');
       return res.status(200).json(data);
     } catch (e) {
-      return res.status(502).json({ error: 'A 股期权行情拉取失败', detail: e.message });
+      return res.status(502).json({ error: 'A 股期权行情拉取失败', detail: e.message, upstreamErrors: e.upstreamErrors });
     }
   }
 
