@@ -894,6 +894,116 @@ async function fetchNasdaqOptionChainAsCboe(ticker) {
   };
 }
 
+async function fetchOptionChartsOptionChain(ticker) {
+  const upperTicker = String(ticker || '').trim().toUpperCase();
+  const baseHeaders = {
+    'User-Agent': BROWSER_USER_AGENT,
+    Accept: 'text/html,application/xhtml+xml,*/*',
+    Referer: `https://optioncharts.io/options/${encodeURIComponent(upperTicker)}/option-chain`,
+  };
+  const [shellHtml, infoHtml, priceHtml] = await Promise.all([
+    fetchText(`https://optioncharts.io/async/option_chain?ticker=${encodeURIComponent(upperTicker)}&chart_page=shell`, {
+      headers: baseHeaders,
+      timeoutMs: 4500,
+      attempts: 1,
+    }),
+    fetchText(`https://optioncharts.io/async/options_ticker_info?ticker=${encodeURIComponent(upperTicker)}&chart_page=shell`, {
+      headers: baseHeaders,
+      timeoutMs: 3500,
+      attempts: 1,
+    }).catch(() => ''),
+    fetchText(`https://optioncharts.io/async/stock_price_widget?ticker=${encodeURIComponent(upperTicker)}`, {
+      headers: baseHeaders,
+      timeoutMs: 3500,
+      attempts: 1,
+    }).catch(() => ''),
+  ]);
+
+  const expTokens = [...new Set(String(shellHtml || '').match(/20\d{2}-\d{2}-\d{2}:[a-z]/g) || [])];
+  if (!expTokens.length) throw new Error(`OptionCharts ${upperTicker} 无可用到期日`);
+
+  const pricePlain = String(priceHtml || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  let currentPrice = marketNumber(pricePlain.match(/\b([0-9][0-9,]*\.\d+)\s*USD\b/i)?.[1]);
+  const quoteTime = pricePlain.match(/At close:\s*([^()]+?)(?:\s*\(\(\)|$)/i)?.[1]?.trim() || null;
+  if (!(currentPrice > 0)) {
+    const q = await fetchTencentQuote(`us${upperTicker}`, { symbol: upperTicker, currency: 'USD', timeoutMs: 2200 }).catch(() => null);
+    currentPrice = q?.price || null;
+  }
+
+  const infoPlain = String(infoHtml || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  const iv30 = finiteNumber(infoPlain.match(/30-day implied volatility of\s*([\d.]+)%/i)?.[1]);
+  const rangeMatch = infoPlain.match(/ranged from\s*([\d.]+)%\s*on[^%]+to\s*([\d.]+)%/i);
+  const iv30Low = finiteNumber(rangeMatch?.[1]);
+  const iv30High = finiteNumber(rangeMatch?.[2]);
+
+  // 并行拉取最近 8 个到期日（覆盖近月周度 + 月度 + 季月合约，总耗时约 200-400ms）
+  const selectedExps = expTokens.slice(0, 8);
+  const pageResults = await Promise.allSettled(selectedExps.map((expToken) => fetchText(
+    `https://optioncharts.io/async/option_chain?ticker=${encodeURIComponent(upperTicker)}&expiration_dates=${encodeURIComponent(expToken)}&view=list&columns=last%2Cbid%2Cask%2Cvolume%2Coi%2Civ%2Cdelta`,
+    { headers: baseHeaders, timeoutMs: 4500, attempts: 1 },
+  )));
+
+  const parsePercent = (raw) => {
+    const num = marketNumber(String(raw || '').replace(/%/g, ''));
+    return num != null ? Number((num / 100).toFixed(4)) : null;
+  };
+  const byOcc = new Map();
+  for (const result of pageResults) {
+    if (result.status !== 'fulfilled' || !result.value) continue;
+    const html = result.value;
+    const trMatches = html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi);
+    for (const match of trMatches) {
+      const tr = match[1];
+      const occ = /\/option\/contract\/([A-Z0-9]+)/.exec(tr)?.[1];
+      if (!occ || !/(\d{6})([CP])(\d{8})$/.test(occ)) continue;
+      const cells = [...tr.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)]
+        .map((c) => c[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      // 列顺序：Strike | Last | Bid | Ask | Volume | OI | IV | Delta
+      if (cells.length < 8) continue;
+      const last = marketNumber(cells[1]) ?? 0;
+      const bid = marketNumber(cells[2]) ?? 0;
+      const ask = marketNumber(cells[3]) ?? 0;
+      const volume = marketNumber(cells[4]) ?? 0;
+      const oi = marketNumber(cells[5]) ?? 0;
+      if (!(bid > 0 || ask > 0 || last > 0 || oi > 0)) continue;
+      const iv = parsePercent(cells[6]);
+      const delta = marketNumber(cells[7]);
+      byOcc.set(occ, {
+        option: occ,
+        bid,
+        ask,
+        last_trade_price: last,
+        volume,
+        open_interest: oi,
+        iv,
+        delta: delta != null ? Number(delta.toFixed(4)) : null,
+      });
+    }
+  }
+  const options = [...byOcc.values()];
+  if (!options.length) throw new Error(`OptionCharts ${upperTicker} 期权链解析为空`);
+
+  return {
+    data: {
+      current_price: currentPrice,
+      close: currentPrice,
+      quote_time: quoteTime,
+      iv30,
+      iv30_one_year_high: iv30High,
+      iv30_one_year_low: iv30Low,
+      options,
+    },
+    symbol: upperTicker,
+    assetType: 'option-chain',
+    currency: 'USD',
+    source: 'OptionCharts',
+    quoteTime,
+    receivedAt: new Date().toISOString(),
+    freshness: 'delayed',
+    stale: false,
+  };
+}
+
 async function fetchExchangeRateQuote(ticker) {
   const match = /^([A-Z]{3})([A-Z]{3})=X$/.exec(String(ticker || '').toUpperCase());
   if (!match) return null;
@@ -913,7 +1023,7 @@ async function fetchExchangeRateQuote(ticker) {
 }
 
 // “压舱石”监控数据：930955 的 PE / 股息率优先取中证指数官方数据文件，
-// 10 年期国债优先取新浪公开 CN10YT 行情，东方财富只作为 PB 的补充源。
+// 10 年期国债并行取新浪 CN10YT 与东方财富中债收益率曲线（RPTA_WEB_TREASURYYIELD），ETF.run 补充 PB。
 function anchorScaled(value, threshold = 20) {
   const n = finiteNumber(value);
   if (!(n > 0)) return null;
@@ -926,7 +1036,7 @@ async function fetchSinaAnchorBondYield() {
       'User-Agent': BROWSER_USER_AGENT,
       Referer: 'https://stock.finance.sina.com.cn/forex/globalbd/cn10yt.html',
     },
-    timeoutMs: 5000,
+    timeoutMs: 2200,
     attempts: 1,
   });
   const match = /globalbd_cn10yt="([^"]*)"/.exec(raw);
@@ -937,6 +1047,31 @@ async function fetchSinaAnchorBondYield() {
     value,
     quoteTime: fields[12] && fields[13] ? `${fields[12]}T${fields[13]}+08:00` : null,
     source: 'Sina CN10YT',
+  };
+}
+
+async function fetchEastmoneyAnchorBondYield() {
+  const payload = await fetchJson(
+    'https://datacenter.eastmoney.com/api/data/get?type=RPTA_WEB_TREASURYYIELD&sty=ALL&p=1&ps=5&st=SOLAR_DATE&sr=-1',
+    {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'application/json, text/plain, */*',
+        Referer: 'https://data.eastmoney.com/',
+      },
+      timeoutMs: 3500,
+      attempts: 1,
+    },
+  );
+  const rows = Array.isArray(payload?.result?.data) ? payload.result.data : [];
+  const latest = rows.find((row) => finiteNumber(row?.EMM00166466) > 0);
+  const value = finiteNumber(latest?.EMM00166466);
+  if (!(value > 0)) throw new Error('东财中债 10Y 收益率为空');
+  const dateStr = String(latest?.SOLAR_DATE || '').slice(0, 10);
+  return {
+    value: Number(value.toFixed(4)),
+    quoteTime: /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : null,
+    source: 'ChinaBond 10Y (Eastmoney)',
   };
 }
 
@@ -1144,10 +1279,14 @@ async function fetchAnchorMetrics() {
     'https://push2.eastmoney.com/api/qt/stock/get?secid=2.930955&fields=f58,f43,f57,f162,f164,f167,f173,f124',
     { headers, timeoutMs: 1800, attempts: 1 },
   ).catch(() => null);
-  const bondRequest = fetchSinaAnchorBondYield().catch(() => null);
+  const sinaBondRequest = fetchSinaAnchorBondYield().catch(() => null);
+  const emBondRequest = fetchEastmoneyAnchorBondYield().catch(() => null);
   const csIndexRequest = fetchCsIndexAnchorValuation().catch(() => null);
   const pbRequest = fetchEtfRunAnchorPb().catch(() => null);
-  const [indexPayload, bondPayload, csIndex, pbPayload] = await Promise.all([indexRequest, bondRequest, csIndexRequest, pbRequest]);
+  const [indexPayload, sinaBondPayload, emBondPayload, csIndex, pbPayload] = await Promise.all([
+    indexRequest, sinaBondRequest, emBondRequest, csIndexRequest, pbRequest,
+  ]);
+  const bondPayload = sinaBondPayload?.value > 0 ? sinaBondPayload : (emBondPayload?.value > 0 ? emBondPayload : null);
   const index = indexPayload?.data || {};
   const indexPE = csIndex?.indexPE ?? anchorScaled(index.f164 ?? index.f162) ?? pbPayload?.pe ?? null;
   const indexPB = anchorScaled(index.f167, 5) ?? pbPayload?.value ?? null;
@@ -2874,7 +3013,7 @@ module.exports = async function handler(req, res) {
   }
 
   // ══════════════════════════════════════════════════
-  // CBOE 期权链代理（CBOE 被 WAF 拦截时自动回退 Nasdaq 期权链 + 本地 BS Greeks）
+  // CBOE 期权链代理（CBOE 被 WAF 拦截时并行回退 OptionCharts.io 与 Nasdaq 期权链）
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/cboe/')) {
     let ticker = '';
@@ -2890,7 +3029,7 @@ module.exports = async function handler(req, res) {
     try {
       const data = await fetchJson(
         `https://cdn.cboe.com/api/global/delayed_quotes/options/${encodeURIComponent(ticker)}.json`,
-        { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 4500, attempts: 1 }
+        { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 2500, attempts: 1 }
       );
       const quote = data?.data || {};
       if (!Array.isArray(quote.options) || !quote.options.length) {
@@ -2914,13 +3053,19 @@ module.exports = async function handler(req, res) {
       cboeError = e;
     }
     try {
-      const fallbackPayload = await fetchNasdaqOptionChainAsCboe(ticker);
+      const fallbackPayload = await Promise.any([
+        fetchOptionChartsOptionChain(ticker),
+        fetchNasdaqOptionChainAsCboe(ticker),
+      ]);
       res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
       return res.status(200).json(fallbackPayload);
     } catch (fallbackErr) {
+      const details = Array.isArray(fallbackErr?.errors)
+        ? fallbackErr.errors.map((err) => err?.message || String(err)).join(' | ')
+        : (fallbackErr?.message || String(fallbackErr));
       return res.status(502).json({
         error: 'CBOE failed',
-        detail: `${cboeError?.message || 'CBOE unavailable'} | Nasdaq fallback: ${fallbackErr.message}`,
+        detail: `${cboeError?.message || 'CBOE unavailable'} | Fallback: ${details}`,
       });
     }
   }
@@ -3078,21 +3223,26 @@ module.exports = async function handler(req, res) {
       } else if (isOcc) {
         selected = await fetchYahooQuote(4000);
       } else {
-        const [cboeQuote, yahooQuote, tencentQuote, sinaQuote] = await Promise.all([
-          fetchCboeStockQuote(upperTicker).catch(() => null),
-          fetchYahooQuote(2500),
+        // 美股先并行查腾讯/新浪（Vercel hkg1 约 200-350ms 稳定返回），仅在双源缺失时回退 CBOE/Yahoo，避免被 Yahoo 限流拖慢 2.5s。
+        const [tencentQuote, sinaQuote] = await Promise.all([
           tencentSymbol
             ? fetchTencentQuote(tencentSymbol, {
               symbol: ticker,
               currency: 'USD',
-              timeoutMs: 2500,
+              timeoutMs: 2200,
               attempts: 1,
             }).catch(() => null)
             : Promise.resolve(null),
           fetchSinaUsStockQuote(upperTicker).catch(() => null),
         ]);
-        // 美股优先 CBOE / Yahoo，被限流时平滑回退腾讯 / 新浪。
-        selected = [cboeQuote, yahooQuote, tencentQuote, sinaQuote].find((q) => q?.price > 0 || q?.name) || null;
+        selected = [tencentQuote, sinaQuote].find((q) => q?.price > 0) || null;
+        if (!selected) {
+          const [cboeQuote, yahooQuote] = await Promise.all([
+            fetchCboeStockQuote(upperTicker).catch(() => null),
+            fetchYahooQuote(2500),
+          ]);
+          selected = [cboeQuote, yahooQuote, tencentQuote, sinaQuote].find((q) => q?.price > 0 || q?.name) || null;
+        }
       }
 
       const price = selected?.price ?? null;
