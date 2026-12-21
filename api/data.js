@@ -3910,6 +3910,174 @@ module.exports = async function handler(req, res) {
   }
 
   // ══════════════════════════════════════════════════
+  // 虚拟币 & 贵金属永续合约 K 线（4H / 1H / 15m / 5m，公开只读）
+  // /api/crypto-klines?symbol=ETH&intervals=4h,1h,15m,5m&limit=260
+  // ══════════════════════════════════════════════════
+  if (reqUrl.startsWith('/api/crypto-klines')) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    const url = new URL(reqUrl, 'http://localhost');
+    const rawSym = String(url.searchParams.get('symbol') || 'ETH').trim().toUpperCase();
+    const sym = rawSym.replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '') || 'ETH';
+    const limit = Math.min(300, Math.max(60, Number(url.searchParams.get('limit')) || 260));
+    const force = url.searchParams.get('refresh') === '1';
+    const allowed = new Set(['4h', '1h', '15m', '5m']);
+    const rawIntervals = url.searchParams.get('intervals') || url.searchParams.get('interval') || '4h,1h,15m';
+    const intervals = [...new Set(rawIntervals.split(',').map((s) => s.trim().toLowerCase()).filter((s) => allowed.has(s)))];
+    if (!intervals.length) intervals.push('4h', '1h', '15m');
+
+    const okxBarMap = { '4h': '4H', '1h': '1H', '15m': '15m', '5m': '5m' };
+    const msPerBar = { '4h': 4 * 3600000, '1h': 3600000, '15m': 900000, '5m': 300000 };
+    const ttlMap = { '4h': 60000, '1h': 45000, '15m': 20000, '5m': 15000 };
+
+    if (!globalThis.__cryptoKlineCache) globalThis.__cryptoKlineCache = new Map();
+    const cache = globalThis.__cryptoKlineCache;
+
+    const parseOkx = (rows) => (rows || [])
+      .map((r) => ({
+        time: Math.floor(Number(r[0]) / 1000),
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volume: Number(r[5]) || 0,
+      }))
+      .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+      .sort((a, b) => a.time - b.time);
+
+    const fetchSingleInterval = async (iv) => {
+      const ck = `${sym}:${iv}:${limit}`;
+      const hit = cache.get(ck);
+      if (!force && hit && Date.now() - hit.ts < (ttlMap[iv] || 30000)) {
+        return { ...hit.val, cached: true };
+      }
+      const errs = [];
+      // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖)
+      for (const suffix of ['-USDT-SWAP', '-USDT']) {
+        try {
+          const instId = `${sym}${suffix}`;
+          const r = await fetch(
+            `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${limit}`,
+            { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
+          );
+          if (r.ok) {
+            const j = await r.json();
+            if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
+              const candles = parseOkx(j.data);
+              const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
+              cache.set(ck, { ts: Date.now(), val });
+              return { ...val, cached: false };
+            }
+          }
+        } catch (e) { errs.push(`OKX${suffix}: ${e.message}`); }
+      }
+      // 2. Hyperliquid Perp API
+      try {
+        const endTime = Date.now();
+        const startTime = endTime - (msPerBar[iv] * (limit + 5));
+        const r = await fetch('https://api.hyperliquid.xyz/info', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_USER_AGENT },
+          body: JSON.stringify({ type: 'candleSnapshot', req: { coin: sym, interval: iv, startTime, endTime } }),
+          signal: AbortSignal.timeout(5500),
+        });
+        if (r.ok) {
+          const arr = await r.json();
+          if (Array.isArray(arr) && arr.length >= 20) {
+            const candles = arr
+              .map((c) => ({
+                time: Math.floor(Number(c.t) / 1000),
+                open: Number(c.o),
+                high: Number(c.h),
+                low: Number(c.l),
+                close: Number(c.c),
+                volume: Number(c.v) || 0,
+              }))
+              .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+              .sort((a, b) => a.time - b.time)
+              .slice(-limit);
+            const val = { interval: iv, candles, source: `Hyperliquid (${sym})` };
+            cache.set(ck, { ts: Date.now(), val });
+            return { ...val, cached: false };
+          }
+        }
+      } catch (e) { errs.push(`HL: ${e.message}`); }
+      // 3. Binance Vision Spot fallback
+      try {
+        const r = await fetch(
+          `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(sym + 'USDT')}&interval=${iv}&limit=${limit}`,
+          { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
+        );
+        if (r.ok) {
+          const arr = await r.json();
+          if (Array.isArray(arr) && arr.length >= 20) {
+            const candles = arr
+              .map((k) => ({
+                time: Math.floor(Number(k[0]) / 1000),
+                open: Number(k[1]),
+                high: Number(k[2]),
+                low: Number(k[3]),
+                close: Number(k[4]),
+                volume: Number(k[5]) || 0,
+              }))
+              .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+              .sort((a, b) => a.time - b.time);
+            const val = { interval: iv, candles, source: `Binance (${sym}USDT)` };
+            cache.set(ck, { ts: Date.now(), val });
+            return { ...val, cached: false };
+          }
+        }
+      } catch (e) { errs.push(`Binance: ${e.message}`); }
+
+      if (hit?.val) return { ...hit.val, cached: true, stale: true };
+      throw new Error(`未获取到 ${sym} ${iv} K 线（${errs.slice(0, 2).join('; ')}）`);
+    };
+
+    try {
+      const settled = await Promise.allSettled(intervals.map((iv) => fetchSingleInterval(iv)));
+      const timeframes = {};
+      const errors = {};
+      let primarySource = '';
+      settled.forEach((r, idx) => {
+        const iv = intervals[idx];
+        if (r.status === 'fulfilled') {
+          timeframes[iv] = r.value.candles;
+          if (!primarySource) primarySource = r.value.source;
+        } else {
+          errors[iv] = r.reason?.message || '拉取失败';
+        }
+      });
+      if (!Object.keys(timeframes).length) {
+        return res.status(502).json({ error: `未获取到 ${sym} 行情数据`, symbol: sym, errors });
+      }
+      const refBars = timeframes['1h'] || timeframes['15m'] || timeframes['4h'] || timeframes['5m'] || [];
+      const latest = refBars[refBars.length - 1] || null;
+      const price = latest?.close ?? null;
+      let change24hPct = null;
+      if (timeframes['1h']?.length >= 25) {
+        const b = timeframes['1h'];
+        const prev = b[b.length - 25].close;
+        if (prev > 0 && price > 0) change24hPct = ((price - prev) / prev) * 100;
+      } else if (timeframes['4h']?.length >= 7) {
+        const b = timeframes['4h'];
+        const prev = b[b.length - 7].close;
+        if (prev > 0 && price > 0) change24hPct = ((price - prev) / prev) * 100;
+      }
+      res.setHeader('Cache-Control', force ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=60');
+      return res.status(200).json({
+        symbol: sym,
+        price,
+        change24hPct,
+        source: primarySource,
+        timeframes,
+        errors: Object.keys(errors).length ? errors : undefined,
+        fetchedAt: new Date().toISOString(),
+      });
+    } catch (e) {
+      return res.status(502).json({ error: '虚拟币 K 线拉取失败', detail: e.message });
+    }
+  }
+
+  // ══════════════════════════════════════════════════
   // 云端数据同步（需密码）
   // ══════════════════════════════════════════════════
   if (!requirePassword('密码错误')) return;

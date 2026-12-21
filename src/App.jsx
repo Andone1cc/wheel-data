@@ -8,6 +8,7 @@ import {
   buildShortPutPayoff,
   buildTickerStrategies,
 } from './usOptionStrategies';
+const CryptoKlinePanel = React.lazy(() => import('./CryptoKlinePanel'));
 
 
 const ACC={
@@ -7715,7 +7716,7 @@ function App(){
             <span className="tab-label tab-label-full">压舱石</span><span className="tab-label tab-label-short">压舱</span>
           </button>
           <div className="sidebar-sep"/>
-          <div className="sidebar-section">期权链</div>
+          <div className="sidebar-section">行情 · 期权</div>
           <button className={`tab-btn${tab==='usoptions'?' active':''}`} onClick={()=>selectTab('usoptions')}>
             <span className="tab-dot" style={{background:ACC.teal}}/>
             <span className="tab-label tab-label-full">美股期权链</span><span className="tab-label tab-label-short">美期权</span>
@@ -7725,6 +7726,11 @@ function App(){
             <span className="tab-dot" style={{background:ACC.amber}}/>
             <span className="tab-label tab-label-full">A 股期权链</span><span className="tab-label tab-label-short">A期权</span>
             <span className="tab-unit">CNY</span>
+          </button>
+          <button className={`tab-btn${tab==='crypto'?' active':''}`} onClick={()=>selectTab('crypto')}>
+            <span className="tab-dot" style={{background:'#f7931a'}}/>
+            <span className="tab-label tab-label-full">虚拟币 K 线</span><span className="tab-label tab-label-short">币K线</span>
+            <span className="tab-unit">4H/1H</span>
           </button>
           <div className="sidebar-sep"/>
           <div className="sidebar-section">工具</div>
@@ -7924,6 +7930,14 @@ function App(){
           {visitedTabs.has('cnoptions')&&(
             <div style={{display:tab==='cnoptions'?'block':'none'}}>
               <CnOptionStudioPanel active={tab==='cnoptions'} cnPositions={cnPositions} cnClosed={cnClosed} onQuickAddOption={quickAddCnOption}/>
+            </div>
+          )}
+
+          {visitedTabs.has('crypto')&&(
+            <div style={{display:tab==='crypto'?'block':'none'}}>
+              <React.Suspense fallback={<div className="glass-card" style={{padding:'48px 20px',textAlign:'center',color:V('dim'),fontSize:13}}>正在加载虚拟币交互式 K 线引擎…</div>}>
+                <CryptoKlinePanel active={tab==='crypto'} theme={theme}/>
+              </React.Suspense>
             </div>
           )}
 
