@@ -343,7 +343,7 @@ select{-webkit-appearance:none;appearance:none}
 .cnopt-hero p{font-size:13px;color:var(--dim);margin:0;line-height:1.6}
 .cnopt-refresh{position:relative;z-index:1;flex:none;background:rgba(45,212,191,.09)!important;color:#2dd4bf!important;border:1px solid rgba(45,212,191,.3)!important;padding:9px 16px!important}
 
-.cnopt-targets{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
+.cnopt-targets{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:12px}
 .cnopt-target{
   appearance:none;text-align:left;border:1px solid var(--line);border-radius:16px;padding:16px 18px;cursor:pointer;
   display:grid;grid-template-columns:auto 1fr auto;grid-template-rows:auto auto;align-items:center;gap:4px 12px;

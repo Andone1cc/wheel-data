@@ -206,57 +206,96 @@ async function futuFetch(path, opts={}){
   return fetch(proxyBase+path, {...opts, headers});
 }
 
+function getApiBaseCandidates(){
+  const host=window.location.hostname;
+  const preferOrigin=['localhost','127.0.0.1',''].includes(host)||host.endsWith('.vercel.app');
+  const raw=preferOrigin
+    ?[window.location.origin,localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL]
+    :[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin];
+  return raw.filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
+}
+
 async function cnOptionFetch(symbol,month='',opts={}){
-  const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
   const {refresh=false,realtime=false,...fetchOpts}=opts;
   const params=new URLSearchParams({symbol});
   if(month)params.set('month',month);
   if(refresh)params.set('refresh','1');
   if(realtime)params.set('realtime','1');
-  return fetch(`${proxyBase}/api/cn-options?${params.toString()}`,{
-    ...fetchOpts,
-    signal:fetchOpts.signal||AbortSignal.timeout(12000),
-  });
+  const bases=getApiBaseCandidates();
+  let lastResponse=null,lastError=null;
+  for(const proxyBase of bases){
+    try{
+      const response=await fetch(`${proxyBase}/api/cn-options?${params.toString()}`,{
+        ...fetchOpts,
+        cache:refresh?'no-store':'default',
+        signal:fetchOpts.signal||AbortSignal.timeout(10000),
+      });
+      if(response.ok)return response;
+      lastResponse=response;
+    }catch(error){
+      lastError=error;
+      if(fetchOpts.signal?.aborted)throw error;
+    }
+  }
+  if(lastResponse)return lastResponse;
+  throw lastError||new Error('期权行情请求失败');
 }
 
-async function cnIndexFetch(opts={}){
-  const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
-  return fetch(`${proxyBase}/api/cn-options?indexOnly=1`,{
-    ...opts,
-    signal:opts.signal||AbortSignal.timeout(3500),
-  });
+async function cnIndexFetch(indexCode='000905',opts={}){
+  const params=new URLSearchParams({indexOnly:'1'});
+  if(indexCode&&indexCode!=='000905')params.set('index',indexCode);
+  const bases=getApiBaseCandidates();
+  let lastResponse=null,lastError=null;
+  for(const proxyBase of bases){
+    try{
+      const response=await fetch(`${proxyBase}/api/cn-options?${params.toString()}`,{
+        ...opts,
+        signal:opts.signal||AbortSignal.timeout(4000),
+      });
+      if(response.ok)return response;
+      lastResponse=response;
+    }catch(error){
+      lastError=error;
+    }
+  }
+  if(lastResponse)return lastResponse;
+  throw lastError||new Error('指数行情请求失败');
 }
 
 const CSI500_LOCAL_CACHE='whl-csi500-index-v1';
 const HKD_CNY_LOCAL_CACHE='whl-hkd-cny-v1';
 const HKD_CNY_MANUAL_CACHE='whl-hkd-cny-manual-v1';
 const DEFAULT_HKD_CNY_RATE=.92;
-function readCsi500Cache(maxAge=24*60*60*1000){
+const cnIndexStorageKey=(indexCode='000905')=>indexCode==='000905'?CSI500_LOCAL_CACHE:`whl-cn-index-${indexCode}-v1`;
+function readCnIndexCache(indexCode='000905',maxAge=24*60*60*1000){
   try{
-    const saved=JSON.parse(localStorage.getItem(CSI500_LOCAL_CACHE)||'null');
+    const saved=JSON.parse(localStorage.getItem(cnIndexStorageKey(indexCode))||'null');
     return saved?.payload?.price>0&&Date.now()-(saved.savedAt||0)<maxAge?saved.payload:null;
   }catch{return null;}
 }
-function saveCsi500Cache(payload){
+function saveCnIndexCache(indexCode='000905',payload){
   if(!(payload?.price>0))return;
-  try{localStorage.setItem(CSI500_LOCAL_CACHE,JSON.stringify({savedAt:Date.now(),payload}));}catch{}
+  try{localStorage.setItem(cnIndexStorageKey(indexCode),JSON.stringify({savedAt:Date.now(),payload}));}catch{}
 }
-let csi500IndexPending=null;
-async function loadCsi500Index(force=false){
-  const fresh=readCsi500Cache(5*60*1000);
+const cnIndexPending=new Map();
+async function loadCnBenchmarkIndex(indexCode='000905',force=false){
+  const fresh=readCnIndexCache(indexCode,5*60*1000);
   if(!force&&fresh)return fresh;
-  if(csi500IndexPending)return csi500IndexPending;
-  csi500IndexPending=(async()=>{
+  if(cnIndexPending.has(indexCode))return cnIndexPending.get(indexCode);
+  const task=(async()=>{
     try{
-      const response=await cnIndexFetch();
-      if(!response.ok)return readCsi500Cache();
+      const response=await cnIndexFetch(indexCode);
+      if(!response.ok)return readCnIndexCache(indexCode);
       const payload=await response.json();
-      if(payload?.price>0){saveCsi500Cache(payload);return payload;}
+      if(payload?.price>0){saveCnIndexCache(indexCode,payload);return payload;}
     }catch{}
-    return readCsi500Cache();
-  })().finally(()=>{csi500IndexPending=null;});
-  return csi500IndexPending;
+    return readCnIndexCache(indexCode);
+  })().finally(()=>{cnIndexPending.delete(indexCode);});
+  cnIndexPending.set(indexCode,task);
+  return task;
 }
+const readCsi500Cache=(maxAge=24*60*60*1000)=>readCnIndexCache('000905',maxAge);
+const loadCsi500Index=(force=false)=>loadCnBenchmarkIndex('000905',force);
 function readHkdCnyCache(maxAge=24*60*60*1000){
   try{
     const saved=JSON.parse(localStorage.getItem(HKD_CNY_LOCAL_CACHE)||'null');
@@ -1927,9 +1966,11 @@ function WatchlistPanel(){
 
 /* ══ A 股期权数据查询 ══════════════════════════════════ */
 const CN_OPTION_TARGETS=[
-  {symbol:'510500',name:'南方中证500ETF',exchange:'上交所',accent:ACC.blue},
-  {symbol:'159922',name:'嘉实中证500ETF',exchange:'深交所',accent:ACC.teal},
+  {symbol:'510500',name:'南方中证500ETF',exchange:'上交所',exchangeCode:'SSE',accent:ACC.blue,indexCode:'000905',indexName:'中证500指数'},
+  {symbol:'159922',name:'嘉实中证500ETF',exchange:'深交所',exchangeCode:'SZSE',accent:ACC.teal,indexCode:'000905',indexName:'中证500指数'},
+  {symbol:'588000',name:'华夏科创50ETF',exchange:'上交所',exchangeCode:'SSE',accent:ACC.purple,indexCode:'000688',indexName:'科创50指数'},
 ];
+const getCnTargetMeta=(symbol)=>CN_OPTION_TARGETS.find(item=>item.symbol===symbol)||CN_OPTION_TARGETS[0];
 const CN_OPTION_NEXT_MONTH=(()=>{
   const next=new Date(new Date().getFullYear(),new Date().getMonth()+1,1);
   return `${next.getFullYear()}${String(next.getMonth()+1).padStart(2,'0')}`;
@@ -1941,9 +1982,11 @@ function cnMonthLabel(month){
 }
 
 // 期权链展示用理论年化：按卖出权利金 ÷ 行权价 × 365 ÷ DTE，
-// 每张先扣除 A 股期权默认手续费 2 元；不代表实际成交收益。
+// 每张先扣除 A 股期权默认手续费 2 元；无最新成交价时回退买卖中间价。
 function cnExpectedAnnual(contract){
-  const premium=Number(contract?.last);
+  const last=Number(contract?.last);
+  const bid=Number(contract?.bid),ask=Number(contract?.ask);
+  const premium=last>0?last:(bid>0&&ask>0?(bid+ask)/2:0);
   const strike=Number(contract?.strike);
   const dte=Number(contract?.dte);
   const multiplier=Number(contract?.multiplier)||10000;
@@ -1953,66 +1996,91 @@ function cnExpectedAnnual(contract){
 }
 
 function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
-  const [symbol,setSymbol]=useState('159922');
+  const [symbol,setSymbol]=useState('510500');
   const [data,setData]=useState(null);
-  const [indexQuote,setIndexQuote]=useState(()=>readCsi500Cache());
+  const [indexQuotes,setIndexQuotes]=useState(()=>({'000905':readCnIndexCache('000905'),'000688':readCnIndexCache('000688')}));
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
   const [typeFilter,setTypeFilter]=useState('P');
   const [query,setQuery]=useState('');
   const [lastLoaded,setLastLoaded]=useState(null);
   const cacheRef=React.useRef(new Map());
+  const reqSeqRef=React.useRef(0);
+  const abortRef=React.useRef(null);
 
-  const refreshIndex=useCallback(async(force=false)=>{
-    const payload=await loadCsi500Index(force);
-    if(payload?.price>0)setIndexQuote(payload);
+  const selectedTarget=getCnTargetMeta(symbol);
+  const activeIndexCode=selectedTarget.indexCode||'000905';
+
+  const refreshIndex=useCallback(async(indexCode='000905',force=false)=>{
+    const payload=await loadCnBenchmarkIndex(indexCode,force);
+    if(payload?.price>0)setIndexQuotes(prev=>({...prev,[indexCode]:payload}));
   },[]);
 
   const load=useCallback(async(nextSymbol,nextMonth='',force=false)=>{
+    const seq=++reqSeqRef.current;
+    if(abortRef.current){try{abortRef.current.abort();}catch{}}
+    const controller=new AbortController();
+    abortRef.current=controller;
+
     const key=`${nextSymbol}-${nextMonth||'near'}`;
     const storageKey=`whl-cnopt-cache-${key}`;
-    if(!force&&cacheRef.current.has(key)){
-      setData(cacheRef.current.get(key));setError('');return;
-    }
-    // 先展示本机最近快照，再后台刷新，避免首屏被交易所接口阻塞。
-    if(!force){
+    // 切换标的或首次进入先秒出本机缓存快照（stale-while-revalidate），避免长时间白屏转圈。
+    let hasCachedPreview=false;
+    if(cacheRef.current.has(key)){
+      const memCached=cacheRef.current.get(key);
+      setData(memCached);setError('');hasCachedPreview=true;
+      if(!force&&Date.now()-(memCached._cachedAt||0)<45*1000)return;
+    }else{
       try{
         const saved=JSON.parse(localStorage.getItem(storageKey)||'null');
         if(saved?.payload&&Date.now()-(saved.savedAt||0)<7*24*60*60*1000){
-          cacheRef.current.set(key,saved.payload);
-          setData(saved.payload);
+          cacheRef.current.set(key,{...saved.payload,_cachedAt:saved.savedAt});
+          setData(saved.payload);setError('');
           setLastLoaded(new Date(saved.savedAt));
+          hasCachedPreview=true;
         }
       }catch{}
+      if(!hasCachedPreview)setData(null);
     }
+
     setLoading(true);setError('');
     try{
       let payload=null,lastError=null;
       for(let attempt=0;attempt<2;attempt+=1){
+        if(controller.signal.aborted||seq!==reqSeqRef.current)return;
         try{
-          payload=await fetchCnOptionSnapshot(nextSymbol,nextMonth,force,true);
+          payload=await fetchCnOptionSnapshot(nextSymbol,nextMonth,force,true,{signal:controller.signal});
           break;
         }catch(fetchError){
+          if(controller.signal.aborted||seq!==reqSeqRef.current)return;
           lastError=fetchError;
-          if(attempt===0)await new Promise(resolve=>setTimeout(resolve,450));
+          if(attempt===0)await new Promise(resolve=>setTimeout(resolve,350));
         }
       }
+      if(controller.signal.aborted||seq!==reqSeqRef.current)return;
       if(!payload)throw lastError||new Error('行情拉取失败');
-      cacheRef.current.set(key,payload);
-      cacheRef.current.set(`${nextSymbol}-${payload.selectedMonth}`,payload);
-      try{localStorage.setItem(storageKey,JSON.stringify({savedAt:Date.now(),payload}));}catch{}
-      setData(payload);setLastLoaded(new Date());
+      const now=Date.now();
+      cacheRef.current.set(key,{...payload,_cachedAt:now});
+      if(payload.selectedMonth)cacheRef.current.set(`${nextSymbol}-${payload.selectedMonth}`,{...payload,_cachedAt:now});
+      try{localStorage.setItem(storageKey,JSON.stringify({savedAt:now,payload}));}catch{}
+      if(payload.indexPrice>0&&payload.indexCode){
+        const idxPayload={code:payload.indexCode,name:payload.indexName,price:payload.indexPrice,quoteTime:payload.indexQuoteTime,source:payload.indexSource};
+        saveCnIndexCache(payload.indexCode,idxPayload);
+        setIndexQuotes(prev=>({...prev,[payload.indexCode]:idxPayload}));
+      }
+      setData(payload);setLastLoaded(new Date(now));
     }catch(e){
+      if(controller.signal.aborted||seq!==reqSeqRef.current)return;
       let saved=null;
       try{saved=JSON.parse(localStorage.getItem(storageKey)||'null');}catch{}
       if(saved?.payload&&Date.now()-(saved.savedAt||0)<7*24*60*60*1000){
-        const isSzseClose=saved.payload?.exchange==='SZSE'||saved.payload?.source==='szse-official-close';
+        const isSzseClose=saved.payload?.source==='szse-official-close';
         const quoteDate=saved.payload?.quoteTime||'最近官方收盘日';
         const fallback={...saved.payload,clientStale:true,staleReason:isSzseClose?'official-close-lag':'client-cache',
           warning:isSzseClose
-            ?`深交所期权链为日终口径，最新官方发布日为 ${quoteDate}；交易日盘中显示上一交易日属于正常情况。当前为本设备保存的官方快照。`
+            ?`深交所期权链为日终口径，最新官方发布日为 ${quoteDate}；当前为本设备保存的官方快照。`
             :'行情源暂时不稳定，正在展示本设备最近一次成功快照。'};
-        cacheRef.current.set(key,fallback);setData(fallback);setError('');setLastLoaded(new Date(saved.savedAt));
+        cacheRef.current.set(key,{...fallback,_cachedAt:saved.savedAt});setData(fallback);setError('');setLastLoaded(new Date(saved.savedAt));
       }else{
         const message=/fetch failed|network|timeout|timed out|aborted/i.test(e.message||'')
           ?'行情源连接超时，系统已自动重试，请稍后再刷新'
@@ -2020,8 +2088,10 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
         setError(message);
       }
     }
-    finally{setLoading(false);}
+    finally{if(seq===reqSeqRef.current)setLoading(false);}
   },[]);
+
+  useEffect(()=>()=>{if(abortRef.current){try{abortRef.current.abort();}catch{}}},[]);
 
   useEffect(()=>{
     onLoadingChange?.(loading);
@@ -2031,14 +2101,14 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
     if(!refreshActionRef)return;
     refreshActionRef.current=()=>{
       load(symbol,data?.selectedMonth||'',true);
-      refreshIndex(true);
+      refreshIndex(activeIndexCode,true);
     };
     return()=>{refreshActionRef.current=null;};
-  },[refreshActionRef,load,refreshIndex,symbol,data?.selectedMonth]);
+  },[refreshActionRef,load,refreshIndex,symbol,activeIndexCode,data?.selectedMonth]);
 
-  // 首次进入或切换标的时主动绕过服务端/CDN 短缓存，避免把交易所故障时的旧快照当成最新行情。
-  useEffect(()=>{load(symbol,CN_OPTION_NEXT_MONTH,true);},[symbol,load]);
-  useEffect(()=>{refreshIndex();},[refreshIndex]);
+  // 首次进入或切换标的优先命中缓存再静默刷新；仅用户点击「刷新数据」时强刷穿透缓存。
+  useEffect(()=>{load(symbol,CN_OPTION_NEXT_MONTH,false);},[symbol,load]);
+  useEffect(()=>{refreshIndex(activeIndexCode,false);},[activeIndexCode,refreshIndex]);
 
   const contracts=(data?.contracts||[]).filter(contract=>{
     if(typeFilter!=='ALL'&&contract.type!==typeFilter)return false;
@@ -2046,12 +2116,13 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
     const q=query.trim().toLowerCase();
     return String(contract.strike).includes(q)||String(contract.code).includes(q)||(contract.name||'').toLowerCase().includes(q);
   }).sort((a,b)=>a.strike-b.strike||(a.type==='C'?-1:1));
-  const selectedTarget=CN_OPTION_TARGETS.find(item=>item.symbol===symbol)||CN_OPTION_TARGETS[0];
   const totalVolume=contracts.reduce((sum,item)=>sum+(item.volume||0),0);
-  const indexPrice=indexQuote?.price??data?.indexPrice??null;
-  const indexQuoteTime=indexQuote?.quoteTime??data?.indexQuoteTime??null;
+  const activeIndexQuote=indexQuotes[activeIndexCode];
+  const indexPrice=activeIndexQuote?.price??(data?.indexCode===activeIndexCode?data?.indexPrice:null)??data?.indexPrice??null;
+  const indexQuoteTime=activeIndexQuote?.quoteTime??data?.indexQuoteTime??null;
+  const indexLabel=selectedTarget.indexName||data?.indexName||'基准指数';
   const dataNotice=data?.warning||(!data?.stale&&data?.notice)||'';
-  const isOfficialCloseNotice=data?.staleReason==='official-close-lag'||(!data?.warning&&data?.source==='szse-official-close'&&data?.notice);
+  const isOfficialCloseNotice=data?.staleReason==='official-close-lag'||(!data?.warning&&(data?.source==='szse-official-close'||data?.source==='sina-option-realtime')&&data?.notice);
   const noticeKind=isOfficialCloseNotice?'info':'warning';
   const snapshotDate=data?.dataDate||String(data?.quoteTime||'').slice(0,10)||'未知日期';
   const snapshotSource=data?.snapshotMode==='eod'
@@ -2071,9 +2142,9 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
         <div>
           <div className="cnopt-kicker">CN OPTIONS · LIVE QUERY</div>
           <h2>A股期权数据台</h2>
-        <p>中证500 ETF 近月合约 · 上交所官方实时、深交所官方收盘 · 腾讯 ETF 行情 · IV 与 Delta 一屏查询</p>
+        <p>中证500 ETF / 科创50 ETF 期权实时盘口 · 多源容灾切换 · IV、Delta 与年化一屏查询</p>
         </div>
-        <button className="btn cnopt-refresh" onClick={()=>{load(symbol,data?.selectedMonth||'',true);refreshIndex(true);}} disabled={loading}>
+        <button className="btn cnopt-refresh" onClick={()=>{load(symbol,data?.selectedMonth||'',true);refreshIndex(activeIndexCode,true);}} disabled={loading}>
           {loading?'同步中…':'↻ 刷新数据'}
         </button>
       </div>}
@@ -2100,8 +2171,8 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
         <>
           {dataNotice&&<div className={`cnopt-stale ${noticeKind}`}>{noticeKind==='info'?'i':'⚠'} {dataNotice}</div>}
           <div className="cnopt-snapshot">
-            <div><span>标的现价</span><strong>¥ {fmt(data.underlyingPrice,3)}</strong><small>{data.underlyingSource==='tencent-etf-realtime'?'腾讯实时':'官方收盘'} · {data.underlyingQuoteTime||data.quoteTime||symbol}</small></div>
-            <div className="cnopt-index"><span>中证500指数</span><strong>{indexPrice==null?'—':fmt(indexPrice,2)}</strong><small>{indexQuoteTime||(indexPrice?'本机最近快照':'独立同步中，不阻塞期权链')}</small></div>
+            <div><span>标的现价</span><strong>¥ {fmt(data.underlyingPrice,3)}</strong><small>{data.underlyingSource==='tencent-etf-realtime'?'腾讯实时':data.underlyingSource==='sina-option-realtime'?'实时盘口':'官方收盘'} · {data.underlyingQuoteTime||data.quoteTime||symbol}</small></div>
+            <div className="cnopt-index"><span>{indexLabel}</span><strong>{indexPrice==null?'—':fmt(indexPrice,2)}</strong><small>{indexQuoteTime||(indexPrice?'本机最近快照':'独立同步中，不阻塞期权链')}</small></div>
             <div><span>合约月份</span><strong>{cnMonthLabel(data.selectedMonth)}</strong><small>{data.contracts?.[0]?.expiry||'—'} 到期</small></div>
             <div><span>合约数量</span><strong>{data.contracts?.length||0}</strong><small>Call + Put</small></div>
             <div><span>当前筛选成交量</span><strong>{fmt(totalVolume,0)}</strong><small>{contracts.length} 条结果</small></div>
@@ -2112,7 +2183,7 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
             <div className="cnopt-months">
               {(data.months||[]).map(month=>(
                 <button key={month} className={data.selectedMonth===month?'active':''}
-                  onClick={()=>load(symbol,month)} disabled={loading}>{cnMonthLabel(month)}</button>
+                  onClick={()=>load(symbol,month,false)} disabled={loading}>{cnMonthLabel(month)}</button>
               ))}
             </div>
             <div className="cnopt-filters">
@@ -2123,7 +2194,7 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
             </div>
           </div>
 
-          <div className="cnopt-note"><span>i</span>{data.greekNote}<b> 预期年化 =（最新权利金 − ¥2/张手续费）÷ 行权价 × 365 ÷ DTE；行权价等效指数 = 行权价 ÷ ETF现价 × 中证500现点，仅作近似参考。</b></div>
+          <div className="cnopt-note"><span>i</span>{data.greekNote}<b> 预期年化 =（权利金 − ¥2/张手续费）÷ 行权价 × 365 ÷ DTE；行权价等效指数 = 行权价 ÷ ETF现价 × {indexLabel.replace(/指数$/,'')}现点，仅作近似参考。</b></div>
 
           <div className={`cnopt-chain${loading?' loading':''}`}>
             <div className="cnopt-chain-head">
@@ -2152,7 +2223,7 @@ function CnOptionsPanel({embedded=false,refreshActionRef,onLoadingChange}){
             })}
             {!contracts.length&&!loading&&<div className="cnopt-empty">没有匹配的合约，请调整筛选条件。</div>}
           </div>
-          <div className="cnopt-foot">最后刷新：{lastLoaded?lastLoaded.toLocaleTimeString('zh-CN'):'—'} · 服务端缓存 60 秒</div>
+          <div className="cnopt-foot">最后刷新：{lastLoaded?lastLoaded.toLocaleTimeString('zh-CN'):'—'} · 实时多源容灾 · 缓存 30-60 秒</div>
         </>
       )}
 
@@ -3810,14 +3881,14 @@ const findCnPositionContract=(position,contracts=[])=>{
 };
 const cnOptionMark=(contract)=>{
   const last=num(contract?.last,NaN);
-  if(Number.isFinite(last)&&last>=0)return last;
+  if(Number.isFinite(last)&&last>0)return last;
   const bid=num(contract?.bid,NaN),ask=num(contract?.ask,NaN);
-  if(Number.isFinite(bid)&&Number.isFinite(ask)&&bid>=0&&ask>=0)return(bid+ask)/2;
+  if(Number.isFinite(bid)&&Number.isFinite(ask)&&bid>0&&ask>0)return(bid+ask)/2;
   const settlement=num(contract?.settlement,NaN);
-  return Number.isFinite(settlement)&&settlement>=0?settlement:null;
+  return Number.isFinite(settlement)&&settlement>0?settlement:null;
 };
-async function fetchCnOptionSnapshot(symbol,month,force=false,realtime=false){
-  const response=await cnOptionFetch(symbol,month,{refresh:force,realtime});
+async function fetchCnOptionSnapshot(symbol,month,force=false,realtime=false,opts={}){
+  const response=await cnOptionFetch(symbol,month,{refresh:force,realtime,...opts});
   const raw=await response.text();
   let payload;
   try{payload=JSON.parse(raw);}catch{throw new Error('期权行情返回格式异常');}
@@ -3909,17 +3980,23 @@ function calcCnStockClosed(p,hkdCnyRate){
   return{shares,costPerShare,closePrice,gross:cnStockCny(p,gross,hkdCnyRate),fees:cnStockCny(p,fees,hkdCnyRate),pnl,capital,daysHeld,annual:calcAnnual(pnl,capital,daysHeld)};
 }
 
-function CnOptionForm({onAdd,onCancel,currentIndex}){
+function CnOptionForm({onAdd,onCancel,indexQuotes={}}){
+  const initialMeta=getCnTargetMeta('159922');
+  const initialIndex=indexQuotes[initialMeta.indexCode]?.price??'';
   const [f,setF]=useState({
-    underlying:'159922',underlyingName:'嘉实中证500ETF',exchange:'SZSE',contractCode:'',
+    underlying:initialMeta.symbol,underlyingName:initialMeta.name,exchange:initialMeta.exchangeCode,contractCode:'',
     type:'P',side:'SELL',strike:'',qty:'1',multiplier:'10000',openDate:today(),expDate:cnOptionExpiry(CN_OPTION_NEXT_MONTH),
-    openPrice:'',currentPrice:'',underlyingPrice:'',indexPrice:currentIndex??'',delta:'',iv:'',marginUsed:'',fees:'',
+    openPrice:'',currentPrice:'',underlyingPrice:'',indexPrice:initialIndex,delta:'',iv:'',marginUsed:'',fees:'',
   });
   const [advanced,setAdvanced]=useState(false);
+  const activeMeta=getCnTargetMeta(f.underlying);
+  const currentIndex=indexQuotes[activeMeta.indexCode]?.price;
   const set=(key,value)=>setF(prev=>({...prev,[key]:value}));
-  const setUnderlying=(value)=>setF(prev=>value==='510500'
-    ?{...prev,underlying:value,underlyingName:'南方中证500ETF',exchange:'SSE'}
-    :{...prev,underlying:'159922',underlyingName:'嘉实中证500ETF',exchange:'SZSE'});
+  const setUnderlying=(value)=>{
+    const meta=getCnTargetMeta(value);
+    const nextIdx=indexQuotes[meta.indexCode]?.price;
+    setF(prev=>({...prev,underlying:meta.symbol,underlyingName:meta.name,exchange:meta.exchangeCode,indexPrice:nextIdx>0?nextIdx:''}));
+  };
   const setTrade=(value)=>{const [side,type]=value.split('-');setF(prev=>({...prev,side,type}));};
   useEffect(()=>{if(currentIndex>0)setF(prev=>prev.indexPrice===''?{...prev,indexPrice:currentIndex}:prev);},[currentIndex]);
   const valid=f.underlying&&f.strike&&f.qty&&f.multiplier&&f.openPrice&&f.expDate;
@@ -3928,7 +4005,7 @@ function CnOptionForm({onAdd,onCancel,currentIndex}){
   const nominal=num(f.strike)*10000*qty;
   const submit=()=>{
     if(!valid)return;
-    onAdd({...f,id:Date.now(),qty:num(f.qty,1),multiplier:num(f.multiplier,10000),strike:num(f.strike),
+    onAdd({...f,id:nextId(),qty:num(f.qty,1),multiplier:num(f.multiplier,10000),strike:num(f.strike),
       openPrice:num(f.openPrice),currentPrice:f.currentPrice===''?num(f.openPrice):num(f.currentPrice),
       underlyingPrice:f.underlyingPrice===''?null:num(f.underlyingPrice),delta:f.delta===''?null:num(f.delta),
       indexPrice:f.indexPrice===''?null:num(f.indexPrice),iv:f.iv===''?null:num(f.iv)/100,
@@ -3938,9 +4015,9 @@ function CnOptionForm({onAdd,onCancel,currentIndex}){
     <div className="cn-account-form anim-in">
       <div className="cn-form-title"><span>＋ 添加 A 股期权仓位</span><small>与美股录入一致，只保留交易必填项；乘数固定 10,000，行情与 Greeks 可稍后补充</small></div>
       <div className="cn-form-grid cn-option-core">
-        <SelectField label="标的" value={f.underlying} onChange={setUnderlying} options={[{value:'159922',label:'159922 · 嘉实中证500ETF'},{value:'510500',label:'510500 · 南方中证500ETF'}]}/>
+        <SelectField label="标的" value={f.underlying} onChange={setUnderlying} options={CN_OPTION_TARGETS.map(item=>({value:item.symbol,label:`${item.symbol} · ${item.name}`}))}/>
         <SelectField label="交易" value={`${f.side}-${f.type}`} onChange={setTrade} options={[{value:'SELL-P',label:'卖 Put'},{value:'SELL-C',label:'卖 Call'},{value:'BUY-C',label:'买 Call'},{value:'BUY-P',label:'买 Put'}]}/>
-        <NumField label="行权价" prefix="¥" value={f.strike} onChange={v=>set('strike',v)} placeholder="5.000"/>
+        <NumField label="行权价" prefix="¥" value={f.strike} onChange={v=>set('strike',v)} placeholder={f.underlying==='588000'?'1.350':'5.000'}/>
         <NumField label="张数" value={f.qty} onChange={v=>set('qty',v)} suffix="张"/>
         <DateField label="开仓日期" value={f.openDate} onChange={v=>set('openDate',v)}/>
         <DateField label="到期日期" value={f.expDate} onChange={v=>set('expDate',v)}/>
@@ -3958,7 +4035,7 @@ function CnOptionForm({onAdd,onCancel,currentIndex}){
         <Field label="期权合约代码" value={f.contractCode} onChange={v=>set('contractCode',v.trim())} placeholder="可选"/>
         <NumField label="期权现价" prefix="¥" value={f.currentPrice} onChange={v=>set('currentPrice',v)} placeholder="默认等于开仓价"/>
         <NumField label="标的现价" prefix="¥" value={f.underlyingPrice} onChange={v=>set('underlyingPrice',v)} placeholder="可选"/>
-        <NumField label="中证500指数" value={f.indexPrice} onChange={v=>set('indexPrice',v)} suffix="点" placeholder="自动获取"/>
+        <NumField label={activeMeta.indexName} value={f.indexPrice} onChange={v=>set('indexPrice',v)} suffix="点" placeholder="自动获取"/>
         <NumField label="Delta" value={f.delta} onChange={v=>set('delta',v)} placeholder="-0.18"/>
         <NumField label="IV" value={f.iv} onChange={v=>set('iv',v)} suffix="%" placeholder="25.0"/>
         <NumField label="保证金占用" prefix="¥" value={f.marginUsed} onChange={v=>set('marginUsed',v)} placeholder="卖方选填"/>
@@ -3970,6 +4047,7 @@ function CnOptionForm({onAdd,onCancel,currentIndex}){
 }
 
 function CnOptionRow({p,totalMargin,currentIndex,onUpdate,onClose,onDelete}){
+  const meta=getCnTargetMeta(p.underlying);
   const [mode,setMode]=useState('');
   const [edit,setEdit]=useState({currentPrice:p.currentPrice??'',underlyingPrice:p.underlyingPrice??'',indexPrice:currentIndex??p.indexPrice??'',delta:p.delta??'',iv:p.iv==null?'':p.iv*100,marginUsed:p.marginUsed??''});
   const [close,setClose]=useState({closePrice:p.currentPrice??'',closeDate:cnToday(),closeFees:String(Math.max(1,num(p.qty,1))*CN_OPTION_FEE_PER_CONTRACT)});
@@ -3988,7 +4066,7 @@ function CnOptionRow({p,totalMargin,currentIndex,onUpdate,onClose,onDelete}){
           <Stat label="行权价" value={`¥${fmt(p.strike,3)}`} sub={`${r.qty}张 × ${fmt(r.multiplier,0)}`}/>
           <Stat label="到期" value={expired?'已到期':`${r.daysLeft}天`} sub={p.expDate}/>
           <Stat label="开仓 / 现价" value={`${fmt(p.openPrice,4)} / ${fmt(p.currentPrice,4)}`} sub={p.contractCode||'手动录入'}/>
-          <Stat label="ETF现价 / 行权价等效指数" value={p.underlyingPrice==null?'待录入':`¥${fmt(p.underlyingPrice,3)} → ${indexStrike==null?'—':fmt(indexStrike,0)}点`} sub={`${indexPrice?`现指数 ${fmt(indexPrice,0)} · `:''}${r.buffer==null?'未计算缓冲':`行权价缓冲 ${fmt(r.buffer,1)}%`}`}/>
+          <Stat label="ETF现价 / 行权价等效指数" value={p.underlyingPrice==null?'待录入':`¥${fmt(p.underlyingPrice,3)} → ${indexStrike==null?'—':fmt(indexStrike,0)}点`} sub={`${indexPrice?`${meta.indexName.replace(/指数$/,'')} ${fmt(indexPrice,0)} · `:''}${r.buffer==null?'未计算缓冲':`行权价缓冲 ${fmt(r.buffer,1)}%`}`}/>
           <Stat label="IV / Delta" value={`${p.iv==null?'—':fmt(p.iv*100,1)+'%'} / ${p.delta==null?'—':fmt(p.delta,3)}`} sub={`保证金 ${cnMoney(r.margin)}`}/>
           <Stat label="到期年化" value={fmtA(expiryYield.annual)} sub={`到期 ${cnMoney(expiryYield.pnl,'CNY',true)}`} color={expiryYield.pnl>=0?ACC.amber:ACC.loss}/>
           <Stat label="浮动盈亏" value={cnMoney(r.pnl,'CNY',true)} sub={`手续费 ${cnMoney(r.fees)}`} color={r.pnl>=0?ACC.profit:ACC.loss}/>
@@ -3996,7 +4074,7 @@ function CnOptionRow({p,totalMargin,currentIndex,onUpdate,onClose,onDelete}){
         <div className="cn-position-side"><span className="section-label">健康分</span><strong className="health-pill" style={{'--health-color':health.color}}>{health.score}</strong><small style={{color:health.color}}>{health.label}</small></div>
         <div className="cn-row-actions"><button onClick={()=>setMode(mode==='edit'?'':'edit')}>更新</button><button className="profit" onClick={()=>setMode(mode==='close'?'':'close')}>平仓</button><button className="danger" onClick={()=>onDelete(p)}>删除</button></div>
       </div>
-      {mode==='edit'&&<div className="cn-inline-panel"><div className="cn-inline-grid"><NumField label="期权现价" prefix="¥" value={edit.currentPrice} onChange={v=>setE('currentPrice',v)}/><NumField label="标的现价" prefix="¥" value={edit.underlyingPrice} onChange={v=>setE('underlyingPrice',v)}/><NumField label="中证500指数" suffix="点" value={edit.indexPrice} onChange={v=>setE('indexPrice',v)}/><NumField label="Delta" value={edit.delta} onChange={v=>setE('delta',v)}/><NumField label="IV" suffix="%" value={edit.iv} onChange={v=>setE('iv',v)}/><NumField label="保证金占用" prefix="¥" value={edit.marginUsed} onChange={v=>setE('marginUsed',v)}/></div><div className="cn-form-actions"><button className="btn btn-primary" onClick={()=>{onUpdate(p.id,{currentPrice:num(edit.currentPrice),underlyingPrice:edit.underlyingPrice===''?null:num(edit.underlyingPrice),indexPrice:edit.indexPrice===''?null:num(edit.indexPrice),delta:edit.delta===''?null:num(edit.delta),iv:edit.iv===''?null:num(edit.iv)/100,marginUsed:num(edit.marginUsed)});setMode('');}}>保存行情</button><button className="btn btn-ghost" onClick={()=>setMode('')}>取消</button></div></div>}
+      {mode==='edit'&&<div className="cn-inline-panel"><div className="cn-inline-grid"><NumField label="期权现价" prefix="¥" value={edit.currentPrice} onChange={v=>setE('currentPrice',v)}/><NumField label="标的现价" prefix="¥" value={edit.underlyingPrice} onChange={v=>setE('underlyingPrice',v)}/><NumField label={meta.indexName} suffix="点" value={edit.indexPrice} onChange={v=>setE('indexPrice',v)}/><NumField label="Delta" value={edit.delta} onChange={v=>setE('delta',v)}/><NumField label="IV" suffix="%" value={edit.iv} onChange={v=>setE('iv',v)}/><NumField label="保证金占用" prefix="¥" value={edit.marginUsed} onChange={v=>setE('marginUsed',v)}/></div><div className="cn-form-actions"><button className="btn btn-primary" onClick={()=>{onUpdate(p.id,{currentPrice:num(edit.currentPrice),underlyingPrice:edit.underlyingPrice===''?null:num(edit.underlyingPrice),indexPrice:edit.indexPrice===''?null:num(edit.indexPrice),delta:edit.delta===''?null:num(edit.delta),iv:edit.iv===''?null:num(edit.iv)/100,marginUsed:num(edit.marginUsed)});setMode('');}}>保存行情</button><button className="btn btn-ghost" onClick={()=>setMode('')}>取消</button></div></div>}
       {mode==='close'&&<div className="cn-inline-panel close"><div><strong>确认平仓</strong><p>实现收益会按开平价、方向、乘数及两端手续费计算。</p></div><div className="cn-inline-grid compact"><NumField label="平仓价" prefix="¥" value={close.closePrice} onChange={v=>setC('closePrice',v)}/><DateField label="平仓日期" value={close.closeDate} onChange={v=>setC('closeDate',v)}/><NumField label="平仓手续费（¥2/张）" prefix="¥" value={close.closeFees} onChange={v=>setC('closeFees',v)}/></div><div className="cn-form-actions"><button className="btn btn-primary" disabled={close.closePrice===''} onClick={()=>onClose(p,{closePrice:num(close.closePrice),closeDate:close.closeDate,closeFees:num(close.closeFees),closeFeesManual:true,closeFeePerContract:CN_OPTION_FEE_PER_CONTRACT})}>计入已平仓</button><button className="btn btn-ghost" onClick={()=>setMode('')}>取消</button></div></div>}
     </article>
   );
@@ -4065,7 +4143,7 @@ function CnAccountPanel({active=true,positions,closed,stocks,recovery,onRecover,
   const [view,setView]=useState('options');
   const [showForm,setShowForm]=useState(false);
   const [showRateModal,setShowRateModal]=useState(false);
-  const [indexQuote,setIndexQuote]=useState(()=>readCsi500Cache());
+  const [indexQuotes,setIndexQuotes]=useState(()=>({'000905':readCnIndexCache('000905'),'000688':readCnIndexCache('000688')}));
   const [refreshingStocks,setRefreshingStocks]=useState(false);
   const [refreshingOptions,setRefreshingOptions]=useState(false);
   const [refreshingOptionData,setRefreshingOptionData]=useState(false);
@@ -4079,7 +4157,13 @@ function CnAccountPanel({active=true,positions,closed,stocks,recovery,onRecover,
   useEffect(()=>{
     if(!active)return undefined;
     let alive=true;
-    loadCsi500Index().then(payload=>{if(alive&&payload?.price>0)setIndexQuote(payload);});
+    Promise.all([loadCnBenchmarkIndex('000905'),loadCnBenchmarkIndex('000688')]).then(([csi,star])=>{
+      if(!alive)return;
+      setIndexQuotes(prev=>({
+        '000905':csi?.price>0?csi:prev['000905'],
+        '000688':star?.price>0?star:prev['000688'],
+      }));
+    });
     return()=>{alive=false;};
   },[active]);
   useEffect(()=>{
@@ -4124,14 +4208,19 @@ function CnAccountPanel({active=true,positions,closed,stocks,recovery,onRecover,
       const month=cnOptionMonthFromDate(position.expDate);
       return[`${position.underlying}-${month}`,{symbol:position.underlying,month}];
     })).values()];
-    const [freshIndex,results]=await Promise.all([
-      loadCsi500Index(true),
+    const [freshCsi,freshStar,results]=await Promise.all([
+      loadCnBenchmarkIndex('000905',true),
+      loadCnBenchmarkIndex('000688',true),
       Promise.all(groups.map(async group=>{
         try{return{...group,payload:await fetchCnOptionSnapshot(group.symbol,group.month,true,true)};}
         catch(error){return{...group,error};}
       })),
     ]);
-    if(freshIndex?.price>0)setIndexQuote(freshIndex);
+    const freshIndices={'000905':freshCsi,'000688':freshStar};
+    setIndexQuotes(prev=>({
+      '000905':freshCsi?.price>0?freshCsi:prev['000905'],
+      '000688':freshStar?.price>0?freshStar:prev['000688'],
+    }));
     const snapshots=new Map(results.filter(result=>result.payload).map(result=>[`${result.symbol}-${result.month}`,result.payload]));
     let matched=0;
     const updatedAt=Date.now();
@@ -4139,7 +4228,8 @@ function CnAccountPanel({active=true,positions,closed,stocks,recovery,onRecover,
       const month=cnOptionMonthFromDate(position.expDate);
       const snapshot=snapshots.get(`${position.underlying}-${month}`);
       const contract=findCnPositionContract(position,snapshot?.contracts);
-      const indexPrice=freshIndex?.price??snapshot?.indexPrice??position.indexPrice;
+      const idxCode=getCnTargetMeta(position.underlying).indexCode||'000905';
+      const indexPrice=freshIndices[idxCode]?.price??snapshot?.indexPrice??position.indexPrice;
       if(!snapshot||!contract)return indexPrice===position.indexPrice?position:{...position,indexPrice};
       matched+=1;
       const mark=cnOptionMark(contract);
@@ -4354,7 +4444,7 @@ function CnAccountPanel({active=true,positions,closed,stocks,recovery,onRecover,
       {showRateModal&&<HkdRateModal current={hkdCnyRate} isManual={!!hkdCnyQuote?.manual} onSave={saveManualHkdCnyRate} onReset={resetHkdCnyRate} onClose={()=>setShowRateModal(false)}/>}
       <div className="cn-account-hero">
         <div><div className="cnopt-kicker">CN / HK CONNECT · PORTFOLIO</div><h2>A/H 股账户</h2><p>A 股期权、A 股与港股通股票统一管理；港股通按汇率折人民币汇总，风险口径不依赖 SGOV。</p></div>
-        <div className="cn-account-hero-badges"><span>人民币账户</span><span>港股通</span><span>{indexQuote?.price?`中证500 ${fmt(indexQuote.price,0)}点`:'指数同步中'}</span></div>
+        <div className="cn-account-hero-badges"><span>人民币账户</span><span>港股通</span><span>{indexQuotes['000905']?.price?`中证500 ${fmt(indexQuotes['000905'].price,0)}点`:'中证500 同步中'}</span>{indexQuotes['000688']?.price&&<span>{`科创50 ${fmt(indexQuotes['000688'].price,0)}点`}</span>}</div>
       </div>
       {!!recovery?.length&&<div className="cn-account-recovery">
         <div><strong>检测到 {recovery.length} 笔本机仓位未出现在云端</strong><span>可能由旧版后台刷新覆盖造成；已排除同 ID 的已平仓记录。</span></div>
@@ -4381,8 +4471,8 @@ function CnAccountPanel({active=true,positions,closed,stocks,recovery,onRecover,
       </div>
 
       {view==='options'&&<>
-        {showForm&&<CnOptionForm onAdd={addPosition} onCancel={()=>setShowForm(false)} currentIndex={indexQuote?.price}/>}
-        {!positions.length&&!showForm?<div className="cn-account-empty"><span>Δ</span><strong>还没有 A 股期权持仓</strong><p>录入买入或卖出仓位后，会自动计算浮盈、指数等效行权价和健康分。</p><button className="btn btn-primary" onClick={()=>setShowForm(true)}>＋ 录入第一笔</button></div>:<div className="cn-position-list">{positions.map(p=><CnOptionRow key={p.id} p={p} totalMargin={totalMargin} currentIndex={indexQuote?.price} onUpdate={(id,patch)=>onPositions(positions.map(item=>item.id===id?{...item,...patch}:item))} onClose={closePosition} onDelete={pos=>confirmDelete('删除 A 股期权仓位',`确认删除 ${pos.underlying}（${pos.type==='P'?'认沽':'认购'} ¥${fmt(pos.strike,3)}）这笔持仓？删除后无法恢复。`,()=>onPositions(positions.filter(item=>item.id!==pos.id)))}/>)}</div>}
+        {showForm&&<CnOptionForm onAdd={addPosition} onCancel={()=>setShowForm(false)} indexQuotes={indexQuotes}/>}
+        {!positions.length&&!showForm?<div className="cn-account-empty"><span>Δ</span><strong>还没有 A 股期权持仓</strong><p>录入买入或卖出仓位后，会自动计算浮盈、指数等效行权价和健康分。</p><button className="btn btn-primary" onClick={()=>setShowForm(true)}>＋ 录入第一笔</button></div>:<div className="cn-position-list">{positions.map(p=><CnOptionRow key={p.id} p={p} totalMargin={totalMargin} currentIndex={indexQuotes[getCnTargetMeta(p.underlying).indexCode]?.price} onUpdate={(id,patch)=>onPositions(positions.map(item=>item.id===id?{...item,...patch}:item))} onClose={closePosition} onDelete={pos=>confirmDelete('删除 A 股期权仓位',`确认删除 ${pos.underlying}（${pos.type==='P'?'认沽':'认购'} ¥${fmt(pos.strike,3)}）这笔持仓？删除后无法恢复。`,()=>onPositions(positions.filter(item=>item.id!==pos.id)))}/>)}</div>}
       </>}
 
       {view==='stocks'&&<>
