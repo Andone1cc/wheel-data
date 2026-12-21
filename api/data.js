@@ -1445,11 +1445,17 @@ async function fetchUsAnchorYields() {
       'User-Agent': 'Mozilla/5.0',
       Accept: 'text/csv,text/plain,*/*',
     },
-    timeoutMs: 6500,
+    timeoutMs: 4500,
     attempts: 1,
   };
   let allRows = [];
   let yieldSourceLabel = 'FRED / Federal Reserve H.15 + CBOE VIXCLS';
+  // Vercel hkg1 访问 FRED 经常超时：官方财政部 + CBOE 兜底与 FRED 同时启动，FRED 失败时无需再串行等待。
+  const officialFallback = Promise.all([
+    fetchTreasuryYieldCurveRows(10),
+    fetchCboeVixHistoryMap(),
+  ]);
+  officialFallback.catch(() => {});
   try {
     const [raw, vixRaw] = await Promise.all([
       fetchText('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10,DGS1', requestOptions),
@@ -1486,10 +1492,7 @@ async function fetchUsAnchorYields() {
       throw new Error('FRED 收益率或 VIX 配对数据为空');
     }
   } catch {
-    const [treasuryRows, vixByDate] = await Promise.all([
-      fetchTreasuryYieldCurveRows(10),
-      fetchCboeVixHistoryMap(),
-    ]);
+    const [treasuryRows, vixByDate] = await officialFallback;
     if (!treasuryRows.length) throw new Error('美国财政部官方收益率数据为空');
     allRows = treasuryRows.map((row) => ({
       date: row.date,
@@ -2460,7 +2463,7 @@ async function fetchSinaOptionChain(config, month, months) {
       attempts: 1,
     },
     'arrayBuffer',
-  );
+  ).catch((err) => { throw new Error(`新浪合约列表: ${err.message}`); });
   const listText = new TextDecoder('gb18030').decode(listBuffer);
   const parseSinaMap = (text) => {
     const map = new Map();
@@ -2504,7 +2507,7 @@ async function fetchSinaOptionChain(config, month, months) {
         attempts: 1,
       },
       'arrayBuffer',
-    );
+    ).catch((err) => { throw new Error(`新浪合约行情(${chunk.length}项): ${err.message}`); });
     return new TextDecoder('gb18030').decode(buf);
   }));
   chunkTexts.forEach((text) => {
@@ -2592,10 +2595,10 @@ async function fetchSseOfficialChain(config, month, months) {
     fetchJson(sseHqUrl(`v1/sho/list/tstyle/${config.symbol}_${month.slice(-2)}`, {
       select: 'contractid,last,chg_rate,presetpx,exepx',
       order: 'contractid,ase',
-    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }),
+    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }).catch((err) => { throw new Error(`上交所期权链: ${err.message}`); }),
     fetchJson(sseHqUrl(`v1/sh1/list/self/${config.symbol}`, {
       select: 'code,cpxxextendname,last,change,chg_rate,amp_rate,volume,amount,prev_close',
-    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }),
+    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }).catch((err) => { throw new Error(`上交所标的: ${err.message}`); }),
   ]);
   const underlyingRow = underlying?.list?.[0];
   const underlyingPrice = marketNumber(underlyingRow?.[2]);
@@ -2652,6 +2655,20 @@ function withUpstreamErrors(errors, fallbackMessage) {
   return error;
 }
 
+// 所有来源同时发起、按优先级取结果：主源失败时备用源已在途，最坏耗时≈单源超时而非多源超时之和。
+async function loadByPriority(loaders, fallbackMessage) {
+  const tasks = loaders.map((loader) => {
+    const task = Promise.resolve().then(loader);
+    task.catch(() => {});
+    return task;
+  });
+  const errors = [];
+  for (const task of tasks) {
+    try { return await task; } catch (err) { errors.push(err); }
+  }
+  throw withUpstreamErrors(errors, fallbackMessage);
+}
+
 async function fetchSseChain(config, requestedMonth, realtime = true) {
   const months = await getSseMonths();
   const requested = /^\d{6}$/.test(String(requestedMonth || '')) ? String(requestedMonth) : '';
@@ -2663,11 +2680,7 @@ async function fetchSseChain(config, requestedMonth, realtime = true) {
   const loaders = realtime
     ? [() => fetchSinaOptionChain(config, month, months), () => fetchSseOfficialChain(config, month, months)]
     : [() => fetchSseOfficialChain(config, month, months), () => fetchSinaOptionChain(config, month, months)];
-  const errors = [];
-  for (const loader of loaders) {
-    try { return await loader(); } catch (err) { errors.push(err); }
-  }
-  throw withUpstreamErrors(errors, `${config.symbol} 上交所期权链拉取失败`);
+  return loadByPriority(loaders, `${config.symbol} 上交所期权链拉取失败`);
 }
 
 async function fetchSzseChain(config, requestedMonth, realtime = false) {
@@ -2681,11 +2694,7 @@ async function fetchSzseChain(config, requestedMonth, realtime = false) {
   const loaders = realtime
     ? [() => fetchSinaOptionChain(config, month, months), () => fetchSzseOfficialCloseChain(config, month, months, realtime)]
     : [() => fetchSzseOfficialCloseChain(config, month, months, realtime), () => fetchSinaOptionChain(config, month, months)];
-  const errors = [];
-  for (const loader of loaders) {
-    try { return await loader(); } catch (err) { errors.push(err); }
-  }
-  throw withUpstreamErrors(errors, `${config.symbol} 深交所期权链拉取失败`);
+  return loadByPriority(loaders, `${config.symbol} 深交所期权链拉取失败`);
 }
 
 async function fetchCnOptionChain(symbol, month, force = false, realtime = false, options = {}) {
@@ -3231,22 +3240,24 @@ module.exports = async function handler(req, res) {
         selected = await fetchYahooQuote(4000);
       } else {
         // 美股先并行查腾讯/新浪（Vercel hkg1 约 200-350ms 稳定返回），仅在双源缺失时回退 CBOE/Yahoo，避免被 Yahoo 限流拖慢 2.5s。
-        const [tencentQuote, sinaQuote] = await Promise.all([
-          tencentSymbol
-            ? fetchTencentQuote(tencentSymbol, {
-              symbol: ticker,
-              currency: 'USD',
-              timeoutMs: 2200,
-              attempts: 1,
-            }).catch(() => null)
-            : Promise.resolve(null),
-          fetchSinaUsStockQuote(upperTicker).catch(() => null),
-        ]);
-        selected = [tencentQuote, sinaQuote].find((q) => q?.price > 0) || null;
+        // 任一源先返回有效价格即结束，避免慢源（如新浪偶发 2.5s 超时）拖住已就绪的腾讯结果。
+        const requireQuote = (promise) => promise.then((q) => (q?.price > 0 ? q : Promise.reject(new Error('empty'))));
+        const tencentTask = tencentSymbol
+          ? fetchTencentQuote(tencentSymbol, {
+            symbol: ticker,
+            currency: 'USD',
+            timeoutMs: 2200,
+            attempts: 1,
+          }).catch(() => null)
+          : Promise.resolve(null);
+        const sinaTask = fetchSinaUsStockQuote(upperTicker).catch(() => null);
+        selected = await Promise.any([requireQuote(tencentTask), requireQuote(sinaTask)]).catch(() => null);
         if (!selected) {
-          const [cboeQuote, yahooQuote] = await Promise.all([
+          const [cboeQuote, yahooQuote, tencentQuote, sinaQuote] = await Promise.all([
             fetchCboeStockQuote(upperTicker).catch(() => null),
             fetchYahooQuote(2500),
+            tencentTask,
+            sinaTask,
           ]);
           selected = [cboeQuote, yahooQuote, tencentQuote, sinaQuote].find((q) => q?.price > 0 || q?.name) || null;
         }
