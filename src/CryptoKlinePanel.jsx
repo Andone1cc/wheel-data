@@ -157,7 +157,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
 
-  const DEFAULT_BARS = 70;
+  const DEFAULT_BARS = 65;
   const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
   const ema200Color = theme === 'light' ? '#f87171' : '#fca5a5'; // 浅红色
 
@@ -172,7 +172,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const gridColor = isLight ? 'rgba(148,163,184,0.14)' : 'rgba(148,163,184,0.06)';
     const borderColor = isLight ? '#e2e8f0' : 'rgba(148,163,184,0.16)';
 
-    const chartHeight = showOsc ? 520 : 420;
+    const chartHeight = showOsc ? 630 : 500;
     const chart = createChart(host, {
       width: host.clientWidth || 760,
       height: chartHeight,
@@ -193,15 +193,16 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       },
       rightPriceScale: {
         borderColor,
-        scaleMargins: { top: 0.1, bottom: 0.1 },
+        autoScale: true,
+        scaleMargins: { top: 0.06, bottom: 0.06 },
       },
       timeScale: {
         borderColor,
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 5,
-        barSpacing: 11,
-        minBarSpacing: 4,
+        rightOffset: 4,
+        barSpacing: 12,
+        minBarSpacing: 5,
       },
       handleScroll: {
         mouseWheel: true,
@@ -221,9 +222,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const total = candles.length;
     const latestCandle = candles[total - 1];
     const visWindow = candles.slice(-DEFAULT_BARS);
-    const visHigh = Math.max(...visWindow.map((c) => c.high));
-    const visLow = Math.min(...visWindow.map((c) => c.low));
-    const visRange = Math.max(visHigh - visLow, activeTfObj.spot * 0.01);
 
     const pf = pricePrecision(activeTfObj.spot);
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -241,7 +239,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const ema200Map = new Map(activeTfObj.ema200.map((x) => [x.time, x.value]));
     const oscMap = new Map(activeTfObj.osc.map((x) => [x.time, x]));
 
-    // 仅保留 EMA21（浅绿）与 EMA200（浅红）；右侧不堆标签，避免视觉杂乱
+    // 仅保留 EMA21（浅绿）与 EMA200（浅红）；均不参与纵轴自适应缩放（等价 TradingView「仅缩放价格图表」），彻底避免 K 线上下被挤压！
     if (showEma) {
       if (activeTfObj.ema21.length) {
         const s21 = chart.addSeries(LineSeries, {
@@ -250,20 +248,18 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
+          autoscaleInfoProvider: () => null,
         }, 0);
         s21.setData(activeTfObj.ema21);
       }
       if (activeTfObj.ema200.length) {
-        const last200 = activeTfObj.ema200[activeTfObj.ema200.length - 1]?.value;
-        // 若 EMA200 远离当前 70 根可见区间（超过区间高度 65%），不参与自动纵轴缩放，防止把 K 线压扁
-        const ema200Far = last200 != null && (last200 > visHigh + visRange * 0.65 || last200 < visLow - visRange * 0.65);
         const s200 = chart.addSeries(LineSeries, {
           color: ema200Color,
           lineWidth: 2,
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
-          ...(ema200Far ? { autoscaleInfoProvider: () => null } : {}),
+          autoscaleInfoProvider: () => null,
         }, 0);
         s200.setData(activeTfObj.ema200);
       }
@@ -357,7 +353,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       createSeriesMarkers(candleSeries, markers);
     }
 
-    // 副图超买/超卖通道（Pane 1，与主图严格共享时间轴，支持同步缩放拖拽）
+    // 副图超买/超卖通道（Pane 1，与主图严格共享时间轴，主图占 80% 高度确保 K 线高低起伏清晰）
     if (showOsc && activeTfObj.osc?.length) {
       const oscHist = chart.addSeries(HistogramSeries, {
         priceLineVisible: false,
@@ -385,14 +381,16 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       oscLine.createPriceLine({ price: -35, color: 'rgba(110,231,183,0.4)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' });
 
       const panes = chart.panes?.();
-      if (panes && panes[1]?.setHeight) {
-        panes[1].setHeight(115);
+      if (panes && panes[0] && panes[1]) {
+        panes[0].setStretchFactor?.(0.8);
+        panes[1].setStretchFactor?.(0.2);
+        panes[0].priceScale?.('right')?.applyOptions({ autoScale: true, scaleMargins: { top: 0.06, bottom: 0.06 } });
       }
     }
 
-    // 默认展示最近 70 根 K 线（不压缩），用户可自由拖拽/缩放查看更多历史
+    // 默认展示最近 65 根 K 线（不压缩），用户可自由拖拽/缩放查看更多历史
     if (total > DEFAULT_BARS) {
-      chart.timeScale().setVisibleLogicalRange({ from: total - DEFAULT_BARS, to: total + 4 });
+      chart.timeScale().setVisibleLogicalRange({ from: total - DEFAULT_BARS, to: total + 3 });
     } else {
       chart.timeScale().fitContent();
     }
@@ -629,7 +627,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             <div className="crypto-zoom-group">
               <button type="button" onClick={() => zoomChart(0.72)} title="放大 K 线">＋</button>
               <button type="button" onClick={() => zoomChart(1.38)} title="缩小 K 线">－</button>
-              <button type="button" onClick={resetChartView} title="重置视野（70根）">⟲</button>
+              <button type="button" onClick={resetChartView} title="重置视野（65根）">⟲</button>
             </div>
           </div>
         </div>
@@ -660,13 +658,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </span>
         </div>
 
-        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 520 : 420 }}>
+        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 630 : 500 }}>
           {!activeTfObj?.candles?.length ? (
-            <div className="crypto-chart-empty">
+            <div className="crypto-chart-empty" style={{ height: showOsc ? 630 : 500 }}>
               {loadingSym === symbol ? `正在拉取 ${symbol} 多周期实时 K 线（4H / 1H / 15m / 5m）…` : `点击上方币种加载 ${symbol} 交互式 K 线`}
             </div>
           ) : (
-            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 520 : 420 }} />
+            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 630 : 500 }} />
           )}
         </div>
       </div>
