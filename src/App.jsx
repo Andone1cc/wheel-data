@@ -418,17 +418,27 @@ function CloudSetupModal({onSave, onClose}) {
    股价拉取：走 Vercel 代理（服务端请求 Yahoo，无 CORS 问题）
    路由：/api/quote/:ticker → 服务端返回 {ticker, price}
 ═══════════════════════════════════════════════════ */
-async function fetchStockPrices(tickers){
-  const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
-  const uniq=[...new Set(tickers)];
+async function fetchStockPrices(tickers,{force=false}={}){
+  const bases=getApiBaseCandidates();
+  const uniq=[...new Set((tickers||[]).map(t=>String(t||'').trim().toUpperCase()).filter(Boolean))];
   const results={};
   await Promise.all(uniq.map(async ticker=>{
-    try{
-      const res=await fetch(`${proxyBase}/api/quote/${encodeURIComponent(ticker)}`,{signal:AbortSignal.timeout(8000)});
-      const data=await res.json();
-      const price=finitePrice(data?.price);
-      results[ticker]=price!=null?{...data,price}:null;
-    }catch{results[ticker]=null;}
+    for(const proxyBase of bases){
+      try{
+        const res=await fetch(`${proxyBase}/api/quote/${encodeURIComponent(ticker)}`,{
+          signal:AbortSignal.timeout(8000),
+          cache:force?'no-store':'default',
+        });
+        if(!res.ok)continue;
+        const data=await res.json();
+        const price=finitePrice(data?.price);
+        if(price!=null){
+          results[ticker]={...data,price};
+          return;
+        }
+      }catch{}
+    }
+    results[ticker]=null;
   }));
   return results;
 }
@@ -1046,30 +1056,33 @@ function applyAssignedSettlement(position,data,stocks,sgov){
       const currentShares=sgovCurrentShares(sgov);
       const currentPrice=sgovCurrentPrice(sgov);
       const soldShares=currentPrice>0?Math.min(currentShares,assignedValue/currentPrice):0;
-      const existingEventDelta=sgovUnappliedEventDelta(sgov);
-      const nextEffectiveShares=Math.max(0,currentShares-soldShares);
-      // 基础份额只保存未被手工事件调整前的基准，手工事件仍由
-      // sgovCurrentShares 统一叠加；这样行权不会把事件份额重复计算。
-      const nextBaseShares=Math.max(0,nextEffectiveShares-existingEventDelta);
-      const event={
-        id:`assignment-${position.id}-${data.closeDate||today()}-${Date.now()}`,
-        date:data.closeDate||today(),
-        type:'assignment',
-        shares:soldShares,
-        price:currentPrice,
-        amount:assignedValue,
-        note:`${symbol} Put 行权接货，卖出 SGOV 补充现金`,
-        source:'option-assignment',
-        sharesAppliedToBase:true,
-      };
-      const nextEvents=[...sgovEvents(sgov),event];
-      nextSgov={
-        ...sgov,
-        shares:nextBaseShares,
-        currentPrice,
-        marketValue:nextEffectiveShares*currentPrice,
-        events:nextEvents,
-      };
+      // 仅在 SGOV 仍有余额时才扣减并记流水；SGOV 已清仓为 0 时不再写入 0 股虚拟卖出事件。
+      if(soldShares>0){
+        const existingEventDelta=sgovUnappliedEventDelta(sgov);
+        const nextEffectiveShares=Math.max(0,currentShares-soldShares);
+        // 基础份额只保存未被手工事件调整前的基准，手工事件仍由
+        // sgovCurrentShares 统一叠加；这样行权不会把事件份额重复计算。
+        const nextBaseShares=Math.max(0,nextEffectiveShares-existingEventDelta);
+        const event={
+          id:`assignment-${position.id}-${data.closeDate||today()}-${Date.now()}`,
+          date:data.closeDate||today(),
+          type:'assignment',
+          shares:soldShares,
+          price:currentPrice,
+          amount:assignedValue,
+          note:`${symbol} Put 行权接货，卖出 SGOV 补充现金`,
+          source:'option-assignment',
+          sharesAppliedToBase:true,
+        };
+        const nextEvents=[...sgovEvents(sgov),event];
+        nextSgov={
+          ...sgov,
+          shares:nextBaseShares,
+          currentPrice,
+          marketValue:nextEffectiveShares*currentPrice,
+          events:nextEvents,
+        };
+      }
     }
   }else{
     let remaining=assignedShares;
@@ -5840,24 +5853,24 @@ function App(){
 
   // 刷新报价：股价走 Vercel 代理，期权走 CBOE（支持 Finnhub 备用）
   const refreshPrices=async()=>{
-    const allTickers=[...new Set([...positions.map(p=>p.ticker),...stocks.map(s=>s.ticker)])];
+    const allTickers=[...new Set([...positions.map(p=>String(p.ticker||'').trim().toUpperCase()),...stocks.map(s=>String(s.ticker||'').trim().toUpperCase())].filter(Boolean))];
     const refreshableClosed=closed.filter(c=>c.closeType!=='roll'&&c.closeType!=='assigned'&&c.closeType!=='expired'&&c.expDate&&c.expDate>=usToday());
     if(!allTickers.length&&!refreshableClosed.length)return;
     if(refreshableClosed.length)setClosedQuoteRefreshKey(key=>key+1);
     setLoading('refresh');
     try{
-      // 股价：Vercel 代理 → Yahoo（服务端请求，无 CORS）
-      const stockPrices=await fetchStockPrices(allTickers);
+      // 股价：Vercel 代理（CBOE / Yahoo / 腾讯多源，无 CORS）
+      const stockPrices=await fetchStockPrices(allTickers,{force:true});
       // 期权现价：CBOE（主） → Finnhub（若已配置） → 自有后端 Yahoo
       const optPrices=positions.length?await fetchAllOptionPrices(positions,finnhubKey||null):{};
       const optOk=Object.keys(optPrices).length;
       if(positions.length)mutate(positions.map(p=>{
-        const quote=stockPrices[p.ticker];
+        const quote=stockPrices[String(p.ticker||'').trim().toUpperCase()];
         return{
         ...p,
         currentPrice:quote?.price??p.currentPrice,
         underlyingQuoteSource:quote?.source||p.underlyingQuoteSource||null,
-        underlyingQuoteTime:quote?.quoteTime||p.underlyingQuoteTime||null,
+        underlyingQuoteTime:quote?.quoteTime||quote?.receivedAt||p.underlyingQuoteTime||null,
         underlyingQuoteFreshness:quote?.freshness||p.underlyingQuoteFreshness||null,
         ...(optPrices[p.id]?{
           optionPrice:optPrices[p.id].price,
@@ -5870,8 +5883,8 @@ function App(){
         }:{}),
       };}));
       if(stocks.length)mutateStocks(stocks.map(s=>{
-        const quote=stockPrices[s.ticker];
-        return{...s,currentPrice:quote?.price??s.currentPrice,quoteSource:quote?.source||s.quoteSource||null,quoteTime:quote?.quoteTime||s.quoteTime||null,quoteFreshness:quote?.freshness||s.quoteFreshness||null};
+        const quote=stockPrices[String(s.ticker||'').trim().toUpperCase()];
+        return{...s,currentPrice:quote?.price??s.currentPrice,quoteSource:quote?.source||s.quoteSource||null,quoteTime:quote?.quoteTime||quote?.receivedAt||s.quoteTime||null,quoteFreshness:quote?.freshness||s.quoteFreshness||null};
       }));
       setLastRefresh(new Date().toLocaleTimeString('zh-CN'));
       const stockOk=Object.values(stockPrices).filter(v=>v?.price!=null).length;
@@ -5880,21 +5893,36 @@ function App(){
     setLoading(false);
   };
 
-  const refreshStockPrices=async()=>{
-    if(!stocks.length||refreshingStocks)return;
+  const stocksAutoRefreshedRef=React.useRef(false);
+  const refreshStockPrices=useCallback(async({silent=false}={})=>{
+    const currentStocks=latestData.current?.stocks||stocks;
+    if(!currentStocks.length||refreshingStocks)return;
     setRefreshingStocks(true);
     try{
-      const stockPrices=await fetchStockPrices(stocks.map(s=>s.ticker));
-      mutateStocks(stocks.map(s=>{
-        const quote=stockPrices[s.ticker];
-        return {...s,currentPrice:quote?.price??finitePrice(s.currentPrice),quoteSource:quote?.source||s.quoteSource||null,quoteTime:quote?.quoteTime||s.quoteTime||null,quoteFreshness:quote?.freshness||s.quoteFreshness||null};
-      }));
-      setLastRefresh(new Date().toLocaleTimeString('zh-CN'));
-      const stockOk=Object.values(stockPrices).filter(v=>v!=null).length;
-      showToast(`股价 ${stockOk}/${stocks.length} 已更新`,stockOk?ACC.teal:ACC.loss);
-    }catch(e){showToast('刷新股价失败：'+e.message,ACC.loss);}
+      const uniqTickers=[...new Set(currentStocks.map(s=>String(s.ticker||'').trim().toUpperCase()).filter(Boolean))];
+      const stockPrices=await fetchStockPrices(uniqTickers,{force:!silent});
+      const updated=currentStocks.map(s=>{
+        const quote=stockPrices[String(s.ticker||'').trim().toUpperCase()];
+        if(!quote)return s;
+        return {...s,currentPrice:quote.price??finitePrice(s.currentPrice),quoteSource:quote.source||s.quoteSource||null,quoteTime:quote.quoteTime||quote.receivedAt||s.quoteTime||null,quoteFreshness:quote.freshness||s.quoteFreshness||null};
+      });
+      const stockOk=Object.values(stockPrices).filter(v=>v?.price!=null).length;
+      if(stockOk>0){
+        mutateStocks(updated);
+        setLastRefresh(new Date().toLocaleTimeString('zh-CN'));
+      }
+      if(!silent){
+        showToast(`股价 ${stockOk}/${uniqTickers.length} 已更新`,stockOk?ACC.teal:ACC.loss);
+      }
+    }catch(e){if(!silent)showToast('刷新股价失败：'+e.message,ACC.loss);}
     finally{setRefreshingStocks(false);}
-  };
+  },[stocks,refreshingStocks,showToast]);
+  useEffect(()=>{
+    if(tab!=='stocks'||!stocks.length||stocksAutoRefreshedRef.current)return;
+    if(cloudPwd&&!cloudLoaded.current)return;
+    stocksAutoRefreshedRef.current=true;
+    refreshStockPrices({silent:true});
+  },[tab,stocks.length,cloudPwd,cloudStatus,refreshStockPrices]);
 
   const refreshPricesAI=async()=>{
     if(!positions.length&&!stocks.length)return;

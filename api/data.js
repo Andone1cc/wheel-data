@@ -1580,9 +1580,12 @@ function formatSseQuoteTime(dateValue, timeValue) {
 }
 
 function formatTencentQuoteTime(value) {
-  const time = String(value || '');
-  if (!/^\d{14}$/.test(time)) return '';
-  return `${time.slice(0, 4)}-${time.slice(4, 6)}-${time.slice(6, 8)} ${time.slice(8, 10)}:${time.slice(10, 12)}:${time.slice(12, 14)}`;
+  const time = String(value || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(time)) return time;
+  if (/^\d{14}$/.test(time)) {
+    return `${time.slice(0, 4)}-${time.slice(4, 6)}-${time.slice(6, 8)} ${time.slice(8, 10)}:${time.slice(10, 12)}:${time.slice(12, 14)}`;
+  }
+  return '';
 }
 
 function pickLatestQuote(quotes) {
