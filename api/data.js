@@ -1,10 +1,135 @@
 const XLSX = require('xlsx');
 
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-};
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'https://wheel-data.vercel.app',
+  'http://localhost:8000',
+  'http://127.0.0.1:8000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+);
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_FAILURES = 12;
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+const TICKER_PATTERN = /^[A-Za-z0-9.^=-]{1,24}$/;
+const FUTU_ALLOWED_PATHS = new Set([
+  '/api/watchlist',
+  '/api/watchlist/add',
+  '/api/watchlist/delete',
+  '/api/stock-option-summary',
+  '/api/option-days',
+  '/api/option-chain',
+]);
+const authFailures = new Map();
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (DEFAULT_ALLOWED_ORIGINS.has(origin) || EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
+  if (process.env.VERCEL_URL && origin === `https://${process.env.VERCEL_URL}`) return true;
+  if (/^https:\/\/wheel-data(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(origin)) return true;
+  if (/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{2,5})?$/i.test(origin)) return true;
+  return false;
+}
+
+function applySecurityAndCorsHeaders(req, res) {
+  const origin = req.headers?.origin || '';
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Vary', 'Origin');
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+}
+
+function clientIp(req) {
+  const forwarded = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.headers?.['x-real-ip'] || req.socket?.remoteAddress || 'unknown';
+}
+
+function checkAuthRateLimit(req) {
+  const ip = clientIp(req);
+  const now = Date.now();
+  const entry = authFailures.get(ip);
+  if (!entry) return { limited: false, retryAfterSec: 0 };
+  if (now - entry.firstAt > AUTH_WINDOW_MS) {
+    authFailures.delete(ip);
+    return { limited: false, retryAfterSec: 0 };
+  }
+  if (entry.count >= AUTH_MAX_FAILURES) {
+    const retryAfterSec = Math.max(1, Math.ceil((AUTH_WINDOW_MS - (now - entry.firstAt)) / 1000));
+    return { limited: true, retryAfterSec };
+  }
+  return { limited: false, retryAfterSec: 0 };
+}
+
+function recordAuthFailure(req) {
+  const ip = clientIp(req);
+  const now = Date.now();
+  if (authFailures.size > 500) {
+    for (const [key, item] of authFailures.entries()) {
+      if (now - item.firstAt > AUTH_WINDOW_MS) authFailures.delete(key);
+    }
+  }
+  const entry = authFailures.get(ip);
+  if (!entry || now - entry.firstAt > AUTH_WINDOW_MS) {
+    authFailures.set(ip, { count: 1, firstAt: now });
+  } else {
+    entry.count += 1;
+    authFailures.set(ip, entry);
+  }
+}
+
+function clearAuthFailures(req) {
+  authFailures.delete(clientIp(req));
+}
+
+function rejectUnauthorized(req, res, message = '密码错误') {
+  recordAuthFailure(req);
+  const rate = checkAuthRateLimit(req);
+  if (rate.limited) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    return res.status(429).json({ error: '验证失败次数过多，请稍后再试' });
+  }
+  return res.status(401).json({ error: message });
+}
+
+function isValidTicker(ticker) {
+  return typeof ticker === 'string' && TICKER_PATTERN.test(ticker);
+}
+
+async function readRequestBody(req, maxBytes = MAX_BODY_BYTES) {
+  const declared = Number(req.headers?.['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    req.resume();
+    const error = new Error('Payload too large');
+    error.statusCode = 413;
+    throw error;
+  }
+  const chunks = [];
+  let total = 0;
+  let exceeded = false;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      exceeded = true;
+      chunks.length = 0;
+      continue;
+    }
+    if (!exceeded) chunks.push(chunk);
+  }
+  if (exceeded) {
+    const error = new Error('Payload too large');
+    error.statusCode = 413;
+    throw error;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 async function redisGet(url, token, key) {
   const res = await fetch(`${url}/get/${encodeURIComponent(key)}`, {
@@ -672,9 +797,14 @@ async function fetchCsIndexAnchorValuation() {
   const perfRows = Array.isArray(perfPayload?.data) ? perfPayload.data : [];
   const perf = [...perfRows].sort((a, b) => String(b.tradeDate || '').localeCompare(String(a.tradeDate || '')))[0] || {};
   let indicator = {};
-  if (indicatorBuffer) {
+  if (indicatorBuffer && indicatorBuffer.byteLength <= 1024 * 1024) {
     try {
-      const workbook = XLSX.read(Buffer.from(indicatorBuffer), { type: 'buffer' });
+      const workbook = XLSX.read(Buffer.from(indicatorBuffer), {
+        type: 'buffer',
+        cellFormula: false,
+        cellHTML: false,
+        cellStyles: false,
+      });
       const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, raw: true });
       const row = rows.slice(1).find(item => String(item?.[1] || '') === '930955') || rows[1] || [];
       indicator = {
@@ -1995,13 +2125,27 @@ async function runCnOptionPrecloseSync(symbol) {
 }
 
 module.exports = async function handler(req, res) {
-  Object.entries(CORS).forEach(([k, v]) => res.setHeader(k, v));
+  applySecurityAndCorsHeaders(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
 
   const reqUrl = req.url || '';
   // 统一在最上面解析一次密码，后面所有需要鉴权的分支都用它
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
   const passwordOk = !!process.env.ACCESS_PASSWORD && safeEqual(token, process.env.ACCESS_PASSWORD);
+  const requirePassword = (message = '密码错误') => {
+    const rate = checkAuthRateLimit(req);
+    if (rate.limited) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: '验证失败次数过多，请稍后再试' });
+      return false;
+    }
+    if (!passwordOk) {
+      rejectUnauthorized(req, res, message);
+      return false;
+    }
+    clearAuthFailures(req);
+    return true;
+  };
 
   // ══════════════════════════════════════════════════
   // A 股期权收盘快照任务（Vercel Cron 专用）
@@ -2058,7 +2202,7 @@ module.exports = async function handler(req, res) {
   // 页面手动刷新 QQQ 策略缓存（复用登录密码，不暴露 CRON_SECRET）
   if (reqUrl.startsWith('/api/qqq-strategy/refresh') || reqUrl.includes('manualQqqStrategy=1')) {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-    if (!passwordOk) return res.status(401).json({ error: '请先登录后再刷新 QQQ 策略缓存' });
+    if (!requirePassword('请先登录后再刷新 QQQ 策略缓存')) return;
     try {
       const snapshot = await refreshQqqCachedSnapshot();
       res.setHeader('Cache-Control', 'no-store');
@@ -2071,39 +2215,45 @@ module.exports = async function handler(req, res) {
   // ══════════════════════════════════════════════════
   // 富途 OpenD API 代理（需密码 —— 这条链路能直接访问你的
   // 真实交易网关，不鉴权=任何人都能读写你的行情/仓位接口）
-  // /api/futu/* → 转发到富途服务器
+  // /api/futu/* → 转发到富途服务器（严格白名单路径）
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/futu/')) {
-    if (!passwordOk) {
-      return res.status(401).json({ error: '密码错误' });
-    }
+    if (!requirePassword('密码错误')) return;
     const FUTU_BASE = process.env.FUTU_API_URL;
     if (!FUTU_BASE) {
       // 不再内置任何默认地址，必须在 Vercel 环境变量里配置真实网关地址
       return res.status(500).json({ error: 'FUTU_API_URL 未配置' });
     }
-    // /api/futu/watchlist → /api/watchlist
-    // /api/futu/option-chain?code=US.IBIT&... → /api/option-chain?code=US.IBIT&...
-    const futuPath = reqUrl.replace('/api/futu', '/api');
-    const futuUrl = FUTU_BASE + futuPath;
+    let parsedFutuReq;
+    try {
+      parsedFutuReq = new URL(reqUrl, 'http://localhost');
+    } catch {
+      return res.status(400).json({ error: '非法请求路径' });
+    }
+    const normalizedPath = parsedFutuReq.pathname.replace(/^\/api\/futu(?=\/|$)/, '/api');
+    if (reqUrl.includes('..') || reqUrl.includes('\\') || !FUTU_ALLOWED_PATHS.has(normalizedPath)) {
+      return res.status(403).json({ error: '不允许访问该富途代理路径' });
+    }
+    const futuUrl = new URL(`${normalizedPath}${parsedFutuReq.search}`, FUTU_BASE.endsWith('/') ? FUTU_BASE : `${FUTU_BASE}/`).toString();
 
     try {
       const fetchOpts = {
         method: req.method,
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(15000),
       };
 
-      // POST 请求转发 body
+      // POST 请求转发 body（限制大小）
       if (req.method === 'POST' || req.method === 'PUT') {
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        fetchOpts.body = Buffer.concat(chunks).toString();
+        fetchOpts.body = await readRequestBody(req, 512 * 1024);
       }
 
       const futuRes = await fetch(futuUrl, fetchOpts);
       const data = await futuRes.json();
+      res.setHeader('Cache-Control', 'no-store');
       return res.status(futuRes.status).json(data);
     } catch (e) {
+      if (e.statusCode === 413) return res.status(413).json({ error: '请求体过大' });
       return res.status(502).json({ error: 'Futu API 连接失败', detail: e.message });
     }
   }
@@ -2112,7 +2262,15 @@ module.exports = async function handler(req, res) {
   // CBOE 期权链代理（保留，作备用）
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/cboe/')) {
-    const ticker = decodeURIComponent(reqUrl.replace('/api/cboe/', '').split('?')[0]);
+    let ticker = '';
+    try {
+      ticker = decodeURIComponent(reqUrl.replace('/api/cboe/', '').split('?')[0]).trim();
+    } catch {
+      return res.status(400).json({ error: '无效标的代码' });
+    }
+    if (!isValidTicker(ticker)) {
+      return res.status(400).json({ error: '无效标的代码' });
+    }
     try {
       const data = await fetchJson(
         `https://cdn.cboe.com/api/global/delayed_quotes/options/${encodeURIComponent(ticker)}.json`,
@@ -2203,7 +2361,15 @@ module.exports = async function handler(req, res) {
   }
 
   if (reqUrl.startsWith('/api/quote/')) {
-    const ticker = decodeURIComponent(reqUrl.replace('/api/quote/', '').split('?')[0]);
+    let ticker = '';
+    try {
+      ticker = decodeURIComponent(reqUrl.replace('/api/quote/', '').split('?')[0]).trim();
+    } catch {
+      return res.status(400).json({ ticker: '', price: null, name: null, error: '无效标的代码' });
+    }
+    if (!isValidTicker(ticker)) {
+      return res.status(400).json({ ticker, price: null, name: null, error: '无效标的代码' });
+    }
     try {
       const upperTicker = ticker.toUpperCase();
       const isHk = upperTicker.endsWith('.HK');
@@ -2218,7 +2384,7 @@ module.exports = async function handler(req, res) {
             : !upperTicker.includes('=') ? `us${code}` : '';
       const locale = isHk ? '&lang=zh-Hant-HK&region=HK' : (isSse || isSzse) ? '&lang=zh-CN&region=CN' : '';
       const yahooRequest = fetchJson(
-        `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=1d${locale}`,
+        `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1d${locale}`,
         { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 6000, attempts: 1 }
       ).then(data => {
         const meta = data?.chart?.result?.[0]?.meta || {};
@@ -2281,7 +2447,15 @@ module.exports = async function handler(req, res) {
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/history/')) {
     const [rawTicker, query = ''] = reqUrl.replace('/api/history/', '').split('?');
-    const ticker = decodeURIComponent(rawTicker);
+    let ticker = '';
+    try {
+      ticker = decodeURIComponent(rawTicker).trim();
+    } catch {
+      return res.status(400).json({ ticker: '', price: null, error: '无效标的代码' });
+    }
+    if (!isValidTicker(ticker)) {
+      return res.status(400).json({ ticker, price: null, error: '无效标的代码' });
+    }
     const params = new URLSearchParams(query);
     const date = params.get('date');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) {
@@ -2446,10 +2620,9 @@ module.exports = async function handler(req, res) {
   // ══════════════════════════════════════════════════
   // 云端数据同步（需密码）
   // ══════════════════════════════════════════════════
-  if (!passwordOk) {
-    return res.status(401).json({ error: '密码错误' });
-  }
+  if (!requirePassword('密码错误')) return;
 
+  res.setHeader('Cache-Control', 'no-store');
   const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
   const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
   const key = 'wheel_data';
@@ -2468,11 +2641,19 @@ module.exports = async function handler(req, res) {
   }
 
   if (req.method === 'PUT') {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
-    try { JSON.parse(body); } catch {
+    let body = '';
+    try {
+      body = await readRequestBody(req, MAX_BODY_BYTES);
+    } catch (e) {
+      if (e.statusCode === 413) return res.status(413).json({ error: '同步数据超过 2MB 上限' });
+      return res.status(400).json({ error: '请求体读取失败' });
+    }
+    let parsed;
+    try { parsed = JSON.parse(body); } catch {
       return res.status(400).json({ error: '无效 JSON' });
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return res.status(400).json({ error: '同步数据必须是 JSON 对象' });
     }
     if (redisUrl && redisToken) await redisSet(redisUrl, redisToken, key, body);
     else await localSet(body);
