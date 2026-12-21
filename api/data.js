@@ -2755,9 +2755,12 @@ async function fetchCnOptionChain(symbol, month, force = false, realtime = false
           const requestedMonth = /^\d{6}$/.test(String(month || ''))
             ? String(month)
             : fallbackOptionMonths()[0];
+          const altMode = realtime ? 'official' : 'realtime';
           const keys = [
             `wheel_cn_option_${cacheKey}`,
+            `wheel_cn_option_${symbol}-${month || 'near'}-${altMode}`,
             `wheel_cn_option_eod_latest_${symbol}_${requestedMonth}`,
+            `wheel_cn_option_preclose_latest_${symbol}_${requestedMonth}`,
           ];
           for (const key of keys) {
             const raw = await redisGet(redisUrl, redisToken, key);
