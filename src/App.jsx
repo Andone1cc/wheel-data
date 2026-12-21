@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { QQQ_STRATEGY_DATA } from './qqqStrategyData';
+import { isSchwabStatementJson, reconcileSchwabTransactions } from './schwabReconcile';
 
 
 const ACC={
@@ -1051,12 +1052,13 @@ function applyAssignedSettlement(position,data,stocks,sgov){
         currentPrice:position.currentPrice||null,fromOptionId:position.id,
       });
     }
-    if(sgov){
+    const shouldDeductSgov=data.deductSgov===true||(data.deductSgov==null&&sgov?.autoDeductOnAssign===true);
+    if(sgov&&shouldDeductSgov){
       const assignedValue=Math.max(0,Number(data.assignedMarketValue)||0);
       const currentShares=sgovCurrentShares(sgov);
       const currentPrice=sgovCurrentPrice(sgov);
       const soldShares=currentPrice>0?Math.min(currentShares,assignedValue/currentPrice):0;
-      // 仅在 SGOV 仍有余额时才扣减并记流水；SGOV 已清仓为 0 时不再写入 0 股虚拟卖出事件。
+      // 仅在显式开启扣减且 SGOV 仍有余额时才扣减并记流水；SGOV 为 0 时不再写入虚拟卖出事件。
       if(soldShares>0){
         const existingEventDelta=sgovUnappliedEventDelta(sgov);
         const nextEffectiveShares=Math.max(0,currentShares-soldShares);
@@ -1616,10 +1618,12 @@ function RollModal({pos,commPerSide,onConfirm,onClose}){
 }
 
 /* ══ 平仓弹层 ══════════════════════════════════════ */
-function CloseModal({pos,commPerSide,onConfirm,onClose,initialCloseType='manual'}){
+function CloseModal({pos,commPerSide,sgov,onConfirm,onClose,initialCloseType='manual'}){
   const [closePrice,setClosePrice]=useState('');
   const [closeDate,setCloseDate]=useState(today());
   const [closeType,setCloseType]=useState(initialCloseType); // manual | expired | assigned
+  const sgovAvailShares=sgovCurrentShares(sgov);
+  const [deductSgov,setDeductSgov]=useState(()=>pos.type==='P'&&sgov?.autoDeductOnAssign===true&&sgovAvailShares>0);
   const qty=pos.qty||1;
   const openPrem=pos.premium*100*qty;
   const capital=positionCapital(pos);
@@ -1639,7 +1643,7 @@ function CloseModal({pos,commPerSide,onConfirm,onClose,initialCloseType='manual'
   const premPerShare=pos.premium-(commPerSide/100); // 每股净权利金
   const effectiveCost=pos.strike-premPerShare;      // 权利金摊薄后净成本（参考）
   const cashCost=pos.strike;                        // 实际现金每股成本
-  const assignedMarketValue=pos.strike*shares;      // 接货占用资金（从SGOV扣）
+  const assignedMarketValue=pos.strike*shares;      // 接货占用资金
 
   const valid=closeType==='expired'||closeType==='assigned'
     ||(closePrice!==''&&!isNaN(parseFloat(closePrice)));
@@ -1680,9 +1684,16 @@ function CloseModal({pos,commPerSide,onConfirm,onClose,initialCloseType='manual'
             <Stat label={pos.type==='P'?'现金每股成本':'股票交割价'} value={`$${fmt(cashCost,2)}`} color={ACC.profit} sub={pos.type==='P'?'实际支付的行权价':'从股票持仓扣减'}/>
           </div>
           <div style={{marginTop:12,paddingTop:12,borderTop:`1px solid ${ACC.amber}22`,display:'grid',gridTemplateColumns:'1fr 1fr',gap:14}}>
-            <Stat label={pos.type==='P'?'接货占用资金':'交割名义金额'} value={`$${fmt(assignedMarketValue,0)}`} color={ACC.loss} sub={pos.type==='P'?'将从 SGOV 扣减':'不扣减 SGOV'}/>
+            <Stat label={pos.type==='P'?'接货占用资金':'交割名义金额'} value={`$${fmt(assignedMarketValue,0)}`} color={ACC.loss} sub={pos.type==='P'?(deductSgov&&sgovAvailShares>0?'将同步扣减 SGOV':'不扣减 SGOV（按现金/融资）'):'不扣减 SGOV'}/>
             <Stat label="期权收益（已锁定）" value={fmtM(profit)} color={ACC.profit} sub={`净成本参考 $${fmt(effectiveCost,2)}/股`}/>
           </div>
+          {pos.type==='P'&&(
+            <label style={{display:'flex',alignItems:'center',gap:8,marginTop:12,paddingTop:10,borderTop:`1px solid ${ACC.amber}22`,fontSize:12,color:sgovAvailShares>0?V('dim'):V('faint'),cursor:sgovAvailShares>0?'pointer':'not-allowed'}}>
+              <input type="checkbox" checked={deductSgov&&sgovAvailShares>0} disabled={sgovAvailShares<=0}
+                onChange={e=>setDeductSgov(e.target.checked)} style={{accentColor:ACC.teal}}/>
+              <span>同步从 SGOV 扣减接货资金（当前 SGOV {fmt(sgovAvailShares,0)} 股）</span>
+            </label>
+          )}
         </div>
       )}
 
@@ -1715,6 +1726,7 @@ function CloseModal({pos,commPerSide,onConfirm,onClose,initialCloseType='manual'
             assignedPremiumPerShare:pos.type==='P'?premPerShare:0,
             assignedMarketValue,
             assignedTicker:pos.ticker,
+            deductSgov:pos.type==='P'&&deductSgov&&sgovAvailShares>0,
           }:{}),
         })} className="btn btn-primary" style={{minWidth:100}}>
           {closeType==='assigned'?(pos.type==='P'?'确认接货':'确认交割'):'确认平仓'}
@@ -2830,7 +2842,7 @@ function SgovMonthlyPanel({sgov,onUpdate,totalMarginUsed,showToast}){
       events:Array.isArray(patch.events)?patch.events:eventRecords};
     const shares=sgovCurrentShares(next);
     const price=sgovCurrentPrice(next);
-    if(shares>0&&price>0)next.marketValue=shares*price;
+    next.marketValue=shares>0&&price>0?shares*price:0;
     onUpdate(next);
   };
   const updateRow=(month,patch)=>update({monthlyRecords:records.map(row=>row.month===month?{...row,...patch}:row)});
@@ -2878,11 +2890,16 @@ function SgovMonthlyPanel({sgov,onUpdate,totalMarginUsed,showToast}){
         }}/>
         <NumField label="默认税率" hint="输入税前" suffix="%" value={s.dividendTaxRate??DEFAULT_SGOV_TAX_RATE} onChange={v=>update({dividendTaxRate:parseFloat(v)||0})}/>
       </div>
-      <div style={{display:'flex',justifyContent:'flex-end',marginTop:-6,marginBottom:12}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:-6,marginBottom:12}}>
+        <label style={{display:'inline-flex',alignItems:'center',gap:7,fontSize:12,color:V('dim'),cursor:'pointer'}}>
+          <input type="checkbox" checked={s.autoDeductOnAssign===true}
+            onChange={e=>update({autoDeductOnAssign:e.target.checked})} style={{accentColor:ACC.teal}}/>
+          <span>Put 行权时自动从 SGOV 扣减接货资金（默认关闭，按实际买卖事件记录）</span>
+        </label>
         <button className="btn btn-ghost" onClick={refreshPrice} disabled={refreshingPrice} style={{fontSize:11}}>{refreshingPrice?'拉取中…':'↻ 刷新 SGOV 价格'}</button>
       </div>
       <div className="sgov-stat-grid" style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(120px,1fr))',gap:14,paddingTop:12,borderTop:'1px solid '+V('line')}}>
-        <Stat label="SGOV 市值" value={'$'+fmt(currentMarketValue,0)} color={ACC.teal} sub={currentShares?fmt(currentShares,0)+' 股 × $'+fmt(currentPrice,2):'补充当前份额'}/>
+        <Stat label="SGOV 市值" value={'$'+fmt(currentMarketValue,0)} color={ACC.teal} sub={currentShares?fmt(currentShares,0)+' 股 × $'+fmt(currentPrice,2):'当前持仓 0 股'}/>
         <Stat label="累计税前分红" value={fmtM(stats.totalGross)} color={ACC.amber} sub={sortedRecords.length+' 个月记录'}/>
         <Stat label="已扣税费" value={fmtM(-stats.totalTax)} color={ACC.loss} sub={'税率 '+stats.taxRate.toFixed(1)+'%'}/>
         <Stat label="总收益（税后）" value={fmtM(stats.totalNet)} color={ACC.profit} sub="税前分红 − 税费"/>
@@ -2897,7 +2914,7 @@ function SgovMonthlyPanel({sgov,onUpdate,totalMarginUsed,showToast}){
       </div>
       <div className="sgov-monthly-panel">
         <div className="sgov-monthly-toolbar">
-          <div><strong>月度分红与持仓</strong><span>分红输入税前，按默认 {stats.taxRate.toFixed(1)}% 扣税；历史账单已预填 3–7 月，8 月起可自行录入。</span></div>
+          <div><strong>月度分红与持仓</strong><span>分红输入税前，按默认 {stats.taxRate.toFixed(1)}% 扣税；支持手动增删或从 Schwab 对账单导入校准。</span></div>
           <div style={{display:'flex',gap:8}}><button className="btn btn-ghost" onClick={()=>setDetailsOpen(value=>!value)}>{detailsOpen?'收起明细':'展开明细'}</button><button className="btn btn-primary" onClick={addRow}>＋ 添加月份</button></div>
         </div>
         {detailsOpen&&<div className="sgov-monthly-table">
@@ -2924,12 +2941,12 @@ function SgovMonthlyPanel({sgov,onUpdate,totalMarginUsed,showToast}){
       </div>
       <div className="sgov-event-panel">
         <div className="sgov-monthly-toolbar">
-          <div><strong>SGOV 资金事件</strong><span>记录买入、卖出，以及 Put 行权时卖出 SGOV 补充接货资金。</span></div>
+          <div><strong>SGOV 资金事件</strong><span>记录实际买入、卖出流水；如需在 Put 行权时自动扣减 SGOV，可在上方勾选开关。</span></div>
           <div style={{display:'flex',gap:8}}><button className="btn btn-ghost" onClick={()=>setEventsOpen(value=>!value)}>{eventsOpen?'收起事件':'展开事件'}{eventRecords.length?` · ${eventRecords.length}`:''}</button><button className="btn btn-primary" onClick={addEvent}>＋ 添加事件</button></div>
         </div>
         {eventsOpen&&<div className="sgov-event-table">
           <div className="sgov-event-head"><span>日期</span><span>事件类型</span><span>份额</span><span>价格</span><span>金额</span><span>备注</span><span/></div>
-          {sortedEvents.length===0&&<div className="sgov-event-empty">暂无资金事件；期权被行权接货后会自动记录卖出 SGOV 事件。</div>}
+          {sortedEvents.length===0&&<div className="sgov-event-empty">暂无资金事件；可点击「添加事件」或导入 Schwab 对账单同步真实买卖流水。</div>}
           {sortedEvents.map(event=>{
             const amount=Number(event.amount)>0?Number(event.amount):(Number(event.shares)>0&&Number(event.price)>0?Number(event.shares)*Number(event.price):0);
             return <div className="sgov-event-row" key={event.id}>
@@ -5520,27 +5537,61 @@ function App(){
     reader.onload=()=>{
       try{
         const parsed=JSON.parse(String(reader.result||''));
-        if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||!hasRemoteSchema(parsed)){
-          showToast('备份文件格式不正确，未找到有效账户字段',ACC.loss);
+        if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)){
+          showToast('文件格式不正确，请确认是有效的 JSON 对象',ACC.loss);
           return;
         }
-        const summary=`美股期权 ${Array.isArray(parsed.positions)?parsed.positions.length:0} 笔、已平仓 ${Array.isArray(parsed.closed)?parsed.closed.length:0} 笔、A/H 期权 ${Array.isArray(parsed.cnPositions)?parsed.cnPositions.length:0} 笔`;
+        // 支持直接导入 Schwab 券商流水（Individual_*_Transactions_*.json）做一键非破坏性校准
+        if(isSchwabStatementJson(parsed)){
+          const {patch,summary}=reconcileSchwabTransactions(parsed,latestData.current||{},{asOfDate:usToday()});
+          const addedText=summary.addedOptions.length?`（补齐 ${summary.addedOptions.join('、')}）`:'';
+          openConfirm({
+            title:'确认按 Schwab 对账单校准美股账户',
+            message:`已解析「${file.name}」（${summary.fromDate||'—'} 至 ${summary.toDate}）：美股持仓 ${summary.stockCount} 只（按 FIFO 含合股重算）、活跃期权 ${summary.openOptionCount} 笔${addedText}、SGOV ${summary.sgovShares} 股（${summary.sgovEventCount} 条买卖流水 / ${summary.sgovMonthsUpdated} 个月分红）、出入金 ${summary.transferCount} 笔（净 ${fmtM(summary.netNewCashFlow)}）。已平仓记录及 A/H 股 / 锚定资产数据将完全保留，是否应用并同步云端？`,
+            confirmLabel:'确认校准',
+            danger:false,
+            onConfirm:()=>{
+              const next=applyRemote(patch);
+              stocksAutoRefreshedRef.current=false;
+              if(cloudUrl&&cloudPwd){
+                cloudLoaded.current=true;
+                pushCloud({...next,updatedAt:Date.now()});
+              }
+              showToast(`Schwab 对账校准完成：${summary.stockCount} 只股票 · ${summary.openOptionCount} 笔活跃期权 · SGOV ${summary.sgovShares} 股`,ACC.teal);
+              if(next.stocks?.length)setTimeout(()=>{refreshStockPrices({silent:true});},50);
+            },
+          });
+          return;
+        }
+        if(!hasRemoteSchema(parsed)){
+          showToast('文件格式不正确，未找到有效账户字段或 Schwab 流水',ACC.loss);
+          return;
+        }
+        const parts=[];
+        if(Array.isArray(parsed.positions))parts.push(`活跃期权 ${parsed.positions.length} 笔`);
+        if(Array.isArray(parsed.stocks))parts.push(`美股持仓 ${parsed.stocks.length} 只`);
+        if(Array.isArray(parsed.closed))parts.push(`已平仓 ${parsed.closed.length} 笔`);
+        if(parsed.sgov&&typeof parsed.sgov==='object')parts.push(`SGOV ${sgovCurrentShares(parsed.sgov)} 股`);
+        if(Array.isArray(parsed.usCashFlows))parts.push(`出入金 ${parsed.usCashFlows.length} 笔`);
+        if(Array.isArray(parsed.cnPositions))parts.push(`A/H 期权 ${parsed.cnPositions.length} 笔`);
+        const isPartial=!Array.isArray(parsed.closed)&&!Array.isArray(parsed.cnPositions);
         openConfirm({
-          title:'确认导入备份',
-          message:`即将从「${file.name}」恢复数据（${summary}），并同步覆盖当前本地与云端记录，是否继续？`,
-          confirmLabel:'确认恢复',
+          title:isPartial?'确认导入校准补丁':'确认导入备份',
+          message:`即将从「${file.name}」应用数据（${parts.join('、')||'账户配置'}）${isPartial?'；未包含的模块（如已平仓记录、A/H 股）将保持不变':''}，并同步到本地与云端，是否继续？`,
+          confirmLabel:isPartial?'确认应用':'确认恢复',
           danger:false,
           onConfirm:()=>{
             const next=applyRemote(parsed);
+            stocksAutoRefreshedRef.current=false;
             if(cloudUrl&&cloudPwd){
               cloudLoaded.current=true;
               pushCloud({...next,updatedAt:Date.now()});
             }
-            showToast('备份已恢复并同步',ACC.teal);
+            showToast(isPartial?'校准补丁已应用并同步':'备份已恢复并同步',ACC.teal);
           },
         });
-      }catch{
-        showToast('备份文件解析失败，请确认是有效的 JSON 文件',ACC.loss);
+      }catch(err){
+        showToast(`导入解析失败：${err?.message||'请确认是有效的 JSON 文件'}`,ACC.loss);
       }
     };
     reader.readAsText(file);
@@ -5945,14 +5996,14 @@ function App(){
     setExpanded(null);
   };
   const confirmClose=(pos,data)=>{
-    const {closePrice,closeDate,closeType,assignedShares,assignedCostPerShare,assignedNetCostPerShare,assignedStrike,assignedPremiumPerShare,assignedMarketValue,assignedTicker}=data;
+    const {closePrice,closeDate,closeType,assignedShares,assignedCostPerShare,assignedNetCostPerShare,assignedStrike,assignedPremiumPerShare,assignedMarketValue,assignedTicker,deductSgov}=data;
     const record={...pos,closePrice,closeDate,closeType,closedAt:Date.now(),...(closeType==='assigned'?{assignedShares,assignedCostPerShare,assignedNetCostPerShare,assignedStrike,assignedPremiumPerShare,assignedMarketValue}:{})};
     mutateClosed([record,...closed]);
     mutate(positions.filter(p=>p.id!==pos.id));
 
     if(closeType==='assigned'){
       const symbol=String(assignedTicker||pos.ticker).trim().toUpperCase();
-      const applied=applyAssignedSettlement(pos,{assignedShares,assignedCostPerShare,assignedNetCostPerShare,assignedMarketValue,assignedTicker:symbol,closeDate},stocks,sgov);
+      const applied=applyAssignedSettlement(pos,{assignedShares,assignedCostPerShare,assignedNetCostPerShare,assignedMarketValue,assignedTicker:symbol,closeDate,deductSgov},stocks,sgov);
       mutateStocks(applied.stocks);
       if(applied.sgov!==sgov)mutateSgov(applied.sgov);
       if(pos.type==='P'){
@@ -6071,7 +6122,7 @@ function App(){
         onClose={()=>setShowCloudModal(false)}/>}
       {rollTarget&&<RollModal pos={rollTarget} commPerSide={commPerSide}
         onConfirm={(data)=>confirmRoll(rollTarget,data)} onClose={()=>setRollTarget(null)}/>}
-      {closeTarget&&<CloseModal pos={closeTarget.pos} initialCloseType={closeTarget.initialCloseType} commPerSide={commPerSide}
+      {closeTarget&&<CloseModal pos={closeTarget.pos} initialCloseType={closeTarget.initialCloseType} commPerSide={commPerSide} sgov={sgov}
         onConfirm={(data)=>confirmClose(closeTarget.pos,data)} onClose={()=>setCloseTarget(null)}/>}
       <input ref={importInputRef} type="file" accept="application/json,.json" style={{display:'none'}} onChange={handleImportBackup}/>
 
@@ -6102,9 +6153,9 @@ function App(){
               a.href=url;a.download='optimus-backup-'+today()+'.json';a.click();
               URL.revokeObjectURL(url);
               showToast('备份已下载',ACC.teal);
-            }} className="btn btn-ghost" title="导出 JSON 备份" style={{fontSize:12,padding:'7px 11px'}}>{'💾 导出'}</button>
-            {/* 导入备份 */}
-            <button onClick={()=>importInputRef.current?.click()} className="btn btn-ghost" title="从 JSON 备份恢复" style={{fontSize:12,padding:'7px 11px'}}>{'📂 导入'}</button>
+            }} className="btn btn-ghost" title="导出 JSON 备份" style={{fontSize:12,padding:'7px 11px'}}>{'💾 备份'}</button>
+            {/* 导入备份 / Schwab 对账单校准 */}
+            <button onClick={()=>importInputRef.current?.click()} className="btn btn-ghost" title="导入 JSON 备份或 Schwab 券商流水对账单（自动校准美股持仓、活跃期权、SGOV 与出入金）" style={{fontSize:12,padding:'7px 11px'}}>{'📂 导入'}</button>
             {/* 云端同步状态 */}
             <button onClick={()=>setShowCloudModal(true)} className="btn btn-ghost"
               style={{fontSize:12,padding:'7px 12px',
