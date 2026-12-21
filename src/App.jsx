@@ -2608,14 +2608,18 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
   const [maxDte,setMaxDte]=useState('45');
   const [minAbsDelta,setMinAbsDelta]=useState('0.01');
   const [maxAbsDelta,setMaxAbsDelta]=useState('0.15');
-  const [minBid,setMinBid]=useState('0.5');
-  const [minAsk,setMinAsk]=useState('0.5');
-  const [minStockIv,setMinStockIv]=useState('50');
+  const [minBid,setMinBid]=useState('0.25');
+  const [minAsk,setMinAsk]=useState('0.35');
+  const [minStockIv,setMinStockIv]=useState('35');
   const [minOptIv,setMinOptIv]=useState('50');
-  const [maxOptIv,setMaxOptIv]=useState('160');
+  const [maxOptIv,setMaxOptIv]=useState('200');
   const [minAnnual,setMinAnnual]=useState('8');
   const [maxAnnual,setMaxAnnual]=useState('40');
   const [minVol,setMinVol]=useState('2');
+  const [appliedFilter,setAppliedFilter]=useState({
+    preset:'put',optType:'P',minDte:'25',maxDte:'45',minAbsDelta:'0.01',maxAbsDelta:'0.15',
+    minBid:'0.25',minAsk:'0.35',minStockIv:'35',minOptIv:'50',maxOptIv:'200',minAnnual:'8',maxAnnual:'40',minVol:'2',
+  });
   const [filtersOpen,setFiltersOpen]=useState(true);
   const [customTicker,setCustomTicker]=useState('');
   const [sortCol,setSortCol]=useState('annualPct');
@@ -2688,6 +2692,8 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
   const [scanLoading,setScanLoading]=useState(false);
   const [scanStatus,setScanStatus]=useState('');
   const [scanErrors,setScanErrors]=useState([]);
+  const autoScannedRef=React.useRef(false);
+  const loadedMetaRef=React.useRef({mode:'wheel',tickers:[]});
 
   // 单标的期权链状态
   const [chainTicker,setChainTicker]=useState('SOXL');
@@ -2709,42 +2715,11 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
   const [studioLoading,setStudioLoading]=useState(false);
   const [studioError,setStudioError]=useState('');
 
-  const applyPreset=(key)=>{
-    setPreset(key);
-    if(key==='put'){
-      setOptType('P');setMinDte('25');setMaxDte('45');
-      setMinAbsDelta('0.01');setMaxAbsDelta('0.15');
-      setMinBid('0.5');setMinAsk('0.5');
-      setMinStockIv('50');setMinOptIv('50');setMaxOptIv('160');
-      setMinAnnual('8');setMaxAnnual('40');setMinVol('2');
-      setSelectedTickers([...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])]);
-    }else if(key==='cc'){
-      // 高波正股备兑卖 Call 默认按周/双周（5~18天），Theta 衰减快、防大涨卖飞且每周灵活调档
-      setOptType('C');setMinDte('5');setMaxDte('18');
-      setMinAbsDelta('0.12');setMaxAbsDelta('0.30');
-      setMinBid('0.1');setMinAsk('0.1');
-      setMinStockIv('0');setMinOptIv('0');setMaxOptIv('300');
-      setMinAnnual('8');setMaxAnnual('200');setMinVol('1');
-      const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
-      setSelectedTickers(ccTickers.length?ccTickers:['SOXL','TQQQ','MSTR','IAU']);
-    }else if(key==='cc_monthly'){
-      // 低波 ETF（如 IAU）按月度（21~45天）避免周度权利金过薄
-      setOptType('C');setMinDte('21');setMaxDte('45');
-      setMinAbsDelta('0.12');setMaxAbsDelta('0.30');
-      setMinBid('0.1');setMinAsk('0.1');
-      setMinStockIv('0');setMinOptIv('0');setMaxOptIv('300');
-      setMinAnnual('5');setMaxAnnual('120');setMinVol('1');
-      const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
-      setSelectedTickers(ccTickers.length?ccTickers:['IAU','SOXL','TQQQ','MSTR']);
-    }else if(key==='leaps'){
-      setOptType('C');setMinDte('350');setMaxDte('500');
-      setMinAbsDelta('0.75');setMaxAbsDelta('0.85');
-      setMinBid('1');setMinAsk('1');
-      setMinStockIv('0');setMinOptIv('0');setMaxOptIv('100');
-      setMinAnnual('0');setMaxAnnual('500');setMinVol('1');
-      setSelectedTickers(['SPY','QQQ','SMH']);
-    }
-  };
+  const buildDraftFilter=()=>({
+    preset,optType,minDte,maxDte,minAbsDelta,maxAbsDelta,
+    minBid,minAsk,minStockIv,minOptIv,maxOptIv,minAnnual,maxAnnual,minVol,
+  });
+  const filterDirty=JSON.stringify(buildDraftFilter())!==JSON.stringify(appliedFilter);
 
   const toggleTicker=(t)=>{
     const u=t.toUpperCase();
@@ -2809,10 +2784,12 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     return list;
   };
 
-  const runScreener=async()=>{
-    const targets=selectedTickers.length?selectedTickers:['SOXL','TQQQ','MSTR'];
+  const runScreener=async(overrideTargets=null,overrideMode=null)=>{
+    const targets=Array.isArray(overrideTargets)&&overrideTargets.length
+      ?overrideTargets
+      :(selectedTickers.length?selectedTickers:['SOXL','TQQQ','MSTR','SPXL','LABU']);
+    const mode=overrideMode||(preset==='leaps'||Number(minDte)>=250?'leaps':'wheel');
     setScanLoading(true);setScanErrors([]);
-    const mode=preset==='leaps'||Number(minDte)>=250?'leaps':'wheel';
     const all=[];const errs=[];
     const batchSize=3;
     for(let i=0;i<targets.length;i+=batchSize){
@@ -2828,29 +2805,85 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
         }
       });
     }
+    loadedMetaRef.current={mode,tickers:[...targets]};
     setScanRows(all);
     setScanErrors(errs);
     setScanStatus(`已扫描 ${targets.length} 个标的，共获取 ${all.length} 条合约`);
     setScanLoading(false);
   };
 
+  const handleApplyFilter=async()=>{
+    const next=buildDraftFilter();
+    setAppliedFilter(next);
+    const desiredMode=next.preset==='leaps'||Number(next.minDte)>=250?'leaps':'wheel';
+    const targets=selectedTickers.length?selectedTickers:['SOXL','TQQQ','MSTR','SPXL','LABU'];
+    const loaded=loadedMetaRef.current;
+    const needFetch=!scanRows.length||loaded.mode!==desiredMode||targets.some(t=>!loaded.tickers.includes(t));
+    if(needFetch)await runScreener(targets,desiredMode);
+  };
+
+  const applyPreset=(key)=>{
+    setPreset(key);
+    let nextF;let nextTargets;
+    if(key==='put'){
+      nextF={preset:'put',optType:'P',minDte:'25',maxDte:'45',minAbsDelta:'0.01',maxAbsDelta:'0.15',minBid:'0.25',minAsk:'0.35',minStockIv:'35',minOptIv:'50',maxOptIv:'200',minAnnual:'8',maxAnnual:'40',minVol:'2'};
+      nextTargets=[...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])];
+    }else if(key==='cc'){
+      nextF={preset:'cc',optType:'C',minDte:'5',maxDte:'18',minAbsDelta:'0.12',maxAbsDelta:'0.30',minBid:'0.1',minAsk:'0.1',minStockIv:'0',minOptIv:'0',maxOptIv:'300',minAnnual:'8',maxAnnual:'200',minVol:'1'};
+      const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
+      nextTargets=ccTickers.length?ccTickers:['SOXL','TQQQ','MSTR','IAU'];
+    }else if(key==='cc_monthly'){
+      nextF={preset:'cc_monthly',optType:'C',minDte:'21',maxDte:'45',minAbsDelta:'0.12',maxAbsDelta:'0.30',minBid:'0.1',minAsk:'0.1',minStockIv:'0',minOptIv:'0',maxOptIv:'300',minAnnual:'5',maxAnnual:'120',minVol:'1'};
+      const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
+      nextTargets=ccTickers.length?ccTickers:['IAU','SOXL','TQQQ','MSTR'];
+    }else{
+      nextF={preset:'leaps',optType:'C',minDte:'350',maxDte:'500',minAbsDelta:'0.75',maxAbsDelta:'0.85',minBid:'1',minAsk:'1',minStockIv:'0',minOptIv:'0',maxOptIv:'100',minAnnual:'0',maxAnnual:'500',minVol:'1'};
+      nextTargets=['SPY','QQQ','SMH'];
+    }
+    setOptType(nextF.optType);setMinDte(nextF.minDte);setMaxDte(nextF.maxDte);
+    setMinAbsDelta(nextF.minAbsDelta);setMaxAbsDelta(nextF.maxAbsDelta);
+    setMinBid(nextF.minBid);setMinAsk(nextF.minAsk);
+    setMinStockIv(nextF.minStockIv);setMinOptIv(nextF.minOptIv);setMaxOptIv(nextF.maxOptIv);
+    setMinAnnual(nextF.minAnnual);setMaxAnnual(nextF.maxAnnual);setMinVol(nextF.minVol);
+    setSelectedTickers(nextTargets);
+    setAppliedFilter(nextF);
+    const desiredMode=key==='leaps'?'leaps':'wheel';
+    const loaded=loadedMetaRef.current;
+    if(!scanRows.length||loaded.mode!==desiredMode||nextTargets.some(t=>!loaded.tickers.includes(t))){
+      runScreener(nextTargets,desiredMode);
+    }
+  };
+
+  // 首次进入美股期权链默认自动拉取筛查数据
+  useEffect(()=>{
+    if(!active||subTab!=='screener'||autoScannedRef.current||scanLoading)return;
+    const initTargets=selectedTickers.length
+      ?selectedTickers
+      :(portfolioCtx.historyTickers.length?[...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])]:['SOXL','TQQQ','MSTR','SPXL','LABU']);
+    autoScannedRef.current=true;
+    runScreener(initTargets,'wheel');
+  },[active,subTab,selectedTickers.length,portfolioCtx.historyTickers.length]);
+
   const filteredRows=useMemo(()=>{
-    const nMinDte=Number(minDte)||0,nMaxDte=Number(maxDte)||9999;
-    const nMinD=Number(minAbsDelta)||0,nMaxD=Number(maxAbsDelta)||1;
-    const nMinBid=Number(minBid)||0,nMinAsk=Number(minAsk)||0;
-    const nMinStockIv=Number(minStockIv)||0;
-    const nMinOptIv=Number(minOptIv)||0,nMaxOptIv=Number(maxOptIv)||9999;
-    const nMinAnn=Number(minAnnual)||0,nMaxAnn=Number(maxAnnual)||9999;
-    const nMinVol=Number(minVol)||0;
+    const f=appliedFilter;
+    const nMinDte=Number(f.minDte)||0,nMaxDte=Number(f.maxDte)||9999;
+    const nMinD=Number(f.minAbsDelta)||0,nMaxD=Number(f.maxAbsDelta)||1;
+    const nMinBid=Number(f.minBid)||0,nMinAsk=Number(f.minAsk)||0;
+    const nMinStockIv=Number(f.minStockIv)||0;
+    const nMinOptIv=Number(f.minOptIv)||0,nMaxOptIv=Number(f.maxOptIv)||9999;
+    const nMinAnn=Number(f.minAnnual)||0,nMaxAnn=Number(f.maxAnnual)||9999;
+    const nMinVol=Number(f.minVol)||0;
+    const activeSet=selectedTickers.length?new Set(selectedTickers):null;
     const rows=scanRows.filter(r=>{
-      if(r.type!==optType)return false;
+      if(activeSet&&!activeSet.has(r.ticker))return false;
+      if(r.type!==f.optType)return false;
       if(r.dte<nMinDte||r.dte>nMaxDte)return false;
       if(r.absDelta==null||r.absDelta<nMinD||r.absDelta>nMaxD)return false;
       if(r.bid<nMinBid||r.ask<nMinAsk)return false;
       if(nMinStockIv>0&&(r.stockIV==null||r.stockIV<nMinStockIv))return false;
       if(nMinOptIv>0&&(r.iv==null||r.iv<nMinOptIv))return false;
       if(nMaxOptIv<9999&&r.iv!=null&&r.iv>nMaxOptIv)return false;
-      if(preset!=='leaps'){
+      if(f.preset!=='leaps'){
         if(r.annualPct==null||r.annualPct<nMinAnn||r.annualPct>nMaxAnn)return false;
       }
       if(r.vol<nMinVol)return false;
@@ -2861,7 +2894,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
       const av=a[sortCol]??-Infinity,bv=b[sortCol]??-Infinity;
       return (av===bv?0:(av>bv?1:-1))*dir;
     });
-  },[scanRows,optType,minDte,maxDte,minAbsDelta,maxAbsDelta,minBid,minAsk,minStockIv,minOptIv,maxOptIv,minAnnual,maxAnnual,minVol,preset,sortCol,sortDir]);
+  },[scanRows,appliedFilter,selectedTickers,sortCol,sortDir]);
 
   const loadSingleChain=async(ticker=chainTicker,mode=chainMode)=>{
     const t=String(ticker||'').trim().toUpperCase();
@@ -2890,16 +2923,17 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     }
   },[active,subTab]);
 
-  const loadStudioTicker=async(ticker=studioTicker)=>{
+  const loadStudioTicker=async(ticker=studioTicker,force=false)=>{
     const t=String(ticker||'').trim().toUpperCase();
     if(!t)return;
     setStudioTicker(t);setStudioError('');
-    if(aiChains[t]?.rows?.length){
+    if(!force&&aiChains[t]?.rows?.length){
       const exps=[...new Set(aiChains[t].rows.map(x=>x.expiry))].sort();
       const sweet=exps.find(e=>{const d=aiChains[t].rows.find(x=>x.expiry===e)?.dte||0;return d>=20&&d<=45;})||exps[0]||'';
       setStudioExp(sweet);
       return;
     }
+    if(force)cboeChainCache.delete(`${t}:wheel`);
     setStudioLoading(true);
     try{
       const chain=await fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel');
@@ -3093,11 +3127,41 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
             </button>
           ))}
         </div>
+        <div className="market-account-actions">
+          {subTab==='screener'&&(
+            <>
+              <button className="btn" onClick={handleApplyFilter} disabled={scanLoading}
+                style={{background:filterDirty?ACC.amber:ACC.amberSoft,color:filterDirty?'#090d16':ACC.amber,border:`1.5px solid ${ACC.amber}55`,fontWeight:700}}>
+                {filterDirty?'🔍 应用新条件':'🔍 执行筛选'}
+              </button>
+              <button className="btn btn-ghost" onClick={()=>runScreener()} disabled={scanLoading} style={{fontSize:12}}>
+                {scanLoading?'拉取中…':'↻ 刷新筛查数据'}
+              </button>
+            </>
+          )}
+          {subTab==='chain'&&(
+            <button className="btn" onClick={()=>loadSingleChain(chainTicker,chainMode)} disabled={chainLoading}
+              style={{background:ACC.tealBg,color:ACC.teal,border:`1.5px solid ${ACC.teal}44`,fontWeight:600}}>
+              {chainLoading?'拉取中…':`↻ 刷新 ${chainTicker} 期权链`}
+            </button>
+          )}
+          {subTab==='ai'&&(
+            <>
+              <button className="btn btn-ghost" onClick={()=>loadStudioTicker(studioTicker,true)} disabled={studioLoading} style={{fontSize:12}}>
+                {studioLoading?'刷新中…':`↻ 刷新 ${studioTicker} 策略图`}
+              </button>
+              <button className="btn" onClick={runAiAdvisor} disabled={aiLoading}
+                style={{background:aiLoading?V('line'):ACC.teal,color:aiLoading?V('dim'):'#090d16',fontWeight:700}}>
+                {aiLoading?'扫描中…':'⚡ 扫描全账户策略'}
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {subTab==='screener'&&(
         <div>
-          <div className="glass-card" style={{padding:'14px 18px',marginBottom:12}}>
+          <div className="glass-card" style={{padding:'14px 18px',marginBottom:12}} onKeyDown={e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT')handleApplyFilter();}}>
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10,marginBottom:10}}>
               <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
                 <span style={{fontSize:11,color:V('faint'),fontFamily:'IBM Plex Mono,monospace'}}>预设模板：</span>
@@ -3108,9 +3172,9 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
               </div>
               <div style={{display:'flex',gap:8,alignItems:'center'}}>
                 <button className="btn btn-ghost" onClick={()=>setFiltersOpen(v=>!v)} style={{fontSize:12}}>{filtersOpen?'收起条件':'展开条件'}</button>
-                <button className="btn" onClick={runScreener} disabled={scanLoading}
+                <button className="btn" onClick={handleApplyFilter} disabled={scanLoading}
                   style={{background:scanLoading?V('line'):ACC.amber,color:scanLoading?V('dim'):'#090d16',fontWeight:700,padding:'7px 16px'}}>
-                  {scanLoading?'扫描中…':'🔍 开始扫描'}
+                  {scanLoading?'扫描中…':(filterDirty?'🔍 应用筛选 *':'🔍 执行筛选')}
                 </button>
               </div>
             </div>
@@ -3708,12 +3772,16 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
   const [optType,setOptType]=useState('P');
   const [minDte,setMinDte]=useState('15');
   const [maxDte,setMaxDte]=useState('75');
-  const [minAbsDelta,setMinAbsDelta]=useState('0.03');
+  const [minAbsDelta,setMinAbsDelta]=useState('0.02');
   const [maxAbsDelta,setMaxAbsDelta]=useState('0.22');
-  const [minOptIv,setMinOptIv]=useState('12');
-  const [maxOptIv,setMaxOptIv]=useState('80');
-  const [minAnnual,setMinAnnual]=useState('5');
-  const [minOi,setMinOi]=useState('50');
+  const [minOptIv,setMinOptIv]=useState('10');
+  const [maxOptIv,setMaxOptIv]=useState('100');
+  const [minAnnual,setMinAnnual]=useState('4');
+  const [minOi,setMinOi]=useState('20');
+  const [appliedFilter,setAppliedFilter]=useState({
+    preset:'put',optType:'P',minDte:'15',maxDte:'75',minAbsDelta:'0.02',maxAbsDelta:'0.22',
+    minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'20',
+  });
   const [filtersOpen,setFiltersOpen]=useState(true);
   const [selectedSymbols,setSelectedSymbols]=useState(['510500','588000','MO']);
   const [sortCol,setSortCol]=useState('annualPct');
@@ -3723,6 +3791,8 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
   const [scanLoading,setScanLoading]=useState(false);
   const [scanStatus,setScanStatus]=useState('');
   const [scanErrors,setScanErrors]=useState([]);
+  const autoScannedRef=React.useRef(false);
+  const loadedSymbolsRef=React.useRef([]);
 
   // 单标的期权链状态
   const [chainSymbol,setChainSymbol]=useState('510500');
@@ -3750,6 +3820,9 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
     if(v==null||!Number.isFinite(Number(v)))return '—';
     return sym==='MO'?fmt(v,0):fmt(v,3);
   };
+
+  const buildDraftFilter=()=>({preset,optType,minDte,maxDte,minAbsDelta,maxAbsDelta,minOptIv,maxOptIv,minAnnual,minOi});
+  const filterDirty=JSON.stringify(buildDraftFilter())!==JSON.stringify(appliedFilter);
 
   const normalizeCnContracts=(payload)=>{
     const sym=String(payload?.symbol||'').toUpperCase();
@@ -3800,30 +3873,12 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
     });
   };
 
-  const applyPreset=(key)=>{
-    setPreset(key);
-    if(key==='put'){
-      setOptType('P');setMinDte('15');setMaxDte('75');
-      setMinAbsDelta('0.03');setMaxAbsDelta('0.22');
-      setMinOptIv('12');setMaxOptIv('80');
-      setMinAnnual('5');setMinOi('50');
-    }else if(key==='call'){
-      setOptType('C');setMinDte('10');setMaxDte('55');
-      setMinAbsDelta('0.08');setMaxAbsDelta('0.32');
-      setMinOptIv('10');setMaxOptIv('80');
-      setMinAnnual('5');setMinOi('30');
-    }else{
-      setOptType('ALL');setMinDte('7');setMaxDte('90');
-      setMinAbsDelta('0.02');setMaxAbsDelta('0.40');
-      setMinOptIv('0');setMaxOptIv('150');
-      setMinAnnual('3');setMinOi('0');
-    }
-  };
-
   const toggleSymbol=(sym)=>setSelectedSymbols(prev=>prev.includes(sym)?prev.filter(x=>x!==sym):[...prev,sym]);
 
-  const runScreener=async()=>{
-    const targets=selectedSymbols.length?selectedSymbols:['510500','588000','MO'];
+  const runScreener=async(overrideTargets=null)=>{
+    const targets=Array.isArray(overrideTargets)&&overrideTargets.length
+      ?overrideTargets
+      :(selectedSymbols.length?selectedSymbols:['510500','588000','MO']);
     setScanLoading(true);setScanErrors([]);
     const all=[];const errs=[];
     setScanStatus(`正在并发拉取 ${targets.map(s=>targetMeta(s).short).join(' / ')} 近月与次月期权链…`);
@@ -3848,19 +3903,57 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
         }
       });
     }
+    loadedSymbolsRef.current=[...targets];
     setScanRows(all);
     setScanErrors(errs);
     setScanStatus(`已扫描 ${targets.length} 个 A 股核心标的，共获取 ${all.length} 条合约`);
     setScanLoading(false);
   };
 
+  const handleApplyFilter=async()=>{
+    const next=buildDraftFilter();
+    setAppliedFilter(next);
+    const targets=selectedSymbols.length?selectedSymbols:['510500','588000','MO'];
+    if(!scanRows.length||targets.some(s=>!loadedSymbolsRef.current.includes(s))){
+      await runScreener(targets);
+    }
+  };
+
+  const applyPreset=(key)=>{
+    setPreset(key);
+    let nextF;
+    if(key==='put'){
+      nextF={preset:'put',optType:'P',minDte:'15',maxDte:'75',minAbsDelta:'0.02',maxAbsDelta:'0.22',minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'20'};
+    }else if(key==='call'){
+      nextF={preset:'call',optType:'C',minDte:'10',maxDte:'55',minAbsDelta:'0.08',maxAbsDelta:'0.32',minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'10'};
+    }else{
+      nextF={preset:'all',optType:'ALL',minDte:'7',maxDte:'90',minAbsDelta:'0.02',maxAbsDelta:'0.40',minOptIv:'0',maxOptIv:'150',minAnnual:'3',minOi:'0'};
+    }
+    setOptType(nextF.optType);setMinDte(nextF.minDte);setMaxDte(nextF.maxDte);
+    setMinAbsDelta(nextF.minAbsDelta);setMaxAbsDelta(nextF.maxAbsDelta);
+    setMinOptIv(nextF.minOptIv);setMaxOptIv(nextF.maxOptIv);
+    setMinAnnual(nextF.minAnnual);setMinOi(nextF.minOi);
+    setAppliedFilter(nextF);
+    if(!scanRows.length)runScreener(selectedSymbols);
+  };
+
+  // 首次进入 A 股期权链默认自动拉取三标的筛查数据
+  useEffect(()=>{
+    if(!active||subTab!=='screener'||autoScannedRef.current||scanLoading)return;
+    autoScannedRef.current=true;
+    runScreener(selectedSymbols);
+  },[active,subTab]);
+
   const filteredRows=useMemo(()=>{
-    const nMinDte=Number(minDte)||0,nMaxDte=Number(maxDte)||9999;
-    const nMinD=Number(minAbsDelta)||0,nMaxD=Number(maxAbsDelta)||1;
-    const nMinIv=Number(minOptIv)||0,nMaxIv=Number(maxOptIv)||9999;
-    const nMinAnn=Number(minAnnual)||0,nMinOi=Number(minOi)||0;
+    const f=appliedFilter;
+    const nMinDte=Number(f.minDte)||0,nMaxDte=Number(f.maxDte)||9999;
+    const nMinD=Number(f.minAbsDelta)||0,nMaxD=Number(f.maxAbsDelta)||1;
+    const nMinIv=Number(f.minOptIv)||0,nMaxIv=Number(f.maxOptIv)||9999;
+    const nMinAnn=Number(f.minAnnual)||0,nMinOi=Number(f.minOi)||0;
+    const activeSet=selectedSymbols.length?new Set(selectedSymbols):null;
     const rows=scanRows.filter(r=>{
-      if(optType!=='ALL'&&r.type!==optType)return false;
+      if(activeSet&&!activeSet.has(r.symbol))return false;
+      if(f.optType!=='ALL'&&r.type!==f.optType)return false;
       if(r.dte<nMinDte||r.dte>nMaxDte)return false;
       if(r.absDelta==null||r.absDelta<nMinD||r.absDelta>nMaxD)return false;
       if(nMinIv>0&&(r.iv==null||r.iv<nMinIv))return false;
@@ -3874,7 +3967,7 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
       const av=a[sortCol]??-Infinity,bv=b[sortCol]??-Infinity;
       return (av===bv?0:(av>bv?1:-1))*dir;
     });
-  },[scanRows,optType,minDte,maxDte,minAbsDelta,maxAbsDelta,minOptIv,maxOptIv,minAnnual,minOi,sortCol,sortDir]);
+  },[scanRows,appliedFilter,selectedSymbols,sortCol,sortDir]);
 
   const loadSingleChain=async(sym=chainSymbol,month='',force=false)=>{
     setChainSymbol(sym);setChainLoading(true);setChainError('');
@@ -3896,16 +3989,16 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
     }
   },[active,subTab]);
 
-  const loadStudioSymbol=async(sym=studioSymbol,month='')=>{
+  const loadStudioSymbol=async(sym=studioSymbol,month='',force=false)=>{
     setStudioSymbol(sym);setStudioError('');
     const key=`${sym}:${month||'near'}`;
-    if(studioChains[key]?.rows?.length){
+    if(!force&&studioChains[key]?.rows?.length){
       setStudioMonth(studioChains[key].payload.selectedMonth||'');
       return;
     }
     setStudioLoading(true);
     try{
-      const payload=await fetchCnOptionSnapshot(sym,month,false,true);
+      const payload=await fetchCnOptionSnapshot(sym,month,force,true);
       const rows=normalizeCnContracts(payload);
       const selM=payload.selectedMonth||'';
       setStudioChains(prev=>({...prev,[`${sym}:near`]:month?prev[`${sym}:near`]:{payload,rows},[`${sym}:${selM}`]:{payload,rows}}));
@@ -4025,11 +4118,41 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
             </button>
           ))}
         </div>
+        <div className="market-account-actions">
+          {subTab==='screener'&&(
+            <>
+              <button className="btn" onClick={handleApplyFilter} disabled={scanLoading}
+                style={{background:filterDirty?ACC.amber:ACC.amberSoft,color:filterDirty?'#090d16':ACC.amber,border:`1.5px solid ${ACC.amber}55`,fontWeight:700}}>
+                {filterDirty?'🔍 应用新条件':'🔍 执行筛选'}
+              </button>
+              <button className="btn btn-ghost" onClick={()=>runScreener()} disabled={scanLoading} style={{fontSize:12}}>
+                {scanLoading?'拉取中…':'↻ 刷新A股筛查'}
+              </button>
+            </>
+          )}
+          {subTab==='chain'&&(
+            <button className="btn" onClick={()=>loadSingleChain(chainSymbol,chainMonth,true)} disabled={chainLoading}
+              style={{background:ACC.tealBg,color:ACC.teal,border:`1.5px solid ${ACC.teal}44`,fontWeight:600}}>
+              {chainLoading?'拉取中…':`↻ 刷新 ${targetMeta(chainSymbol).short} 期权链`}
+            </button>
+          )}
+          {subTab==='strategy'&&(
+            <>
+              <button className="btn btn-ghost" onClick={()=>loadStudioSymbol(studioSymbol,studioMonth,true)} disabled={studioLoading} style={{fontSize:12}}>
+                {studioLoading?'刷新中…':`↻ 刷新 ${targetMeta(studioSymbol).short} 策略图`}
+              </button>
+              <button className="btn" onClick={scanAllCnStrategies} disabled={allScanLoading}
+                style={{background:allScanLoading?V('line'):ACC.teal,color:allScanLoading?V('dim'):'#090d16',fontWeight:700}}>
+                {allScanLoading?'扫描中…':'⚡ 扫描三标的策略'}
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {subTab==='screener'&&(
         <div>
-          <div className="glass-card" style={{padding:'14px 18px',marginBottom:12}}>
+          <div className="glass-card" style={{padding:'14px 18px',marginBottom:12}} onKeyDown={e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT')handleApplyFilter();}}>
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10,marginBottom:10}}>
               <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
                 <span style={{fontSize:11,color:V('faint'),fontFamily:'IBM Plex Mono,monospace'}}>预设模板：</span>
@@ -4039,9 +4162,9 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[]}){
               </div>
               <div style={{display:'flex',gap:8,alignItems:'center'}}>
                 <button className="btn btn-ghost" onClick={()=>setFiltersOpen(v=>!v)} style={{fontSize:12}}>{filtersOpen?'收起条件':'展开条件'}</button>
-                <button className="btn" onClick={runScreener} disabled={scanLoading}
+                <button className="btn" onClick={handleApplyFilter} disabled={scanLoading}
                   style={{background:scanLoading?V('line'):ACC.amber,color:scanLoading?V('dim'):'#090d16',fontWeight:700,padding:'7px 16px'}}>
-                  {scanLoading?'扫描中…':'🔍 开始扫描'}
+                  {scanLoading?'扫描中…':(filterDirty?'🔍 应用筛选 *':'🔍 执行筛选')}
                 </button>
               </div>
             </div>
