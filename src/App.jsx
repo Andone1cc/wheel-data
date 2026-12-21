@@ -458,20 +458,25 @@ function cnStockQuoteSymbol(market,ticker){
 async function fetchCnStockQuote(market,ticker){
   const quoteSymbol=cnStockQuoteSymbol(market,ticker);
   if(!quoteSymbol)return{quoteSymbol:'',price:null,name:null};
-  const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
-  try{
-    const response=await fetch(`${proxyBase}/api/quote/${encodeURIComponent(quoteSymbol)}`,{signal:AbortSignal.timeout(8000)});
-    const data=await response.json();
-    return{
-      quoteSymbol,
-      price:data?.price??null,
-      name:data?.name||null,
-      source:data?.source||null,
-      quoteTime:data?.quoteTime||null,
-      freshness:data?.freshness||null,
-      stale:data?.stale===true,
-    };
-  }catch{return{quoteSymbol,price:null,name:null};}
+  for(const proxyBase of getApiBaseCandidates()){
+    try{
+      const response=await fetch(`${proxyBase}/api/quote/${encodeURIComponent(quoteSymbol)}`,{signal:AbortSignal.timeout(8000)});
+      if(!response.ok)continue;
+      const data=await response.json();
+      if(data?.price!=null||data?.name){
+        return{
+          quoteSymbol,
+          price:data?.price??null,
+          name:data?.name||null,
+          source:data?.source||null,
+          quoteTime:data?.quoteTime||null,
+          freshness:data?.freshness||null,
+          stale:data?.stale===true,
+        };
+      }
+    }catch{}
+  }
+  return{quoteSymbol,price:null,name:null};
 }
 
 const CN_STOCK_QUOTE_CACHE_PREFIX='whl-cn-stock-quote-v1-';
@@ -509,8 +514,7 @@ async function fetchCnStockQuoteCached(market,ticker,force=false){
 
 async function fetchAnchorMetrics(force=false){
   const query=force?`?refresh=${Date.now()}`:'';
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
       const response=await fetch(`${proxyBase}/api/anchor-metrics${query}`,{signal:AbortSignal.timeout(9000),cache:force?'no-store':'default'});
       if(response.ok)return await response.json();
@@ -520,8 +524,7 @@ async function fetchAnchorMetrics(force=false){
 }
 
 async function fetchAnchorEtfQuote(force=false){
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
       const cacheParam=force?`?refresh=${Date.now()}`:'';
       const response=await fetch(`${proxyBase}/api/quote/159307.SZ${cacheParam}`,{signal:AbortSignal.timeout(8000),cache:force?'no-store':'default'});
@@ -534,11 +537,10 @@ async function fetchAnchorEtfQuote(force=false){
 }
 
 async function fetchAnchorDividends(force=false){
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
       const query=force?`?refresh=${Date.now()}`:'';
-      const response=await fetch(`${proxyBase}/api/anchor-dividends${query}`,{signal:AbortSignal.timeout(9000),cache:force?'no-store':'default'});
+      const response=await fetch(`${proxyBase}/api/anchor-dividends${query}`,{signal:AbortSignal.timeout(12000),cache:force?'no-store':'default'});
       if(response.ok)return await response.json();
     }catch(error){console.warn('anchor dividend history fetch:',proxyBase,error.message);}
   }
@@ -546,11 +548,10 @@ async function fetchAnchorDividends(force=false){
 }
 
 async function fetchAnchorUsYields(force=false){
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
       const query=force?`?refresh=${Date.now()}`:'';
-      const response=await fetch(`${proxyBase}/api/us-anchor-yields${query}`,{signal:AbortSignal.timeout(12000),cache:force?'no-store':'default'});
+      const response=await fetch(`${proxyBase}/api/us-anchor-yields${query}`,{signal:AbortSignal.timeout(15000),cache:force?'no-store':'default'});
       if(response.ok)return await response.json();
     }catch(error){console.warn('US anchor yields fetch:',proxyBase,error.message);}
   }
@@ -558,8 +559,7 @@ async function fetchAnchorUsYields(force=false){
 }
 
 async function fetchCapitolTrades(force=false){
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
       const query=force?`?refresh=${Date.now()}`:'';
       const response=await fetch(`${proxyBase}/api/capitol-trades${query}`,{signal:AbortSignal.timeout(15000),cache:force?'no-store':'default'});
@@ -570,11 +570,10 @@ async function fetchCapitolTrades(force=false){
 }
 
 async function fetchQqqStrategySnapshot(force=false){
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
-      // 页面只读取后台任务生成的缓存，不在用户点击或轮询时访问 Yahoo/Stooq。
-      const response=await fetch(`${proxyBase}/api/qqq-strategy?read=${Date.now()}`,{signal:AbortSignal.timeout(8000),cache:'no-store'});
+      // 页面优先读取后台缓存；若滞后超过 4 天由服务端自动触发一次自愈刷新。
+      const response=await fetch(`${proxyBase}/api/qqq-strategy?read=${Date.now()}`,{signal:AbortSignal.timeout(15000),cache:'no-store'});
       if(response.ok)return await response.json();
     }catch(error){console.warn('QQQ strategy snapshot fetch:',proxyBase,error.message);}
   }
@@ -582,9 +581,8 @@ async function fetchQqqStrategySnapshot(force=false){
 }
 
 async function refreshQqqStrategyCache(){
-  const bases=[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin].filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
   const pwd=localStorage.getItem('whl-cloud-pwd')||'';
-  for(const proxyBase of bases){
+  for(const proxyBase of getApiBaseCandidates()){
     try{
       const response=await fetch(`${proxyBase}/api/qqq-strategy/refresh`,{
         method:'POST',
@@ -600,12 +598,7 @@ async function refreshQqqStrategyCache(){
 }
 
 async function fetchStockCloseOnDate(ticker,date,{force=false}={}){
-  const host=window.location.hostname;
-  const preferOrigin=['localhost','127.0.0.1',''].includes(host)||host.endsWith('.vercel.app');
-  const candidates=preferOrigin
-    ?[window.location.origin,localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL]
-    :[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin];
-  const bases=candidates.filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
+  const bases=getApiBaseCandidates();
   const params=new URLSearchParams({date:String(date)});
   // 到期日当天可能先拿到前一交易日收盘价；自动结算重试时绕过 CDN/浏览器缓存。
   if(force)params.set('refresh',String(Math.floor(Date.now()/300000)));
@@ -691,10 +684,10 @@ function normalizeCboeOption(option,meta={}){
   return{
     price:price||(bid&&ask?(bid+ask)/2:null),
     bid,ask,delta:n(option.delta),iv:n(option.iv),
-    source:'CBOE',
+    source:meta.source||'CBOE',
     quoteTime:meta.quoteTime||null,
     receivedAt:meta.receivedAt||new Date().toISOString(),
-    freshness:'delayed',
+    freshness:meta.freshness||'delayed',
   };
 }
 
@@ -705,25 +698,30 @@ async function fetchOptionChainCBOE(ticker, signal){
   if(cached&&Date.now()-cached.savedAt<CBOE_CHAIN_CACHE_MS)return cached.payload;
   if(cboeChainPending.has(key))return cboeChainPending.get(key);
   const pending=(async()=>{
-    const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
-    const res=await fetch(`${proxyBase}/api/cboe/${encodeURIComponent(key)}`,{signal:signal||AbortSignal.timeout(12000)});
-    if(!res.ok)throw new Error(`CBOE ${key} HTTP ${res.status}`);
-    const data=await res.json();
-    const dd=data?.data||{};
-    const options=Array.isArray(dd.options)?dd.options:[];
-    if(!options.length)throw new Error(`CBOE ${key} empty option chain`);
-    const n=v=>{const x=Number(v);return Number.isFinite(x)?x:null;};
-    const iv30=n(dd.iv30), hi=n(dd.iv30_one_year_high), lo=n(dd.iv30_one_year_low);
-    return{
-      options,
-      stockPrice:n(dd.current_price)||n(dd.close)||n(dd.prev_day_close),
-      stockIV:iv30,stockHV:null,
-      ivRank:(iv30!=null&&hi!=null&&lo!=null&&hi>lo)?Math.round((iv30-lo)/(hi-lo)*100):null,
-      source:data?.source||'CBOE',
-      quoteTime:data?.quoteTime||dd.quote_time||dd.timestamp||dd.last_updated||null,
-      receivedAt:data?.receivedAt||new Date().toISOString(),
-      freshness:data?.freshness||'delayed',
-    };
+    let lastError=null;
+    for(const proxyBase of getApiBaseCandidates()){
+      try{
+        const res=await fetch(`${proxyBase}/api/cboe/${encodeURIComponent(key)}`,{signal:signal||AbortSignal.timeout(12000)});
+        if(!res.ok){lastError=new Error(`CBOE ${key} HTTP ${res.status}`);continue;}
+        const data=await res.json();
+        const dd=data?.data||{};
+        const options=Array.isArray(dd.options)?dd.options:[];
+        if(!options.length){lastError=new Error(`CBOE ${key} empty option chain`);continue;}
+        const n=v=>{const x=Number(v);return Number.isFinite(x)?x:null;};
+        const iv30=n(dd.iv30), hi=n(dd.iv30_one_year_high), lo=n(dd.iv30_one_year_low);
+        return{
+          options,
+          stockPrice:n(dd.current_price)||n(dd.close)||n(dd.prev_day_close),
+          stockIV:iv30,stockHV:null,
+          ivRank:(iv30!=null&&hi!=null&&lo!=null&&hi>lo)?Math.round((iv30-lo)/(hi-lo)*100):null,
+          source:data?.source||'CBOE',
+          quoteTime:data?.quoteTime||dd.quote_time||dd.timestamp||dd.last_updated||null,
+          receivedAt:data?.receivedAt||new Date().toISOString(),
+          freshness:data?.freshness||'delayed',
+        };
+      }catch(e){lastError=e;}
+    }
+    throw lastError||new Error(`CBOE ${key} 暂不可用`);
   })();
   cboeChainPending.set(key,pending);
   try{
@@ -765,15 +763,17 @@ async function fetchOptionPriceFinnhub(ticker, expDate, strike, type, fhKey){
 ═══════════════════════════════════════════════════ */
 async function fetchOptionPriceYahooChart(ticker, expDate, strike, type){
   const symbol=buildOCCSymbol(ticker, expDate, type, strike);
-  const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
-  try{
-    const res=await fetch(`${proxyBase}/api/quote/${encodeURIComponent(symbol)}`,{signal:AbortSignal.timeout(10000)});
-    if(!res.ok) return null;
-    const data=await res.json();
-    const price=finitePrice(data?.price);
-    if(!price) return null;
-    return{price, bid:null, ask:null, source:data?.source||'Yahoo', quoteTime:data?.quoteTime||null};
-  }catch(e){return null;}
+  for(const proxyBase of getApiBaseCandidates()){
+    try{
+      const res=await fetch(`${proxyBase}/api/quote/${encodeURIComponent(symbol)}`,{signal:AbortSignal.timeout(10000)});
+      if(!res.ok) continue;
+      const data=await res.json();
+      const price=finitePrice(data?.price);
+      if(!price) continue;
+      return{price, bid:null, ask:null, source:data?.source||'Yahoo', quoteTime:data?.quoteTime||null};
+    }catch{}
+  }
+  return null;
 }
 
 /* ── 三源瀑布：CBOE（主） → Finnhub → Yahoo ── */
@@ -1816,19 +1816,11 @@ function WatchlistPanel(){
         const price=(sumData.status==='success'&&sumData.data)?sumData.data.stock_price||sumData.data.last_price:null;
         results[code]={price:price};
 
-        // ── 2. CBOE：IV30 / IV Rank ──
+        // ── 2. CBOE / Nasdaq 期权链：IV30 / IV Rank ──
         try{
-          const cboeRes=await fetch(proxyBase+'/api/cboe/'+display,{signal:AbortSignal.timeout(10000)});
-          if(cboeRes.ok){
-            const cboe=await cboeRes.json();
-            const dd=cboe&&cboe.data;
-            if(dd){
-              const iv30=dd.iv30?Number(dd.iv30):null;
-              const hi=dd.iv30_one_year_high?Number(dd.iv30_one_year_high):null;
-              const lo=dd.iv30_one_year_low?Number(dd.iv30_one_year_low):null;
-              const ivRank=(iv30!=null&&hi!=null&&lo!=null&&hi>lo)?Math.round((iv30-lo)/(hi-lo)*100):null;
-              Object.assign(results[code],{iv30:iv30,ivRank:ivRank});
-            }
+          const chain=await fetchOptionChainCBOE(display,AbortSignal.timeout(10000));
+          if(chain){
+            Object.assign(results[code],{iv30:chain.stockIV,ivRank:chain.ivRank});
           }
         }catch{}
 
