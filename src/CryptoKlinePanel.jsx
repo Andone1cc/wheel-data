@@ -48,12 +48,6 @@ async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], 
   return data;
 }
 
-function mapLineStyle(style) {
-  if (style === 'solid') return LineStyle.Solid;
-  if (style === 'dotted') return LineStyle.Dotted;
-  return LineStyle.Dashed;
-}
-
 export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [symbol, setSymbol] = useState('ETH');
   const [customInput, setCustomInput] = useState('');
@@ -64,11 +58,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [scanLoading, setScanLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // 图表叠加层开关
+  // 图表叠加层开关（简洁模式）
   const [showEma, setShowEma] = useState(true);
-  const [show4hLevels, setShow4hLevels] = useState(true);
-  const [show1hLevels, setShow1hLevels] = useState(true);
-  const [showMarkers, setShowMarkers] = useState(true);
+  const [showPivots, setShowPivots] = useState(true);
   const [showOsc, setShowOsc] = useState(true);
   const [buffTab, setBuffTab] = useState('AUTO'); // AUTO | LONG | SHORT
 
@@ -165,7 +157,11 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
 
-  // ── 渲染 TradingView Lightweight Charts (v5 多窗格原生联动) ──
+  const DEFAULT_BARS = 70;
+  const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
+  const ema200Color = theme === 'light' ? '#f87171' : '#fca5a5'; // 浅红色
+
+  // ── 渲染 TradingView Lightweight Charts (v5 多窗格原生联动 · 极简清晰版) ──
   useEffect(() => {
     const host = chartHostRef.current;
     if (!host || !active || !activeTfObj?.candles?.length) return undefined;
@@ -173,10 +169,10 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const isLight = theme === 'light';
     const bgColor = isLight ? '#ffffff' : '#0b111d';
     const textColor = isLight ? '#475569' : '#94a3b8';
-    const gridColor = isLight ? 'rgba(148,163,184,0.16)' : 'rgba(148,163,184,0.08)';
-    const borderColor = isLight ? '#e2e8f0' : 'rgba(148,163,184,0.18)';
+    const gridColor = isLight ? 'rgba(148,163,184,0.14)' : 'rgba(148,163,184,0.06)';
+    const borderColor = isLight ? '#e2e8f0' : 'rgba(148,163,184,0.16)';
 
-    const chartHeight = showOsc ? 520 : 410;
+    const chartHeight = showOsc ? 520 : 420;
     const chart = createChart(host, {
       width: host.clientWidth || 760,
       height: chartHeight,
@@ -192,19 +188,20 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: 'rgba(245,183,49,0.45)', width: 1, style: LineStyle.Dashed },
-        horzLine: { color: 'rgba(245,183,49,0.45)', width: 1, style: LineStyle.Dashed },
+        vertLine: { color: 'rgba(148,163,184,0.45)', width: 1, style: LineStyle.Dashed },
+        horzLine: { color: 'rgba(148,163,184,0.45)', width: 1, style: LineStyle.Dashed },
       },
       rightPriceScale: {
         borderColor,
-        scaleMargins: { top: 0.08, bottom: 0.08 },
+        scaleMargins: { top: 0.1, bottom: 0.1 },
       },
       timeScale: {
         borderColor,
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 10,
-        barSpacing: timeframe === '4h' ? 9 : timeframe === '1h' ? 8 : 7,
+        rightOffset: 5,
+        barSpacing: 11,
+        minBarSpacing: 4,
       },
       handleScroll: {
         mouseWheel: true,
@@ -220,6 +217,14 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     });
     chartApiRef.current = chart;
 
+    const candles = activeTfObj.candles;
+    const total = candles.length;
+    const latestCandle = candles[total - 1];
+    const visWindow = candles.slice(-DEFAULT_BARS);
+    const visHigh = Math.max(...visWindow.map((c) => c.high));
+    const visLow = Math.min(...visWindow.map((c) => c.low));
+    const visRange = Math.max(visHigh - visLow, activeTfObj.spot * 0.01);
+
     const pf = pricePrecision(activeTfObj.spot);
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#26a69a',
@@ -230,75 +235,126 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       priceFormat: { type: 'price', precision: pf.precision, minMove: pf.minMove },
     }, 0);
 
-    candleSeries.setData(activeTfObj.candles);
+    candleSeries.setData(candles);
 
-    // EMA 21 / 55 / 200 曲线
     const ema21Map = new Map(activeTfObj.ema21.map((x) => [x.time, x.value]));
-    const ema55Map = new Map(activeTfObj.ema55.map((x) => [x.time, x.value]));
     const ema200Map = new Map(activeTfObj.ema200.map((x) => [x.time, x.value]));
     const oscMap = new Map(activeTfObj.osc.map((x) => [x.time, x]));
 
+    // 仅保留 EMA21（浅绿）与 EMA200（浅红）；右侧不堆标签，避免视觉杂乱
     if (showEma) {
       if (activeTfObj.ema21.length) {
         const s21 = chart.addSeries(LineSeries, {
-          color: '#f5b731',
+          color: ema21Color,
           lineWidth: 2,
           priceLineVisible: false,
-          lastValueVisible: true,
-          title: 'EMA21',
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
         }, 0);
         s21.setData(activeTfObj.ema21);
       }
-      if (activeTfObj.ema55.length) {
-        const s55 = chart.addSeries(LineSeries, {
-          color: '#3dd68c',
-          lineWidth: 1,
-          lineStyle: LineStyle.Solid,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          title: 'EMA55',
-        }, 0);
-        s55.setData(activeTfObj.ema55);
-      }
       if (activeTfObj.ema200.length) {
+        const last200 = activeTfObj.ema200[activeTfObj.ema200.length - 1]?.value;
+        // 若 EMA200 远离当前 70 根可见区间（超过区间高度 65%），不参与自动纵轴缩放，防止把 K 线压扁
+        const ema200Far = last200 != null && (last200 > visHigh + visRange * 0.65 || last200 < visLow - visRange * 0.65);
         const s200 = chart.addSeries(LineSeries, {
-          color: '#38bdf8',
+          color: ema200Color,
           lineWidth: 2,
           priceLineVisible: false,
-          lastValueVisible: true,
-          title: 'EMA200',
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+          ...(ema200Far ? { autoscaleInfoProvider: () => null } : {}),
         }, 0);
         s200.setData(activeTfObj.ema200);
       }
     }
 
-    // 4H / 1H 关键位置水平线（切 15m / 5m 也能保留 4H & 1H 防线）
-    const levelsToDraw = (activeAnalysis?.overlayLevels || []).filter((lv) => {
-      if (lv.tf === '4H' && !show4hLevels) return false;
-      if (lv.tf === '1H' && !show1hLevels) return false;
-      // 在 4H 本身看 EMA21/200 时已经画了曲线，避免重复水平线杂乱；切到 1H/15m/5m 时显示 4H EMA 投影线！
-      if (timeframe === '4h' && showEma && (lv.id === '4h-ema21' || lv.id === '4h-ema200')) return false;
-      if (timeframe === '1h' && showEma && lv.id === '1h-ema21') return false;
-      return true;
-    });
+    // 仅在当前窗口内标注「前高」「前低」射线（从极值 K 线向右画水平虚线射线，不占用右侧价格轴）
+    if (showPivots && visWindow.length >= 10) {
+      const winStartIdx = Math.max(0, total - DEFAULT_BARS);
+      const winHighSwings = (activeTfObj.swings?.highs || []).filter((h) => h.index >= winStartIdx);
+      const winLowSwings = (activeTfObj.swings?.lows || []).filter((l) => l.index >= winStartIdx);
 
-    levelsToDraw.forEach((lv) => {
-      candleSeries.createPriceLine({
-        price: lv.price,
-        color: lv.color,
-        lineWidth: lv.lineWidth,
-        lineStyle: mapLineStyle(lv.style),
-        axisLabelVisible: true,
-        title: lv.label,
-      });
-    });
-
-    // K 线信号与高低点标注
-    if (showMarkers) {
-      const markers = activeAnalysis?.markersByTf?.[timeframe] || [];
-      if (markers.length) {
-        createSeriesMarkers(candleSeries, markers);
+      // 当前窗口最高前高 & 最低前低（无摆动点时回退窗口极值 K 线）
+      let pivotHigh = winHighSwings.length
+        ? winHighSwings.reduce((best, cur) => (cur.price > best.price ? cur : best), winHighSwings[0])
+        : null;
+      if (!pivotHigh) {
+        const bar = visWindow.reduce((best, cur) => (cur.high > best.high ? cur : best), visWindow[0]);
+        pivotHigh = { time: bar.time, price: bar.high };
       }
+
+      let pivotLow = winLowSwings.length
+        ? winLowSwings.reduce((best, cur) => (cur.price < best.price ? cur : best), winLowSwings[0])
+        : null;
+      if (!pivotLow) {
+        const bar = visWindow.reduce((best, cur) => (cur.low < best.low ? cur : best), visWindow[0]);
+        pivotLow = { time: bar.time, price: bar.low };
+      }
+
+      const drawRay = (startTime, price, color) => {
+        if (!startTime || !Number.isFinite(price) || startTime >= latestCandle.time) return;
+        const ray = chart.addSeries(LineSeries, {
+          color,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+          autoscaleInfoProvider: () => null,
+        }, 0);
+        ray.setData([
+          { time: startTime, value: price },
+          { time: latestCandle.time, value: price },
+        ]);
+      };
+
+      drawRay(pivotHigh.time, pivotHigh.price, 'rgba(252, 165, 165, 0.72)');
+      drawRay(pivotLow.time, pivotLow.price, 'rgba(110, 231, 183, 0.72)');
+
+      // 简洁标注：仅标当前窗口前高 / 前低 + 关键形态（15m 双底/双顶或最新一根 4H 长影线）
+      const markers = [
+        {
+          time: pivotHigh.time,
+          position: 'aboveBar',
+          color: ema200Color,
+          shape: 'arrowDown',
+          text: `前高 ${formatCryptoPrice(pivotHigh.price, symbol)}`,
+        },
+        {
+          time: pivotLow.time,
+          position: 'belowBar',
+          color: ema21Color,
+          shape: 'arrowUp',
+          text: `前低 ${formatCryptoPrice(pivotLow.price, symbol)}`,
+        },
+      ];
+
+      // 15m 双底 / 双顶精准标注
+      if (timeframe === '15m' && activeTfObj.pattern15m?.doubleBottom) {
+        const db = activeTfObj.pattern15m.doubleBottom;
+        markers.push({ time: db.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'circle', text: db.aboveEma21 ? '双底·上21多' : '双底二测' });
+      }
+      if (timeframe === '15m' && activeTfObj.pattern15m?.doubleTop) {
+        const dt = activeTfObj.pattern15m.doubleTop;
+        markers.push({ time: dt.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'circle', text: dt.belowEma21 ? '双顶·破21空' : '双顶二测' });
+      }
+      // 4H / 1H 仅标最新 1 根显著长影线（距今 6 根内），保持画面清爽
+      if (timeframe === '4h' || timeframe === '1h') {
+        const recentWick = (activeTfObj.wicks || []).filter((w) => w.barsAgo <= 6).slice(-1)[0];
+        if (recentWick && recentWick.time !== pivotHigh.time && recentWick.time !== pivotLow.time) {
+          markers.push({
+            time: recentWick.time,
+            position: recentWick.side === 'BULL' ? 'belowBar' : 'aboveBar',
+            color: recentWick.side === 'BULL' ? '#2dd4bf' : '#fb923c',
+            shape: 'circle',
+            text: recentWick.side === 'BULL' ? `下影${recentWick.wickRatio}%` : `上影${recentWick.wickRatio}%`,
+          });
+        }
+      }
+
+      markers.sort((a, b) => a.time - b.time);
+      createSeriesMarkers(candleSeries, markers);
     }
 
     // 副图超买/超卖通道（Pane 1，与主图严格共享时间轴，支持同步缩放拖拽）
@@ -312,7 +368,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         activeTfObj.osc.map((pt) => ({
           time: pt.time,
           value: pt.oversold || pt.overbought ? pt.value : 0,
-          color: pt.oversold ? 'rgba(61, 214, 140, 0.72)' : pt.overbought ? 'rgba(239, 83, 80, 0.72)' : 'rgba(0,0,0,0)',
+          color: pt.oversold ? 'rgba(110, 231, 183, 0.72)' : pt.overbought ? 'rgba(252, 165, 165, 0.72)' : 'rgba(0,0,0,0)',
         }))
       );
 
@@ -321,30 +377,27 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         lineWidth: 1.5,
         priceLineVisible: false,
         lastValueVisible: true,
-        title: '超买超卖',
       }, 1);
       oscLine.setData(activeTfObj.osc.map((pt) => ({ time: pt.time, value: pt.value })));
 
-      oscLine.createPriceLine({ price: 35, color: 'rgba(239,83,80,0.45)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '超买' });
-      oscLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.22)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
-      oscLine.createPriceLine({ price: -35, color: 'rgba(61,214,140,0.45)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '超卖' });
+      oscLine.createPriceLine({ price: 35, color: 'rgba(252,165,165,0.4)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' });
+      oscLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
+      oscLine.createPriceLine({ price: -35, color: 'rgba(110,231,183,0.4)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' });
 
       const panes = chart.panes?.();
       if (panes && panes[1]?.setHeight) {
-        panes[1].setHeight(125);
+        panes[1].setHeight(115);
       }
     }
 
-    // 默认展示最近 95 根 K 线，留右侧呼吸空间，同时用户可自由拖拽查看更多历史
-    const total = activeTfObj.candles.length;
-    if (total > 95) {
-      chart.timeScale().setVisibleLogicalRange({ from: total - 95, to: total + 8 });
+    // 默认展示最近 70 根 K 线（不压缩），用户可自由拖拽/缩放查看更多历史
+    if (total > DEFAULT_BARS) {
+      chart.timeScale().setVisibleLogicalRange({ from: total - DEFAULT_BARS, to: total + 4 });
     } else {
       chart.timeScale().fitContent();
     }
 
     // 十字线悬浮回调
-    const latestCandle = activeTfObj.candles[total - 1];
     const buildLegend = (bar) => {
       if (!bar) return null;
       const t = bar.time;
@@ -357,7 +410,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         close: bar.close,
         chg,
         ema21: ema21Map.get(t) ?? null,
-        ema55: ema55Map.get(t) ?? null,
         ema200: ema200Map.get(t) ?? null,
         rsi: o?.rsi ?? null,
         osc: o?.value ?? null,
@@ -391,7 +443,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       chartApiRef.current = null;
       chart.remove();
     };
-  }, [active, symbol, timeframe, activeTfObj, activeAnalysis, theme, showEma, show4hLevels, show1hLevels, showMarkers, showOsc]);
+  }, [active, symbol, timeframe, activeTfObj, theme, showEma, showPivots, showOsc, ema21Color, ema200Color]);
 
   const zoomChart = (factor) => {
     const chart = chartApiRef.current;
@@ -399,7 +451,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const range = chart.timeScale().getVisibleLogicalRange();
     if (!range) return;
     const span = range.to - range.from;
-    const nextSpan = Math.max(18, Math.min(280, span * factor));
+    const nextSpan = Math.max(20, Math.min(240, span * factor));
     const right = range.to;
     chart.timeScale().setVisibleLogicalRange({ from: right - nextSpan, to: right });
   };
@@ -408,7 +460,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const chart = chartApiRef.current;
     const total = activeTfObj?.candles?.length || 0;
     if (!chart || !total) return;
-    if (total > 95) chart.timeScale().setVisibleLogicalRange({ from: total - 95, to: total + 8 });
+    if (total > DEFAULT_BARS) chart.timeScale().setVisibleLogicalRange({ from: total - DEFAULT_BARS, to: total + 4 });
     else chart.timeScale().fitContent();
   };
 
@@ -445,7 +497,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         <div>
           <div className="cnopt-kicker">CRYPTO · MULTI-TIMEFRAME K-LINE &amp; BUFF RADAR</div>
           <h2>虚拟币多周期 K 线看板</h2>
-          <p>4H 定位置/极值/影线 · 1H 看右侧结构与空间 · 15m 双底/双顶上 EMA21 精准触发；主图自动投影 4H 与 1H 关键防线，支持自由拖拽缩放。</p>
+          <p>4H 定位置与极值影线 · 1H 右侧结构看空间 · 15m 双底/双顶上 EMA21 精准入场；主图仅保留 EMA21/200 与当前窗口前高前低射线，画面清爽不压缩。</p>
         </div>
         <div className="market-account-hero-side">
           <div className="market-account-hero-badges">
@@ -571,20 +623,18 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
 
           <div className="crypto-overlay-toggles">
-            {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA 21/55/200', 'ema')}
-            {chipBtn(show4hLevels, () => setShow4hLevels((v) => !v), '4H 关键位', 'lv4h')}
-            {chipBtn(show1hLevels, () => setShow1hLevels((v) => !v), '1H 关键位', 'lv1h')}
-            {chipBtn(showMarkers, () => setShowMarkers((v) => !v), '形态/影线标注', 'mk')}
+            {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA21 / 200', 'ema')}
+            {chipBtn(showPivots, () => setShowPivots((v) => !v), '前高 / 前低射线', 'piv')}
             {chipBtn(showOsc, () => setShowOsc((v) => !v), '副图超买超卖', 'osc')}
             <div className="crypto-zoom-group">
               <button type="button" onClick={() => zoomChart(0.72)} title="放大 K 线">＋</button>
               <button type="button" onClick={() => zoomChart(1.38)} title="缩小 K 线">－</button>
-              <button type="button" onClick={resetChartView} title="重置视野">⟲</button>
+              <button type="button" onClick={resetChartView} title="重置视野（70根）">⟲</button>
             </div>
           </div>
         </div>
 
-        {/* 悬浮 OHLCV + EMA + RSI 实时图例 */}
+        {/* 悬浮 OHLCV + EMA21(浅绿) + EMA200(浅红) + RSI 实时图例 */}
         <div className="crypto-legend-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 14, color: 'var(--ink)' }}>{symbol} / USDT</strong>
@@ -595,11 +645,10 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                 <span>高 <b>{formatCryptoPrice(hoverInfo.high, symbol)}</b></span>
                 <span>低 <b>{formatCryptoPrice(hoverInfo.low, symbol)}</b></span>
                 <span>收 <b style={{ color: hoverInfo.chg >= 0 ? '#3dd68c' : '#f87171' }}>{formatCryptoPrice(hoverInfo.close, symbol)} ({hoverInfo.chg >= 0 ? '+' : ''}{hoverInfo.chg.toFixed(2)}%)</b></span>
-                {hoverInfo.ema21 != null && <span style={{ color: '#f5b731' }}>EMA21 {formatCryptoPrice(hoverInfo.ema21, symbol)}</span>}
-                {hoverInfo.ema55 != null && <span style={{ color: '#3dd68c' }}>EMA55 {formatCryptoPrice(hoverInfo.ema55, symbol)}</span>}
-                {hoverInfo.ema200 != null && <span style={{ color: '#38bdf8' }}>EMA200 {formatCryptoPrice(hoverInfo.ema200, symbol)}</span>}
+                {hoverInfo.ema21 != null && <span style={{ color: ema21Color }}>EMA21 {formatCryptoPrice(hoverInfo.ema21, symbol)}</span>}
+                {hoverInfo.ema200 != null && <span style={{ color: ema200Color }}>EMA200 {formatCryptoPrice(hoverInfo.ema200, symbol)}</span>}
                 {hoverInfo.rsi != null && (
-                  <span style={{ color: hoverInfo.rsi <= 35 ? '#3dd68c' : hoverInfo.rsi >= 65 ? '#f87171' : 'var(--dim)' }}>
+                  <span style={{ color: hoverInfo.rsi <= 35 ? ema21Color : hoverInfo.rsi >= 65 ? ema200Color : 'var(--dim)' }}>
                     RSI(14) {hoverInfo.rsi}
                   </span>
                 )}
@@ -611,18 +660,18 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </span>
         </div>
 
-        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 520 : 410 }}>
+        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 520 : 420 }}>
           {!activeTfObj?.candles?.length ? (
             <div className="crypto-chart-empty">
               {loadingSym === symbol ? `正在拉取 ${symbol} 多周期实时 K 线（4H / 1H / 15m / 5m）…` : `点击上方币种加载 ${symbol} 交互式 K 线`}
             </div>
           ) : (
-            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 520 : 410 }} />
+            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 520 : 420 }} />
           )}
         </div>
       </div>
 
-      {/* 下方：多窗口「叠 Buff」分析 + 4H/1H 关键位置防线 + 交易计划参考 */}
+      {/* 下方：多窗口「叠 Buff」分析 + 4H/1H 关键参考位 + 交易计划 */}
       {activeAnalysis && (
         <div className="crypto-analysis-grid">
           {/* 左卡：多周期叠 Buff 清单 */}
@@ -668,13 +717,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             </div>
           </div>
 
-          {/* 右卡：4H / 1H 关键位置防线 + 交易计划盈亏比 */}
+          {/* 右卡：4H / 1H 关键参考位 + 交易计划盈亏比 */}
           <div className="crypto-right-col">
             <div className="glass-card opt-section-card">
               <div className="opt-section-head" style={{ marginBottom: 14 }}>
                 <div className="opt-section-title">
                   <span className="opt-section-bar" style={{ background: '#f5b731' }} />
-                  <span>4H &amp; 1H 关键位置（自动投影至主图）</span>
+                  <span>4H &amp; 1H 关键参考位</span>
                 </div>
               </div>
               <div className="crypto-levels-table">
