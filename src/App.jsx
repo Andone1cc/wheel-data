@@ -2594,10 +2594,12 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
   const [chainExp,setChainExp]=useState('');
   const [chainSide,setChainSide]=useState('P');
 
-  // AI 建议状态
+  // AI / 量化建议状态
   const [aiChains,setAiChains]=useState({});
   const [aiLoading,setAiLoading]=useState(false);
   const [aiUpdatedAt,setAiUpdatedAt]=useState(null);
+  const [ccHorizon,setCcHorizon]=useState('smart'); // smart | weekly | monthly
+  const [llmState,setLlmState]=useState({loading:false,configured:null,provider:null,model:null,advice:'',message:'',error:''});
 
   const applyPreset=(key)=>{
     setPreset(key);
@@ -2609,13 +2611,23 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
       setMinAnnual('8');setMaxAnnual('40');setMinVol('2');
       setSelectedTickers([...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])]);
     }else if(key==='cc'){
-      setOptType('C');setMinDte('14');setMaxDte('45');
-      setMinAbsDelta('0.12');setMaxAbsDelta('0.35');
+      // 高波正股备兑卖 Call 默认按周/双周（5~18天），Theta 衰减快、防大涨卖飞且每周灵活调档
+      setOptType('C');setMinDte('5');setMaxDte('18');
+      setMinAbsDelta('0.12');setMaxAbsDelta('0.30');
       setMinBid('0.1');setMinAsk('0.1');
       setMinStockIv('0');setMinOptIv('0');setMaxOptIv('300');
-      setMinAnnual('5');setMaxAnnual('150');setMinVol('1');
+      setMinAnnual('8');setMaxAnnual('200');setMinVol('1');
       const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
       setSelectedTickers(ccTickers.length?ccTickers:['SOXL','TQQQ','MSTR','IAU']);
+    }else if(key==='cc_monthly'){
+      // 低波 ETF（如 IAU）按月度（21~45天）避免周度权利金过薄
+      setOptType('C');setMinDte('21');setMaxDte('45');
+      setMinAbsDelta('0.12');setMaxAbsDelta('0.30');
+      setMinBid('0.1');setMinAsk('0.1');
+      setMinStockIv('0');setMinOptIv('0');setMaxOptIv('300');
+      setMinAnnual('5');setMaxAnnual('120');setMinVol('1');
+      const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
+      setSelectedTickers(ccTickers.length?ccTickers:['IAU','SOXL','TQQQ','MSTR']);
     }else if(key==='leaps'){
       setOptType('C');setMinDte('350');setMaxDte('500');
       setMinAbsDelta('0.75');setMaxAbsDelta('0.85');
@@ -2770,53 +2782,38 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     }
   },[active,subTab]);
 
-  const runAiAdvisor=async()=>{
-    setAiLoading(true);
-    const targets=[...new Set([
-      ...portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker),
-      ...portfolioCtx.historyTickers.slice(0,6),
-      'QQQ',
-    ])];
-    const nextChains={};
-    const batchSize=3;
-    for(let i=0;i<targets.length;i+=batchSize){
-      const batch=targets.slice(i,i+batchSize);
-      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel')));
-      resList.forEach((res,idx)=>{
-        const t=batch[idx];
-        if(res.status==='fulfilled'){
-          nextChains[t]={chain:res.value,rows:parseChainOptions(t,res.value)};
-        }
-      });
-    }
-    setAiChains(nextChains);
-    setAiUpdatedAt(new Date().toLocaleTimeString('zh-CN',{hour12:false}));
-    setAiLoading(false);
-  };
-
-  const aiReport=useMemo(()=>{
+  const buildQuantReport=(chainsMap,horizonMode)=>{
+    const highVolSet=new Set(['SOXL','TQQQ','MSTR','SNXX','TECL','LABU','SPXL','NVDA','TSLA','COIN']);
     const ccAdvice=[];
     const putCandidates=[];
     portfolioCtx.heldList.filter(s=>s.shares>=100).forEach(s=>{
-      const entry=aiChains[s.ticker];
+      const entry=chainsMap[s.ticker];
       const spot=entry?.chain?.stockPrice||s.currentPrice||null;
-      const calls=(entry?.rows||[]).filter(r=>r.type==='C'&&r.dte>=14&&r.dte<=45&&r.bid>0&&r.absDelta!=null&&r.absDelta>=0.08&&r.absDelta<=0.38);
+      const iv30=entry?.chain?.stockIV??null;
+      const isHighVol=(iv30!=null?iv30>=40:highVolSet.has(s.ticker));
+      const useWeekly=horizonMode==='weekly'||(horizonMode==='smart'&&isHighVol);
+      const minD=useWeekly?4:18;
+      const maxD=useWeekly?18:45;
+      const allEligible=(entry?.rows||[]).filter(r=>r.type==='C'&&r.dte>=4&&r.dte<=45&&r.bid>0&&r.absDelta!=null&&r.absDelta>=0.08&&r.absDelta<=0.35);
+      const primaryCalls=allEligible.filter(r=>r.dte>=minD&&r.dte<=maxD);
+      const calls=primaryCalls.length?primaryCalls:allEligible;
       const costRef=s.wheelNetCost??s.cashCost;
       const safeCalls=calls.filter(r=>costRef?r.strike>=costRef:true).sort((a,b)=>(b.annualPct||0)-(a.annualPct||0));
-      const lowDeltaCalls=calls.filter(r=>r.absDelta<=0.16).sort((a,b)=>(b.annualPct||0)-(a.annualPct||0));
+      const lowDeltaCalls=calls.filter(r=>r.absDelta<=0.18).sort((a,b)=>(b.annualPct||0)-(a.annualPct||0));
       const best=safeCalls[0]||lowDeltaCalls[0]||calls[0]||null;
       ccAdvice.push({
         stock:s,
         spot,
-        iv30:entry?.chain?.stockIV??null,
+        iv30,
         costRef,
         best,
+        horizonLabel:useWeekly?'周/双周 5-18d':'月度 18-45d',
         hasSafeAboveCost:safeCalls.length>0,
         deepUnderwater:Boolean(spot&&costRef&&spot<costRef*0.85),
       });
     });
 
-    Object.entries(aiChains).forEach(([ticker,entry])=>{
+    Object.entries(chainsMap).forEach(([ticker,entry])=>{
       const puts=(entry?.rows||[]).filter(r=>
         r.type==='P'&&r.dte>=21&&r.dte<=49&&
         r.absDelta!=null&&r.absDelta>=0.04&&r.absDelta<=0.16&&
@@ -2845,7 +2842,96 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
       return sum+num(p.strike)*100*Math.max(1,num(p.qty,1));
     },0);
     return{ccAdvice,topPuts,sgovSharesNow,sgovValueNow,totalActiveMargin};
-  },[aiChains,portfolioCtx,sgov,positions]);
+  };
+
+  const requestLlmAdvice=async(reportObj)=>{
+    const pwd=localStorage.getItem('whl-cloud-pwd')||'';
+    if(!pwd){
+      setLlmState({loading:false,configured:false,provider:null,model:null,advice:'',message:'请先在右上角「☁ 云端」配置访问密码，才能调用后端大模型建议接口。',error:''});
+      return;
+    }
+    setLlmState(prev=>({...prev,loading:true,error:'',message:''}));
+    const payload={
+      asOf:new Date().toISOString().slice(0,10),
+      ccHorizon,
+      sgov:{shares:reportObj.sgovSharesNow,marketValue:Number((reportObj.sgovValueNow||0).toFixed(2))},
+      activePutNotional:Number((reportObj.totalActiveMargin||0).toFixed(2)),
+      activeOptions:(positions||[]).map(p=>({ticker:p.ticker,type:p.type,strike:p.strike,exp:p.exp,qty:p.qty,premium:p.premium})),
+      heldStocksForCC:reportObj.ccAdvice.map(x=>({
+        ticker:x.stock.ticker,
+        shares:x.stock.shares,
+        availCallQty:x.stock.availCallQty,
+        openCallQty:x.stock.openCallQty,
+        spot:x.spot,
+        cashCost:x.stock.cashCost,
+        wheelNetCost:x.costRef,
+        iv30:x.iv30,
+        horizon:x.horizonLabel,
+        bestCandidate:x.best?{name:x.best.name,dte:x.best.dte,strike:x.best.strike,mid:x.best.mid,delta:x.best.delta,annualPct:x.best.annualPct}:null,
+      })),
+      topPutCandidates:reportObj.topPuts.map(p=>({
+        name:p.name,ticker:p.ticker,dte:p.dte,strike:p.strike,spot:p.stockPrice,mid:p.mid,bid:p.bid,ask:p.ask,
+        delta:p.delta,iv:p.iv,annualPct:p.annualPct,cushionPct:p.cushionPct,margin:p.marginPerContract,
+        histClosed:p.hist?.closedCount||0,histWinRate:p.winRate!=null?Number(p.winRate.toFixed(1)):null,
+      })),
+    };
+    let lastErr='';
+    for(const proxyBase of getApiBaseCandidates()){
+      try{
+        const res=await fetch(`${proxyBase}/api/ai-wheel-advice`,{
+          method:'POST',
+          headers:{'Content-Type':'application/json',Authorization:`Bearer ${pwd}`},
+          body:JSON.stringify(payload),
+          signal:AbortSignal.timeout(30000),
+        });
+        const data=await res.json().catch(()=>({}));
+        if(res.ok){
+          setLlmState({
+            loading:false,
+            configured:Boolean(data.configured),
+            provider:data.provider||null,
+            model:data.model||null,
+            advice:data.advice||'',
+            message:data.message||'',
+            error:'',
+          });
+          return;
+        }
+        lastErr=data?.detail||data?.error||`HTTP ${res.status}`;
+      }catch(e){
+        lastErr=e.message||'请求超时';
+      }
+    }
+    setLlmState({loading:false,configured:true,provider:null,model:null,advice:'',message:'',error:lastErr||'大模型调用失败'});
+  };
+
+  const runAiAdvisor=async()=>{
+    setAiLoading(true);
+    const targets=[...new Set([
+      ...portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker),
+      ...portfolioCtx.historyTickers.slice(0,6),
+      'QQQ',
+    ])];
+    const nextChains={};
+    const batchSize=3;
+    for(let i=0;i<targets.length;i+=batchSize){
+      const batch=targets.slice(i,i+batchSize);
+      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel')));
+      resList.forEach((res,idx)=>{
+        const t=batch[idx];
+        if(res.status==='fulfilled'){
+          nextChains[t]={chain:res.value,rows:parseChainOptions(t,res.value)};
+        }
+      });
+    }
+    setAiChains(nextChains);
+    setAiUpdatedAt(new Date().toLocaleTimeString('zh-CN',{hour12:false}));
+    setAiLoading(false);
+    const snapReport=buildQuantReport(nextChains,ccHorizon);
+    requestLlmAdvice(snapReport);
+  };
+
+  const aiReport=useMemo(()=>buildQuantReport(aiChains,ccHorizon),[aiChains,portfolioCtx,sgov,positions,ccHorizon]);
 
   const toggleSort=(col)=>{
     if(sortCol===col)setSortDir(d=>d==='desc'?'asc':'desc');
@@ -2902,9 +2988,10 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10,marginBottom:10}}>
               <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
                 <span style={{fontSize:11,color:V('faint'),fontFamily:'IBM Plex Mono,monospace'}}>预设模板：</span>
-                {chipBtn(preset==='put',()=>applyPreset('put'),'🛡 保守卖 Put（富途同款）')}
-                {chipBtn(preset==='cc',()=>applyPreset('cc'),'📈 备兑卖 Call（持仓增强）')}
-                {chipBtn(preset==='leaps',()=>applyPreset('leaps'),'🚀 LEAPS 看涨（SPY/QQQ/SMH）')}
+                {chipBtn(preset==='put',()=>applyPreset('put'),'🛡 保守卖 Put（富途同款）','put')}
+                {chipBtn(preset==='cc',()=>applyPreset('cc'),'📈 备兑卖 Call · 周/双周 (5-18d)','cc')}
+                {chipBtn(preset==='cc_monthly',()=>applyPreset('cc_monthly'),'📅 备兑卖 Call · 月度 (低波)','cc_monthly')}
+                {chipBtn(preset==='leaps',()=>applyPreset('leaps'),'🚀 LEAPS 看涨（SPY/QQQ/SMH）','leaps')}
               </div>
               <div style={{display:'flex',gap:8,alignItems:'center'}}>
                 <button className="btn btn-ghost" onClick={()=>setFiltersOpen(v=>!v)} style={{fontSize:12}}>{filtersOpen?'收起条件':'展开条件'}</button>
@@ -3150,32 +3237,69 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
         <div style={{display:'flex',flexDirection:'column',gap:14}}>
           <div className="glass-card" style={{padding:'14px 18px',display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10}}>
             <div>
-              <div style={{fontWeight:700,fontSize:14,color:ACC.teal}}>🤖 基于你账户实盘数据的 AI Wheel 建议</div>
+              <div style={{fontWeight:700,fontSize:14,color:ACC.teal}}>🤖 Wheel 量化引擎 + 大模型深度建议</div>
               <div style={{fontSize:12,color:V('dim'),marginTop:3}}>
                 当前 SGOV 底仓：{aiReport.sgovSharesNow} 股（${fmt(aiReport.sgovValueNow,0)}） · 在途卖 Put 名义接货敞口：${fmt(aiReport.totalActiveMargin,0)}
                 {aiUpdatedAt&&` · 最近分析 ${aiUpdatedAt}`}
               </div>
+              <div style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center',marginTop:8}}>
+                <span style={{fontSize:11,color:V('faint')}}>卖 Call 周期策略：</span>
+                {chipBtn(ccHorizon==='smart',()=>setCcHorizon('smart'),'⚡ 智能分标的（高波周/双周 · 低波月度）','smart')}
+                {chipBtn(ccHorizon==='weekly',()=>setCcHorizon('weekly'),'📆 统一周/双周 (5-18天)','weekly')}
+                {chipBtn(ccHorizon==='monthly',()=>setCcHorizon('monthly'),'🗓 统一月度 (18-45天)','monthly')}
+              </div>
             </div>
             <button className="btn" onClick={runAiAdvisor} disabled={aiLoading}
               style={{background:aiLoading?V('line'):ACC.teal,color:aiLoading?V('dim'):'#090d16',fontWeight:700,padding:'8px 16px'}}>
-              {aiLoading?'正在拉取实时链并分析…':'⚡ 一键生成实时 AI 建议'}
+              {aiLoading?'正在拉取实时链并分析…':'⚡ 一键生成实时量化 + AI 建议'}
             </button>
           </div>
+
+          {(llmState.loading||llmState.advice||llmState.message||llmState.error)&&(
+            <div className="glass-card" style={{padding:'16px 18px',borderColor:`${ACC.purple}44`}}>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:8,marginBottom:8}}>
+                <strong style={{fontSize:14,color:ACC.purple}}>
+                  ✨ 大模型深度点评{llmState.provider?`（${llmState.provider} · ${llmState.model}）`:''}
+                </strong>
+                {Object.keys(aiChains).length>0&&!llmState.loading&&(
+                  <button className="btn btn-ghost" onClick={()=>requestLlmAdvice(aiReport)} style={{fontSize:11}}>↻ 重新生成点评</button>
+                )}
+              </div>
+              {llmState.loading&&<div style={{fontSize:12,color:V('dim')}}>正在调用大模型结合你的持仓、Wheel 净成本与候选合约生成深度建议…</div>}
+              {!llmState.loading&&llmState.advice&&(
+                <div style={{fontSize:13,color:V('ink'),lineHeight:1.75,whiteSpace:'pre-wrap'}}>{llmState.advice}</div>
+              )}
+              {!llmState.loading&&!llmState.advice&&llmState.message&&(
+                <div style={{fontSize:12,color:V('dim'),lineHeight:1.65}}>
+                  <div>{llmState.message}</div>
+                  <div style={{marginTop:4,color:V('faint'),fontSize:11}}>
+                    配置方式：Vercel 控制台 → Settings → Environment Variables 添加 <code>GEMINI_API_KEY</code>（免费/付费 Google AI Studio Key，默认 <code>gemini-2.5-flash</code>）或 <code>DEEPSEEK_API_KEY</code> / <code>OPENAI_API_KEY</code> / <code>AI_API_KEY</code> 后重新部署即可生效；不配置时下方量化引擎始终免费可用。
+                  </div>
+                </div>
+              )}
+              {!llmState.loading&&llmState.error&&(
+                <div style={{fontSize:12,color:ACC.loss}}>大模型调用失败：{llmState.error}（下方本地量化结果仍可正常使用）</div>
+              )}
+            </div>
+          )}
 
           {Object.keys(aiChains).length>0&&(
             <>
               <div className="glass-card" style={{padding:'16px 18px'}}>
-                <div style={{fontWeight:700,fontSize:14,color:ACC.amber,marginBottom:10}}>1. 接货正股备兑卖 Call 建议（按 Wheel 净成本校准）</div>
+                <div style={{fontWeight:700,fontSize:14,color:ACC.amber,marginBottom:10}}>1. 接货正股备兑卖 Call 建议（按 Wheel 净成本校准 · 高波优先周/双周）</div>
                 <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(280px,1fr))',gap:12}}>
-                  {aiReport.ccAdvice.map(({stock,spot,iv30,costRef,best,hasSafeAboveCost,deepUnderwater})=>{
+                  {aiReport.ccAdvice.map(({stock,spot,iv30,costRef,best,horizonLabel,hasSafeAboveCost,deepUnderwater})=>{
                     const maxNet=stock.availCallQty>0?stock.availCallQty:stock.maxCallQty;
                     return(
                       <div key={stock.ticker} style={{padding:'12px 14px',borderRadius:12,border:`1px solid ${V('line')}`,background:V('surface')}}>
-                        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6}}>
+                        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6,gap:6,flexWrap:'wrap'}}>
                           <strong style={{fontSize:15,fontFamily:'IBM Plex Mono,monospace',color:V('ink')}}>{stock.ticker} · {stock.shares} 股</strong>
-                          <span style={{fontSize:11,color:stock.availCallQty>0?ACC.profit:ACC.amber}}>
-                            {stock.availCallQty>0?`可新开 ${stock.availCallQty} 张 Call`:`已覆盖 ${stock.openCallQty}/${stock.maxCallQty} 张`}
-                          </span>
+                          <div style={{display:'flex',gap:6,alignItems:'center'}}>
+                            <span style={{fontSize:10,padding:'2px 7px',borderRadius:10,background:ACC.blueBg,color:ACC.blue}}>{horizonLabel}</span>
+                            <span style={{fontSize:11,color:stock.availCallQty>0?ACC.profit:ACC.amber}}>
+                              {stock.availCallQty>0?`可新开 ${stock.availCallQty} 张 Call`:`已覆盖 ${stock.openCallQty}/${stock.maxCallQty} 张`}
+                            </span>
+                          </div>
                         </div>
                         <div style={{fontSize:12,color:V('dim'),lineHeight:1.6}}>
                           <div>现价 <strong>${fmt(spot,2)}</strong> · Wheel 净成本 <strong>${fmt(costRef,2)}</strong>{iv30!=null?` · IV30 ${iv30.toFixed(1)}%`:''}</div>
@@ -3187,11 +3311,11 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
                                 {hasSafeAboveCost
                                   ?`✓ 行权价 $${fmt(best.strike,2)} 高于 Wheel 净成本，被行权仍锁定利润。`
                                   :deepUnderwater
-                                    ?'⚠ 现价明显低于净成本，若不想低位卖飞，建议仅轻仓做低 Delta（≤0.12）或等反弹再开 Call。'
+                                    ?'⚠ 现价明显低于净成本，若不想低位卖飞，建议仅轻仓做低 Delta（≤0.12）周度合约或等反弹再开 Call。'
                                     :'⚠ 高于净成本的合约权利金较薄，当前为折中防卖飞档位。'}
                               </div>
                             </div>
-                          ):<div style={{marginTop:6,color:V('faint')}}>暂无匹配 14~45 天合适 Call 合约</div>}
+                          ):<div style={{marginTop:6,color:V('faint')}}>暂无匹配合适 Call 合约</div>}
                         </div>
                       </div>
                     );

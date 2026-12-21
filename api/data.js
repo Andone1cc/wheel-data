@@ -937,21 +937,34 @@ async function fetchOptionChartsOptionChain(ticker, opts = {}) {
   const iv30Low = finiteNumber(rangeMatch?.[1]);
   const iv30High = finiteNumber(rangeMatch?.[2]);
 
-  // 按模式筛选到期日：wheel 模式覆盖近周 + 15-65 天主力卖方窗口 + 66-150 天季月；leaps 模式覆盖 270-600 天远期。
+  // 按模式筛选到期日：
+  // wheel 模式优先覆盖 3-14 天周度/双周度（备兑卖 Call 主力窗口，避免被 0-2DTE 挤掉）+ 15-65 天卖 Put 窗口 + 66-150 天季月；
+  // leaps 模式覆盖 270-600 天远期。
   const nowMs = Date.now();
-  const tokenized = expTokens.map((token) => ({
-    token,
-    dte: Math.round((Date.parse(`${token.slice(0, 10)}T16:00:00Z`) - nowMs) / 86400000),
-  }));
+  const tokenized = expTokens.map((token) => {
+    const dateStr = token.slice(0, 10);
+    const ts = Date.parse(`${dateStr}T16:00:00Z`);
+    const dow = new Date(ts).getUTCDay(); // 5 = Fri, 4 = Thu (节假日提前)
+    return {
+      token,
+      dte: Math.round((ts - nowMs) / 86400000),
+      isWeeklyAnchor: dow === 5 || dow === 4 || token.endsWith(':m'),
+    };
+  });
   let selectedExps = [];
   if (mode === 'leaps') {
     selectedExps = tokenized.filter((item) => item.dte >= 270 && item.dte <= 600).slice(0, 8).map((item) => item.token);
     if (!selectedExps.length) selectedExps = expTokens.slice(-4);
   } else {
-    const near = tokenized.filter((item) => item.dte >= 0 && item.dte <= 14).slice(0, 3);
+    const weekly3to14 = tokenized.filter((item) => item.dte >= 3 && item.dte <= 14);
+    const nearPreferred = [
+      ...weekly3to14.filter((item) => item.isWeeklyAnchor),
+      ...weekly3to14.filter((item) => !item.isWeeklyAnchor),
+    ].slice(0, 4);
+    const immediate = tokenized.filter((item) => item.dte >= 0 && item.dte < 3).slice(0, 1);
     const wheel = tokenized.filter((item) => item.dte >= 15 && item.dte <= 65).slice(0, 6);
     const mid = tokenized.filter((item) => item.dte >= 66 && item.dte <= 150).slice(0, 2);
-    selectedExps = [...new Set([...near, ...wheel, ...mid].map((item) => item.token))].slice(0, 10);
+    selectedExps = [...new Set([...immediate, ...nearPreferred, ...wheel, ...mid].map((item) => item.token))].slice(0, 12);
     if (!selectedExps.length) selectedExps = expTokens.slice(0, 8);
   }
   const pageResults = await Promise.allSettled(selectedExps.map((expToken) => fetchText(
@@ -2998,6 +3011,110 @@ module.exports = async function handler(req, res) {
       return res.status(200).json({ ...snapshot, cached: true, manual: true });
     } catch (error) {
       return res.status(502).json({ error: 'QQQ 策略缓存刷新失败', detail: error.message });
+    }
+  }
+
+  // ══════════════════════════════════════════════════
+  // 美股 Wheel 大模型深度建议（需登录密码）
+  // 支持在 Vercel 环境变量配置 GEMINI_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY / AI_API_KEY
+  // ══════════════════════════════════════════════════
+  if (reqUrl.startsWith('/api/ai-wheel-advice')) {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    if (!requirePassword('请先登录后再生成 AI 策略建议')) return;
+    res.setHeader('Cache-Control', 'no-store');
+
+    const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    const deepseekKey = String(process.env.DEEPSEEK_API_KEY || '').trim();
+    const openaiKey = String(process.env.OPENAI_API_KEY || '').trim();
+    const genericKey = String(process.env.AI_API_KEY || '').trim();
+
+    if (!geminiKey && !deepseekKey && !openaiKey && !genericKey) {
+      return res.status(200).json({
+        configured: false,
+        provider: null,
+        model: null,
+        message: '尚未在 Vercel 环境变量中配置大模型 API Key（支持 GEMINI_API_KEY、DEEPSEEK_API_KEY、OPENAI_API_KEY 或 AI_API_KEY）。当前已自动展示本地量化引擎结果。',
+      });
+    }
+
+    const body = typeof req.body === 'string' ? (() => { try { return JSON.parse(req.body); } catch { return {}; } })() : (req.body || {});
+    const snapshotJson = JSON.stringify(body).slice(0, 14000);
+    const systemPrompt = [
+      '你是一名专注美股期权 Wheel（卖 Put 接货 + 备兑卖 Call 降本）策略的资深期权风控顾问。',
+      '请严格基于用户提供的实时持仓、Wheel 净成本、SGOV 保证金余额、历史标的战绩和最新筛选出的候选期权链数据，用简洁中文给出可落地的操作建议。',
+      '输出结构固定为 4 个小节（使用简明要点，不要空话套话）：',
+      '1. 账户风险与保证金评估（重点看 SGOV 底仓、在途卖 Put 敞口、杠杆 ETF 集中度）',
+      '2. 持股备兑卖 Call 操作建议（高波动如 SOXL/TQQQ/MSTR 优先按周/双周 5~18 天节奏给具体行权价、到期日与防卖飞提醒；低波动如 IAU 按月度节奏）',
+      '3. 卖 Put 机会点评（结合安全垫、年化、Delta 与用户过往战绩，指出最值得关注和应回避的合约）',
+      '4. 下周执行清单（2~3 条具体触发价或风控动作）',
+      '注意：所有价格/行权价必须严格引用输入数据，不得编造不存在的合约或行情；结尾附一句“以上仅作研究参考，不构成投资建议”。',
+    ].join('\n');
+    const userPrompt = `以下是我美股账户与候选期权链的实时快照（JSON）：\n${snapshotJson}`;
+
+    try {
+      let provider = '';
+      let model = '';
+      let advice = '';
+
+      if (geminiKey) {
+        provider = 'Google Gemini';
+        model = String(process.env.GEMINI_MODEL || process.env.AI_MODEL || 'gemini-2.5-flash').trim();
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+            generationConfig: { temperature: 0.35, maxOutputTokens: 1600 },
+          }),
+          signal: AbortSignal.timeout(25000),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data?.error?.message || `Gemini HTTP ${resp.status}`);
+        advice = (data?.candidates?.[0]?.content?.parts || []).map((p) => p?.text || '').join('').trim();
+      } else {
+        const apiKey = genericKey || deepseekKey || openaiKey;
+        const defaultBase = !genericKey && deepseekKey ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1';
+        const baseUrl = String(process.env.AI_BASE_URL || defaultBase).replace(/\/+$/, '');
+        model = String(process.env.AI_MODEL || (!genericKey && deepseekKey ? 'deepseek-chat' : 'gpt-4o-mini')).trim();
+        provider = baseUrl.includes('deepseek') ? 'DeepSeek' : baseUrl.includes('openai') ? 'OpenAI' : 'Custom OpenAI-Compatible';
+        const resp = await fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.35,
+            max_tokens: 1600,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(25000),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data?.error?.message || `LLM HTTP ${resp.status}`);
+        advice = String(data?.choices?.[0]?.message?.content || '').trim();
+      }
+
+      if (!advice) throw new Error('大模型返回内容为空');
+      return res.status(200).json({
+        configured: true,
+        provider,
+        model,
+        advice,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      return res.status(502).json({
+        configured: true,
+        error: '大模型建议生成失败',
+        detail: error.message,
+      });
     }
   }
 
