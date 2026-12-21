@@ -1,10 +1,135 @@
 const XLSX = require('xlsx');
 
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-};
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'https://wheel-data.vercel.app',
+  'http://localhost:8000',
+  'http://127.0.0.1:8000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+);
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_FAILURES = 12;
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+const TICKER_PATTERN = /^[A-Za-z0-9.^=-]{1,24}$/;
+const FUTU_ALLOWED_PATHS = new Set([
+  '/api/watchlist',
+  '/api/watchlist/add',
+  '/api/watchlist/delete',
+  '/api/stock-option-summary',
+  '/api/option-days',
+  '/api/option-chain',
+]);
+const authFailures = new Map();
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (DEFAULT_ALLOWED_ORIGINS.has(origin) || EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
+  if (process.env.VERCEL_URL && origin === `https://${process.env.VERCEL_URL}`) return true;
+  if (/^https:\/\/wheel-data(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(origin)) return true;
+  if (/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{2,5})?$/i.test(origin)) return true;
+  return false;
+}
+
+function applySecurityAndCorsHeaders(req, res) {
+  const origin = req.headers?.origin || '';
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Vary', 'Origin');
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+}
+
+function clientIp(req) {
+  const forwarded = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.headers?.['x-real-ip'] || req.socket?.remoteAddress || 'unknown';
+}
+
+function checkAuthRateLimit(req) {
+  const ip = clientIp(req);
+  const now = Date.now();
+  const entry = authFailures.get(ip);
+  if (!entry) return { limited: false, retryAfterSec: 0 };
+  if (now - entry.firstAt > AUTH_WINDOW_MS) {
+    authFailures.delete(ip);
+    return { limited: false, retryAfterSec: 0 };
+  }
+  if (entry.count >= AUTH_MAX_FAILURES) {
+    const retryAfterSec = Math.max(1, Math.ceil((AUTH_WINDOW_MS - (now - entry.firstAt)) / 1000));
+    return { limited: true, retryAfterSec };
+  }
+  return { limited: false, retryAfterSec: 0 };
+}
+
+function recordAuthFailure(req) {
+  const ip = clientIp(req);
+  const now = Date.now();
+  if (authFailures.size > 500) {
+    for (const [key, item] of authFailures.entries()) {
+      if (now - item.firstAt > AUTH_WINDOW_MS) authFailures.delete(key);
+    }
+  }
+  const entry = authFailures.get(ip);
+  if (!entry || now - entry.firstAt > AUTH_WINDOW_MS) {
+    authFailures.set(ip, { count: 1, firstAt: now });
+  } else {
+    entry.count += 1;
+    authFailures.set(ip, entry);
+  }
+}
+
+function clearAuthFailures(req) {
+  authFailures.delete(clientIp(req));
+}
+
+function rejectUnauthorized(req, res, message = '密码错误') {
+  recordAuthFailure(req);
+  const rate = checkAuthRateLimit(req);
+  if (rate.limited) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    return res.status(429).json({ error: '验证失败次数过多，请稍后再试' });
+  }
+  return res.status(401).json({ error: message });
+}
+
+function isValidTicker(ticker) {
+  return typeof ticker === 'string' && TICKER_PATTERN.test(ticker);
+}
+
+async function readRequestBody(req, maxBytes = MAX_BODY_BYTES) {
+  const declared = Number(req.headers?.['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    req.resume();
+    const error = new Error('Payload too large');
+    error.statusCode = 413;
+    throw error;
+  }
+  const chunks = [];
+  let total = 0;
+  let exceeded = false;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      exceeded = true;
+      chunks.length = 0;
+      continue;
+    }
+    if (!exceeded) chunks.push(chunk);
+  }
+  if (exceeded) {
+    const error = new Error('Payload too large');
+    error.statusCode = 413;
+    throw error;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 async function redisGet(url, token, key) {
   const res = await fetch(`${url}/get/${encodeURIComponent(key)}`, {
@@ -57,18 +182,24 @@ function safeEqual(a, b) {
 // A 股 ETF 期权公共行情。期权与标的行情只走交易所官方公开接口；
 // 深交所公开 Greeks 不可靠，因此在服务端用官方收盘价做 BS 反推。
 const CN_OPTION_UNDERLYINGS = {
-  '510500': { symbol: '510500', quoteSymbol: 'sh510500', name: '南方中证500ETF', exchange: 'SSE', multiplier: 10000 },
-  '159922': { symbol: '159922', quoteSymbol: 'sz159922', name: '嘉实中证500ETF', exchange: 'SZSE', multiplier: 10000 },
+  '510500': { symbol: '510500', quoteSymbol: 'sh510500', name: '南方中证500ETF', exchange: 'SSE', multiplier: 10000, indexCode: '000905', indexName: '中证500指数' },
+  '159922': { symbol: '159922', quoteSymbol: 'sz159922', name: '嘉实中证500ETF', exchange: 'SZSE', multiplier: 10000, indexCode: '000905', indexName: '中证500指数' },
+  '588000': { symbol: '588000', quoteSymbol: 'sh588000', name: '华夏科创50ETF', exchange: 'SSE', multiplier: 10000, indexCode: '000688', indexName: '科创50指数' },
+};
+const CN_BENCHMARK_INDICES = {
+  '000905': { code: '000905', quoteSymbol: 'sh000905', name: '中证500指数' },
+  '000688': { code: '000688', quoteSymbol: 'sh000688', name: '科创50指数' },
 };
 const cnOptionCache = new Map();
 let cnMonthCache = { time: 0, months: [] };
-let csi500IndexCache = { time: 0, data: null };
-const CSI500_INDEX_CACHE_MS = 5 * 60 * 1000;
+const cnIndexCache = new Map();
+const CN_INDEX_CACHE_MS = 5 * 60 * 1000;
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126 Safari/537.36';
 // 上游请求策略：Vercel 的函数实例是短生命周期的，因此这里做的是“单实例保护”。
 // 共享故障快照仍由 Redis 负责，避免在上游异常时连续重试拖慢整次函数执行。
 const UPSTREAM_POLICY = {
   'qt.gtimg.cn': { minIntervalMs: 120, cooldownMs: 5000 },
+  'hq.sinajs.cn': { minIntervalMs: 120, cooldownMs: 4000 },
   'cdn.cboe.com': { minIntervalMs: 220, cooldownMs: 8000 },
   'query1.finance.yahoo.com': { minIntervalMs: 180, cooldownMs: 8000 },
   'api.nasdaq.com': { minIntervalMs: 280, cooldownMs: 8000 },
@@ -569,7 +700,7 @@ async function fetchCapitolTradesSummary() {
 
 function quoteFreshness(source, quoteTime = null) {
   if (source === 'Tencent' || source === 'tencent-quote-index' || source === 'tencent-etf-realtime') return 'realtime';
-  if (source === 'sse-official-realtime') return 'realtime';
+  if (source === 'sse-official-realtime' || source === 'sina-option-realtime' || source === 'sina-quote-index') return 'realtime';
   if (source === 'CBOE' || source === 'Yahoo') return 'delayed';
   if (source === 'szse-official-close' || source === 'sse-official-close') return 'official-close';
   return quoteTime ? 'delayed' : 'unknown';
@@ -593,7 +724,7 @@ function withQuoteMeta(payload, { symbol, source, quoteTime = null, currency = n
 async function fetchCboeStockQuote(ticker) {
   const data = await fetchJson(
     `https://cdn.cboe.com/api/global/delayed_quotes/options/${encodeURIComponent(ticker)}.json`,
-    { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 6500, attempts: 1 }
+    { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 2500, attempts: 1 }
   );
   const quote = data?.data || {};
   const price = finiteNumber(quote.current_price) ?? finiteNumber(quote.close) ?? finiteNumber(quote.prev_day_close);
@@ -605,6 +736,162 @@ async function fetchCboeStockQuote(ticker) {
     quoteTime,
     currency: 'USD',
   });
+}
+
+async function fetchSinaUsStockQuote(ticker) {
+  const code = String(ticker || '').trim().toLowerCase().replace(/\./g, '$');
+  if (!code) return null;
+  const buffer = await fetchUpstream(`https://hq.sinajs.cn/list=gb_${encodeURIComponent(code)}`, {
+    headers: { Accept: '*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://finance.sina.com.cn/' },
+    timeoutMs: 2500,
+    attempts: 1,
+  }, 'arrayBuffer');
+  const text = new TextDecoder('gb18030').decode(buffer);
+  const quoted = /="([^"]+)"/.exec(text)?.[1];
+  const fields = quoted?.split(',') || [];
+  const price = marketNumber(fields[1]);
+  if (!(price > 0)) return null;
+  const quoteTime = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(String(fields[3] || '').trim())
+    ? String(fields[3]).trim()
+    : null;
+  return withQuoteMeta({
+    name: fields[0] || null,
+    price,
+    previousClose: marketNumber(fields[26]),
+    quoteTime,
+  }, {
+    symbol: ticker,
+    source: 'Sina',
+    quoteTime,
+    currency: 'USD',
+  });
+}
+
+async function fetchNasdaqOptionChainAsCboe(ticker) {
+  const upperTicker = String(ticker || '').trim().toUpperCase();
+  const now = new Date();
+  const end = new Date(now);
+  end.setUTCDate(end.getUTCDate() + 270);
+  const fromDate = now.toISOString().slice(0, 10);
+  const toDate = end.toISOString().slice(0, 10);
+
+  const results = await Promise.allSettled(['etf', 'stocks'].map(async (assetClass) => {
+    const url = new URL(`https://api.nasdaq.com/api/quote/${encodeURIComponent(upperTicker)}/option-chain`);
+    url.searchParams.set('assetclass', assetClass);
+    url.searchParams.set('fromdate', fromDate);
+    url.searchParams.set('todate', toDate);
+    url.searchParams.set('limit', '3000');
+    url.searchParams.set('money', 'all');
+    const payload = await fetchJson(url.toString(), {
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Origin: 'https://www.nasdaq.com',
+        Referer: 'https://www.nasdaq.com/',
+        'User-Agent': BROWSER_USER_AGENT,
+      },
+      timeoutMs: 6500,
+      attempts: 1,
+    });
+    const rows = payload?.data?.table?.rows;
+    if (!Array.isArray(rows) || !rows.length) return null;
+    return { assetClass, data: payload.data, rows };
+  }));
+
+  const hit = results
+    .filter((item) => item.status === 'fulfilled' && item.value)
+    .map((item) => item.value)
+    .sort((a, b) => b.rows.length - a.rows.length)[0];
+  if (!hit) throw new Error(`Nasdaq ${upperTicker} 期权链为空`);
+
+  const lastTradeText = String(hit.data?.lastTrade || '');
+  let currentPrice = marketNumber(/\$\s*([\d,.]+)/.exec(lastTradeText)?.[1]);
+  const asOfMatch = /AS OF\s+([^)]+)/i.exec(lastTradeText);
+  const quoteTime = asOfMatch ? asOfMatch[1].trim() : null;
+  if (!(currentPrice > 0)) {
+    const q = await fetchTencentQuote(`us${upperTicker}`, { symbol: upperTicker, currency: 'USD', timeoutMs: 2500 }).catch(() => null);
+    currentPrice = q?.price || null;
+  }
+
+  const options = [];
+  let currentExpiryIso = '';
+  const nowMs = Date.now();
+  const riskFreeRate = 0.045;
+
+  for (const row of hit.rows) {
+    if (row?.expirygroup) {
+      const parsedMs = Date.parse(`${row.expirygroup} UTC`);
+      if (Number.isFinite(parsedMs)) {
+        currentExpiryIso = new Date(parsedMs).toISOString().slice(0, 10);
+      }
+      continue;
+    }
+    const strike = marketNumber(row?.strike);
+    if (!(strike > 0)) continue;
+
+    let yyMMdd = '';
+    let strikePad = String(Math.round(strike * 1000)).padStart(8, '0');
+    const urlMatch = /(\d{6})([cp])(\d{8})$/i.exec(String(row?.drillDownURL || ''));
+    if (urlMatch) {
+      yyMMdd = urlMatch[1];
+      strikePad = urlMatch[3];
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(currentExpiryIso)) {
+      yyMMdd = `${currentExpiryIso.slice(2, 4)}${currentExpiryIso.slice(5, 7)}${currentExpiryIso.slice(8, 10)}`;
+    } else {
+      continue;
+    }
+    const expiryIso = `20${yyMMdd.slice(0, 2)}-${yyMMdd.slice(2, 4)}-${yyMMdd.slice(4, 6)}`;
+    const years = Math.max(1 / 365, (Date.parse(`${expiryIso}T21:00:00Z`) - nowMs) / (365 * 86400000));
+
+    for (const [side, prefix] of [['C', 'c_'], ['P', 'p_']]) {
+      const bid = marketNumber(row[`${prefix}Bid`]) ?? 0;
+      const ask = marketNumber(row[`${prefix}Ask`]) ?? 0;
+      const last = marketNumber(row[`${prefix}Last`]) ?? 0;
+      const volume = marketNumber(row[`${prefix}Volume`]) ?? 0;
+      const oi = marketNumber(row[`${prefix}Openinterest`]) ?? 0;
+      if (!(bid > 0 || ask > 0 || last > 0 || oi > 0)) continue;
+
+      const mid = (bid > 0 && ask > 0 && ask >= bid)
+        ? (bid + ask) / 2
+        : (last > 0 ? last : (ask > 0 ? ask : bid));
+      let iv = null;
+      let delta = null;
+      if (currentPrice > 0 && mid > 0) {
+        iv = impliedVol(side, mid, currentPrice, strike, years, riskFreeRate, 0);
+        if (iv != null) {
+          delta = bsValue(side, currentPrice, strike, years, riskFreeRate, 0, iv)?.delta ?? null;
+        }
+      }
+      options.push({
+        option: `${upperTicker}${yyMMdd}${side}${strikePad}`,
+        bid,
+        ask,
+        last_trade_price: last,
+        volume,
+        open_interest: oi,
+        iv: iv != null ? Number(iv.toFixed(4)) : null,
+        delta: delta != null ? Number(delta.toFixed(4)) : null,
+      });
+    }
+  }
+  if (!options.length) throw new Error(`Nasdaq ${upperTicker} 期权链解析为空`);
+
+  return {
+    data: {
+      current_price: currentPrice,
+      close: currentPrice,
+      quote_time: quoteTime,
+      options,
+    },
+    symbol: upperTicker,
+    assetType: 'option-chain',
+    currency: 'USD',
+    source: 'Nasdaq',
+    quoteTime,
+    receivedAt: new Date().toISOString(),
+    freshness: 'delayed',
+    stale: false,
+  };
 }
 
 async function fetchExchangeRateQuote(ticker) {
@@ -672,9 +959,14 @@ async function fetchCsIndexAnchorValuation() {
   const perfRows = Array.isArray(perfPayload?.data) ? perfPayload.data : [];
   const perf = [...perfRows].sort((a, b) => String(b.tradeDate || '').localeCompare(String(a.tradeDate || '')))[0] || {};
   let indicator = {};
-  if (indicatorBuffer) {
+  if (indicatorBuffer && indicatorBuffer.byteLength <= 1024 * 1024) {
     try {
-      const workbook = XLSX.read(Buffer.from(indicatorBuffer), { type: 'buffer' });
+      const workbook = XLSX.read(Buffer.from(indicatorBuffer), {
+        type: 'buffer',
+        cellFormula: false,
+        cellHTML: false,
+        cellStyles: false,
+      });
       const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, raw: true });
       const row = rows.slice(1).find(item => String(item?.[1] || '') === '930955') || rows[1] || [];
       indicator = {
@@ -701,9 +993,8 @@ async function fetchCsIndexAnchorValuation() {
   };
 }
 
-// 中证指数的日频 indicator 文件不提供 PB；东方财富的指数行情接口对
-// 930955 也经常返回 0。因此 PB 单独走公开估值页，并且只作为可选指标，
-// 不参与 PE / 股息率 / 国债收益率主链路的成功判定。
+// 中证指数的日频 indicator 文件不提供 PB；同时在部分云函数出口可能访问缓慢，
+// 因此 ETF.run 公开估值页既提供 PB，也作为 PE / 股息率 的可靠备份源。
 async function fetchEtfRunAnchorPb() {
   const raw = await fetchText('https://www.etf.run/index/CSI/930955', {
     headers: {
@@ -711,81 +1002,156 @@ async function fetchEtfRunAnchorPb() {
       Accept: 'text/html,application/xhtml+xml',
       Referer: 'https://www.etf.run/',
     },
-    timeoutMs: 6500,
+    timeoutMs: 5000,
     attempts: 1,
   });
   const value = finiteNumber(raw.match(/最新市净率<\/span><span[^>]*>([\d.]+)<\/span>/)?.[1])
     ?? finiteNumber(raw.match(/PB[：:]\s*([\d.]+)倍/)?.[1]);
-  if (!(value > 0)) throw new Error('ETF.run PB 无有效值');
-  const asOf = raw.match(/更新时间：\s*(\d{4}\/\d{2}\/\d{2})/)?.[1]?.replaceAll('/', '') || null;
-  return { value, asOf, source: 'ETF.run PB' };
+  const pe = finiteNumber(raw.match(/最新市盈率<\/span><span[^>]*>([\d.]+)<\/span>/)?.[1])
+    ?? finiteNumber(raw.match(/PE[：:]\s*([\d.]+)倍/)?.[1]);
+  const dividendYield = finiteNumber(raw.match(/股息率<\/span><span[^>]*>([\d.]+)%/)?.[1])
+    ?? finiteNumber(raw.match(/股息率[：:]\s*([\d.]+)%/)?.[1]);
+  if (!(value > 0) && !(pe > 0) && !(dividendYield > 0)) throw new Error('ETF.run 估值无有效值');
+  const asOf = (raw.match(/更新时间[：:]\s*(\d{4}[-/]\d{2}[-/]\d{2})/)?.[1] || '').replace(/[-/]/g, '') || null;
+  return { value, pe, dividendYield, asOf, source: 'ETF.run' };
 }
 
 async function fetchAnchorDividendHistory() {
-  const raw = await fetchText('https://fund.eastmoney.com/pingzhongdata/159307.js', {
-    headers: {
-      'User-Agent': BROWSER_USER_AGENT,
-      Accept: 'application/javascript,text/plain,*/*',
-      Referer: 'https://fund.eastmoney.com/159307.html',
-    },
-    timeoutMs: 6500,
-    attempts: 1,
-  });
-  const trendText = raw.match(/var\s+Data_netWorthTrend\s*=\s*(\[[\s\S]*?\]);/)?.[1];
-  if (!trendText) throw new Error('159307 分红历史格式暂时不可用');
-  const trend = JSON.parse(trendText);
-  const events = trend
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => typeof item?.unitMoney === 'string' && item.unitMoney.includes('分红'))
-    .map(({ item, index }) => {
-      const perShare = finiteNumber(item.unitMoney.match(/每份派现金([\d.]+)元/)?.[1]);
-      if (!(perShare > 0) || !(item.x > 0)) return null;
-      const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(item.x));
-      return {
-        id: `159307-${date}`,
-        exDate: date,
+  // 东方财富 pingzhongdata 近期去掉了 unitMoney 中的具体派息数字（变成“每10份派现金元”），
+  // 因此主源改用天天基金官方分红送配页（fhsp_159307.html），并结合 pingzhongdata 净值曲线补齐除权前参考净值。
+  const [f10Raw, pzRaw] = await Promise.all([
+    fetchText('https://fundf10.eastmoney.com/fhsp_159307.html', {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,*/*',
+        Referer: 'https://fundf10.eastmoney.com/',
+      },
+      timeoutMs: 9000,
+      attempts: 1,
+    }).catch(() => ''),
+    fetchText('https://fund.eastmoney.com/pingzhongdata/159307.js', {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'application/javascript,text/plain,*/*',
+        Referer: 'https://fund.eastmoney.com/159307.html',
+      },
+      timeoutMs: 7000,
+      attempts: 1,
+    }).catch(() => ''),
+  ]);
+
+  // 提取历史净值序列，用于给每次分红匹配除权日前一个交易日的单位净值
+  const navByDate = [];
+  const trendText = pzRaw.match(/var\s+Data_netWorthTrend\s*=\s*(\[[\s\S]*?\]);/)?.[1];
+  if (trendText) {
+    try {
+      const trend = JSON.parse(trendText);
+      for (const item of Array.isArray(trend) ? trend : []) {
+        const y = finiteNumber(item?.y);
+        if (y > 0 && item?.x > 0) {
+          const d = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(item.x));
+          navByDate.push({ date: d, nav: y });
+        }
+      }
+      navByDate.sort((a, b) => a.date.localeCompare(b.date));
+    } catch {}
+  }
+  const navBefore = (exDate) => {
+    let best = null;
+    for (const row of navByDate) {
+      if (row.date < exDate) best = row.nav;
+      else break;
+    }
+    return best ?? navByDate.find((row) => row.date === exDate)?.nav ?? null;
+  };
+
+  let events = [];
+  if (f10Raw) {
+    const trMatches = [...f10Raw.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+    for (const match of trMatches) {
+      const text = match[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const dates = text.match(/\d{4}-\d{2}-\d{2}/g);
+      if (!dates || dates.length < 2) continue;
+      // 表格列：年份 | 权益登记日 | 除息日 | 每份分红 | 分红发放日
+      const exDate = dates[1];
+      const per10 = finiteNumber(text.match(/每10份派现金\s*([\d.]+)\s*元/)?.[1]);
+      const per1 = finiteNumber(text.match(/每份派现金\s*([\d.]+)\s*元/)?.[1]);
+      const perShare = per1 > 0 ? per1 : (per10 > 0 ? Number((per10 / 10).toFixed(6)) : null);
+      if (!(perShare > 0)) continue;
+      const desc = text.match(/每(?:10)?份派现金\s*[\d.]+\s*元/)?.[0] || `每份派现金${perShare}元`;
+      events.push({
+        id: `159307-${exDate}`,
+        exDate,
         perShare,
-        // 除权前最后一个净值作为分红年化参考价，避免用除权后的价格低估收益率。
-        referencePrice: finiteNumber(trend[index - 1]?.y) ?? finiteNumber(item.y),
-        description: item.unitMoney,
-      };
-    })
-    .filter(Boolean);
-  if (!events.length) throw new Error('159307 暂无可识别分红记录');
+        referencePrice: navBefore(exDate),
+        description: desc,
+      });
+    }
+  }
+
+  // 若 f10 页面不可用，再回退解析 pingzhongdata 的 unitMoney
+  if (!events.length && trendText) {
+    try {
+      const trend = JSON.parse(trendText);
+      events = (Array.isArray(trend) ? trend : [])
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => typeof item?.unitMoney === 'string' && item.unitMoney.includes('分红'))
+        .map(({ item, index }) => {
+          const per10 = finiteNumber(item.unitMoney.match(/每10份派现金\s*([\d.]+)\s*元/)?.[1]);
+          const per1 = finiteNumber(item.unitMoney.match(/每份派现金\s*([\d.]+)\s*元/)?.[1]);
+          const perShare = per1 > 0 ? per1 : (per10 > 0 ? Number((per10 / 10).toFixed(6)) : null);
+          if (!(perShare > 0) || !(item.x > 0)) return null;
+          const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(item.x));
+          return {
+            id: `159307-${date}`,
+            exDate: date,
+            perShare,
+            referencePrice: finiteNumber(trend[index - 1]?.y) ?? finiteNumber(item.y),
+            description: item.unitMoney,
+          };
+        })
+        .filter(Boolean);
+    } catch {}
+  }
+
+  const deduped = [...new Map(events.map((item) => [item.exDate, item])).values()]
+    .sort((a, b) => a.exDate.localeCompare(b.exDate));
+  if (!deduped.length) throw new Error('159307 暂无可识别分红记录');
   return {
     symbol: '159307.SZ',
-    events,
-    asOf: events.at(-1)?.exDate || null,
-    source: 'Eastmoney fund dividend history',
-    sourceLink: 'https://fund.eastmoney.com/159307.html',
+    events: deduped,
+    asOf: deduped.at(-1)?.exDate || null,
+    source: 'Eastmoney F10 dividend history',
+    sourceLink: 'https://fundf10.eastmoney.com/fhsp_159307.html',
     stale: false,
   };
 }
 
 async function fetchAnchorMetrics() {
   const lastVerifiedAnchorSnapshot = {
-    indexPE: 8.64,
-    dividendYield: 4.55,
-    bond10Y: 1.676,
-    asOf: '20260818',
+    indexPE: 8.52,
+    dividendYield: 4.86,
+    bond10Y: 1.506,
+    asOf: '20261218',
   };
   const headers = {
     'User-Agent': BROWSER_USER_AGENT,
     Accept: 'application/json, text/plain, */*',
     Referer: 'https://quote.eastmoney.com/',
   };
+  // push2.eastmoney 在部分云出口容易超时，缩短为 1.8s 避免把整个接口拖到 6 秒以上。
   const indexRequest = fetchJson(
     'https://push2.eastmoney.com/api/qt/stock/get?secid=2.930955&fields=f58,f43,f57,f162,f164,f167,f173,f124',
-    { headers, timeoutMs: 5500, attempts: 1 },
+    { headers, timeoutMs: 1800, attempts: 1 },
   ).catch(() => null);
   const bondRequest = fetchSinaAnchorBondYield().catch(() => null);
   const csIndexRequest = fetchCsIndexAnchorValuation().catch(() => null);
   const pbRequest = fetchEtfRunAnchorPb().catch(() => null);
   const [indexPayload, bondPayload, csIndex, pbPayload] = await Promise.all([indexRequest, bondRequest, csIndexRequest, pbRequest]);
   const index = indexPayload?.data || {};
-  const indexPE = csIndex?.indexPE ?? anchorScaled(index.f164 ?? index.f162);
+  const indexPE = csIndex?.indexPE ?? anchorScaled(index.f164 ?? index.f162) ?? pbPayload?.pe ?? null;
   const indexPB = anchorScaled(index.f167, 5) ?? pbPayload?.value ?? null;
-  const dividendYield = csIndex?.dividendYield ?? anchorScaled(index.f173);
+  const dividendYield = csIndex?.dividendYield ?? anchorScaled(index.f173) ?? pbPayload?.dividendYield ?? null;
   // f43 是指数点位，不是债券收益率；新浪失败时必须走已验证快照，
   // 不能把 930955 的点位误当成 CN10Y 百分比。
   const bond10Y = bondPayload?.value ?? null;
@@ -793,7 +1159,11 @@ async function fetchAnchorMetrics() {
   const resolvedPE = indexPE ?? lastVerifiedAnchorSnapshot.indexPE;
   const resolvedDividendYield = dividendYield ?? lastVerifiedAnchorSnapshot.dividendYield;
   const resolvedBond10Y = bond10Y ?? lastVerifiedAnchorSnapshot.bond10Y;
-  const liveSource = [csIndex?.source, bondPayload?.source, indexPB != null ? (anchorScaled(index.f167, 5) != null ? 'Eastmoney PB' : pbPayload?.source) : null].filter(Boolean).join(' + ');
+  const liveSource = [
+    csIndex?.source || (pbPayload?.pe || pbPayload?.dividendYield ? pbPayload.source : null),
+    bondPayload?.source,
+    indexPB != null ? (anchorScaled(index.f167, 5) != null ? 'Eastmoney PB' : 'ETF.run PB') : null,
+  ].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(' + ');
   return {
     indexCode: '930955',
     indexName: '中证红利低波100',
@@ -803,10 +1173,10 @@ async function fetchAnchorMetrics() {
     dividendYield: resolvedDividendYield,
     bond10Y: resolvedBond10Y,
     spread: resolvedDividendYield - resolvedBond10Y,
-    asOf: stale ? (csIndex?.asOf || bondPayload?.quoteTime || lastVerifiedAnchorSnapshot.asOf) : (csIndex?.asOf || bondPayload?.quoteTime || new Date().toISOString()),
+    asOf: csIndex?.asOf || pbPayload?.asOf || bondPayload?.quoteTime || lastVerifiedAnchorSnapshot.asOf,
     source: stale ? `${liveSource || '官方数据'} · 最近已验证快照` : liveSource,
     stale,
-    warning: stale ? '上游行情暂时不可用，已使用最近一次中证/新浪已验证快照；恢复后会自动更新。' : null,
+    warning: stale ? '部分上游行情暂时不可用，已使用最近一次中证/新浪已验证快照；恢复后会自动更新。' : null,
     sourceLinks: {
       index: csIndex?.sourceLinks?.index || 'https://quote.eastmoney.com/zz/2.930955.html',
       bond: 'https://stock.finance.sina.com.cn/forex/globalbd/cn10yt.html',
@@ -816,51 +1186,184 @@ async function fetchAnchorMetrics() {
   };
 }
 
-// 美股利差监控使用 FRED 的官方 H.15 日频序列：10Y Treasury Constant Maturity
-// 减去 1Y Treasury Constant Maturity。FRED CSV 不需要登录，适合服务端定时读取。
+function parseUsSlashDate(raw) {
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(raw || '').trim());
+  if (!match) return null;
+  return `${match[3]}-${match[1].padStart(2, '0')}-${match[2].padStart(2, '0')}`;
+}
+
+async function fetchTreasuryYieldCurveRows(years = 10) {
+  const currentYear = new Date().getUTCFullYear();
+  const targetYears = Array.from({ length: years }, (_, idx) => currentYear - idx);
+  const results = await Promise.allSettled(targetYears.map(async (year) => {
+    const url = `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/${year}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${year}&page&_format=csv`;
+    const csv = await fetchText(url, {
+      headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'text/csv,text/plain,*/*' },
+      timeoutMs: 6500,
+      attempts: 1,
+    });
+    const lines = String(csv || '').trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length < 2) return [];
+    const headers = lines.shift().split(',').map((h) => h.replace(/^"|"$/g, '').trim());
+    const dateIdx = headers.findIndex((h) => h.toLowerCase() === 'date');
+    const oneIdx = headers.findIndex((h) => /^1\s*yr$/i.test(h));
+    const tenIdx = headers.findIndex((h) => /^10\s*yr$/i.test(h));
+    if (dateIdx < 0 || oneIdx < 0 || tenIdx < 0) return [];
+    return lines.map((line) => {
+      const fields = line.split(',').map((f) => f.replace(/^"|"$/g, '').trim());
+      const date = parseUsSlashDate(fields[dateIdx]);
+      const oneY = fields[oneIdx] === '' ? null : finiteNumber(fields[oneIdx]);
+      const tenY = fields[tenIdx] === '' ? null : finiteNumber(fields[tenIdx]);
+      if (!date || oneY == null || tenY == null) return null;
+      return { date, tenY, oneY };
+    }).filter(Boolean);
+  }));
+  const byDate = new Map();
+  results.forEach((res) => {
+    if (res.status !== 'fulfilled' || !Array.isArray(res.value)) return;
+    res.value.forEach((row) => byDate.set(row.date, row));
+  });
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+async function fetchCboeVixHistoryMap() {
+  const csv = await fetchText('https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv', {
+    headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'text/csv,text/plain,*/*' },
+    timeoutMs: 6500,
+    attempts: 1,
+  });
+  const lines = String(csv || '').trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length < 2) throw new Error('CBOE VIX CSV 为空');
+  const headers = lines.shift().split(',').map((h) => h.trim().toUpperCase());
+  const dateIdx = headers.indexOf('DATE');
+  const closeIdx = headers.indexOf('CLOSE');
+  if (dateIdx < 0 || closeIdx < 0) throw new Error('CBOE VIX CSV 字段不完整');
+  const vixByDate = new Map();
+  lines.forEach((line) => {
+    const fields = line.split(',');
+    const date = parseUsSlashDate(fields[dateIdx]);
+    const close = finiteNumber(fields[closeIdx]);
+    if (date && close != null && close > 0) vixByDate.set(date, close);
+  });
+  return vixByDate;
+}
+
+async function fetchSinaUsDailySeries(ticker, fromDate, toDate) {
+  const sinaSymbol = ticker === '^NDX'
+    ? '.NDX'
+    : ticker.toUpperCase().split('.')[0].replace(/-/g, '.');
+  const raw = await fetchText(
+    `https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/x/US_MinKService.getDailyK?symbol=${encodeURIComponent(sinaSymbol)}&___qn=3`,
+    {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: '*/*',
+        Referer: 'https://finance.sina.com.cn/',
+      },
+      timeoutMs: 5500,
+      attempts: 1,
+    },
+  );
+  const startIdx = raw.indexOf('[');
+  const endIdx = raw.lastIndexOf(']');
+  if (startIdx < 0 || endIdx <= startIdx) throw new Error(`${ticker} 新浪日线格式异常`);
+  const parsed = JSON.parse(raw.slice(startIdx, endIdx + 1));
+  return (Array.isArray(parsed) ? parsed : [])
+    .map((row) => ({ date: String(row?.d || ''), close: finiteNumber(row?.c) }))
+    .filter((row) => /^\d{4}-\d{2}-\d{2}$/.test(row.date) && row.close > 0 && (!fromDate || row.date >= fromDate) && (!toDate || row.date <= toDate))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+async function fetchTencentUsDailySeries(ticker, fromDate, toDate, limit = 600) {
+  const upper = ticker.toUpperCase();
+  const base = upper.split('.')[0];
+  const codes = upper === '^NDX' ? ['us.NDX'] : [`us${base}.OQ`, `us${base}.AM`, `us${base}.N`];
+  const results = await Promise.allSettled(codes.map(async (code) => {
+    const payload = await fetchJson(
+      `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(`${code},day,${fromDate},${toDate},${limit},qfq`)}`,
+      { headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' }, timeoutMs: 4500, attempts: 1 },
+    );
+    const series = payload?.data?.[code]?.qfqday || payload?.data?.[code]?.day || [];
+    const rows = (Array.isArray(series) ? series : [])
+      .map((item) => ({ date: String(item?.[0] || ''), close: finiteNumber(item?.[2]) }))
+      .filter((row) => /^\d{4}-\d{2}-\d{2}$/.test(row.date) && row.close > 0 && (!fromDate || row.date >= fromDate) && (!toDate || row.date <= toDate))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    return rows.length ? rows : null;
+  }));
+  const best = results
+    .filter((r) => r.status === 'fulfilled' && Array.isArray(r.value) && r.value.length)
+    .map((r) => r.value)
+    .sort((a, b) => b.length - a.length)[0];
+  if (!best?.length) throw new Error(`${ticker} 腾讯日线为空`);
+  return best;
+}
+
+// 美股利差监控优先使用 FRED 的官方 H.15 日频序列（10Y - 1Y + VIXCLS）；
+// 若 FRED 超时或不可达，自动回退到美国财政部官方每日收益率 CSV + CBOE VIX History CSV。
 async function fetchUsAnchorYields() {
   const requestOptions = {
     headers: {
       'User-Agent': 'Mozilla/5.0',
       Accept: 'text/csv,text/plain,*/*',
     },
-    timeoutMs: 20000,
+    timeoutMs: 6500,
     attempts: 1,
   };
-  const [raw, vixRaw] = await Promise.all([
-    fetchText('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10,DGS1', requestOptions),
-    fetchText('https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS', requestOptions),
-  ]);
-  const lines = String(raw || '').trim().split(/\r?\n/).filter(Boolean);
-  if (lines.length < 2) throw new Error('FRED 收益率序列为空');
-  const headers = lines.shift().split(',');
-  const dateIndex = headers.indexOf('observation_date');
-  const tenIndex = headers.indexOf('DGS10');
-  const oneIndex = headers.indexOf('DGS1');
-  if (dateIndex < 0 || tenIndex < 0 || oneIndex < 0) throw new Error('FRED CSV 字段不完整');
-  const vixLines = String(vixRaw || '').trim().split(/\r?\n/).filter(Boolean);
-  if (vixLines.length < 2) throw new Error('FRED VIX 序列为空');
-  const vixHeaders = vixLines.shift().split(',');
-  const vixDateIndex = vixHeaders.indexOf('observation_date');
-  const vixValueIndex = vixHeaders.indexOf('VIXCLS');
-  if (vixDateIndex < 0 || vixValueIndex < 0) throw new Error('FRED VIX 字段不完整');
-  const vixByDate = new Map(vixLines.map((line) => {
-    const fields = line.split(',');
-    const value = fields[vixValueIndex] === '' ? null : finiteNumber(fields[vixValueIndex]);
-    return [fields[vixDateIndex], value];
-  }).filter(([date, value]) => /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) && value != null));
-  const allRows = lines.map((line) => {
-    const fields = line.split(',');
-    const date = fields[dateIndex];
-    const tenY = fields[tenIndex] === '' ? null : finiteNumber(fields[tenIndex]);
-    const oneY = fields[oneIndex] === '' ? null : finiteNumber(fields[oneIndex]);
-    const vix = vixByDate.get(date) ?? null;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) || tenY == null || oneY == null) return null;
-    return { date, tenY, oneY, spread: tenY - oneY, vix };
-  }).filter(Boolean);
-  if (!allRows.length) throw new Error('FRED 没有可用的 10Y / 1Y 配对数据');
+  let allRows = [];
+  let yieldSourceLabel = 'FRED / Federal Reserve H.15 + CBOE VIXCLS';
+  try {
+    const [raw, vixRaw] = await Promise.all([
+      fetchText('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10,DGS1', requestOptions),
+      fetchText('https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS', requestOptions),
+    ]);
+    const lines = String(raw || '').trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length < 2) throw new Error('FRED 收益率序列为空');
+    const headers = lines.shift().split(',');
+    const dateIndex = headers.indexOf('observation_date');
+    const tenIndex = headers.indexOf('DGS10');
+    const oneIndex = headers.indexOf('DGS1');
+    if (dateIndex < 0 || tenIndex < 0 || oneIndex < 0) throw new Error('FRED CSV 字段不完整');
+    const vixLines = String(vixRaw || '').trim().split(/\r?\n/).filter(Boolean);
+    if (vixLines.length < 2) throw new Error('FRED VIX 序列为空');
+    const vixHeaders = vixLines.shift().split(',');
+    const vixDateIndex = vixHeaders.indexOf('observation_date');
+    const vixValueIndex = vixHeaders.indexOf('VIXCLS');
+    if (vixDateIndex < 0 || vixValueIndex < 0) throw new Error('FRED VIX 字段不完整');
+    const vixByDate = new Map(vixLines.map((line) => {
+      const fields = line.split(',');
+      const value = fields[vixValueIndex] === '' ? null : finiteNumber(fields[vixValueIndex]);
+      return [fields[vixDateIndex], value];
+    }).filter(([date, value]) => /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) && value != null));
+    allRows = lines.map((line) => {
+      const fields = line.split(',');
+      const date = fields[dateIndex];
+      const tenY = fields[tenIndex] === '' ? null : finiteNumber(fields[tenIndex]);
+      const oneY = fields[oneIndex] === '' ? null : finiteNumber(fields[oneIndex]);
+      const vix = vixByDate.get(date) ?? null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) || tenY == null || oneY == null) return null;
+      return { date, tenY, oneY, spread: tenY - oneY, vix };
+    }).filter(Boolean);
+    if (!allRows.length || !allRows.some((row) => row.vix != null)) {
+      throw new Error('FRED 收益率或 VIX 配对数据为空');
+    }
+  } catch {
+    const [treasuryRows, vixByDate] = await Promise.all([
+      fetchTreasuryYieldCurveRows(10),
+      fetchCboeVixHistoryMap(),
+    ]);
+    if (!treasuryRows.length) throw new Error('美国财政部官方收益率数据为空');
+    allRows = treasuryRows.map((row) => ({
+      date: row.date,
+      tenY: row.tenY,
+      oneY: row.oneY,
+      spread: row.tenY - row.oneY,
+      vix: vixByDate.get(row.date) ?? null,
+    }));
+    yieldSourceLabel = 'US Treasury Official + CBOE VIX History';
+  }
+  if (!allRows.length) throw new Error('美股 10Y / 1Y 收益率数据为空');
   const vixRows = allRows.filter((row) => row.vix != null);
-  if (!vixRows.length) throw new Error('FRED 没有可用的 VIX 数据');
+  if (!vixRows.length) throw new Error('VIX 历史数据为空');
   const spreads = allRows.map((row) => row.spread).sort((a, b) => a - b);
   const latest = allRows[allRows.length - 1];
   const latestVix = vixRows[vixRows.length - 1];
@@ -885,12 +1388,14 @@ async function fetchUsAnchorYields() {
   const fiveDaysAgo = vixRows[Math.max(0, vixRows.length - 6)];
   let spyRows = [];
   let spySource = null;
+  const now = new Date();
+  const from = new Date(now);
+  from.setUTCFullYear(from.getUTCFullYear() - 5);
+  const formatDate = (date) => date.toISOString().slice(0, 10);
+  const fromStr = formatDate(from);
+  const toStr = formatDate(now);
   try {
-    const now = new Date();
-    const from = new Date(now);
-    from.setUTCFullYear(from.getUTCFullYear() - 5);
-    const formatDate = (date) => date.toISOString().slice(0, 10);
-    const nasdaqUrl = `https://api.nasdaq.com/api/quote/SPY/historical?assetclass=etf&fromdate=${formatDate(from)}&todate=${formatDate(now)}&limit=5000`;
+    const nasdaqUrl = `https://api.nasdaq.com/api/quote/SPY/historical?assetclass=etf&fromdate=${fromStr}&todate=${toStr}&limit=5000`;
     const nasdaqResponse = await fetch(nasdaqUrl, {
       headers: {
         Accept: 'application/json, text/plain, */*',
@@ -899,7 +1404,7 @@ async function fetchUsAnchorYields() {
         Referer: 'https://www.nasdaq.com/market-activity/etf/spy/historical',
         'User-Agent': BROWSER_USER_AGENT,
       },
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(5500),
     });
     if (!nasdaqResponse.ok) throw new Error(`Nasdaq SPY ${nasdaqResponse.status}`);
     const nasdaqPayload = await nasdaqResponse.json();
@@ -910,6 +1415,15 @@ async function fetchUsAnchorYields() {
     }).filter((row) => /^\d{4}-\d{2}-\d{2}$/.test(row.date) && row.close != null).sort((a, b) => a.date.localeCompare(b.date));
     if (spyRows.length) spySource = 'Nasdaq · SPY ETF 日收盘';
   } catch {}
+  if (!spyRows.length) {
+    try {
+      const sinaSpy = await fetchSinaUsDailySeries('SPY', fromStr, toStr);
+      if (sinaSpy.length) {
+        spyRows = sinaSpy;
+        spySource = 'Sina · SPY ETF 日收盘';
+      }
+    } catch {}
+  }
   for (const host of spyRows.length ? [] : ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
     try {
       const spyResponse = await fetch(`https://${host}/v8/finance/chart/SPY?interval=1d&range=5y&events=div%2Csplits`, {
@@ -919,7 +1433,7 @@ async function fetchUsAnchorYields() {
           Referer: 'https://finance.yahoo.com/',
           'User-Agent': BROWSER_USER_AGENT,
         },
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(5000),
       });
       if (!spyResponse.ok) throw new Error(`Yahoo SPY ${spyResponse.status}`);
       const spyPayload = await spyResponse.json();
@@ -973,11 +1487,11 @@ async function fetchUsAnchorYields() {
     spyRows: spyRows.slice(-1300).map((row) => ({ date: row.date, close: round(row.close, 4) })),
     spySource,
     asOf: latest.date,
-    source: `FRED / Federal Reserve H.15 + CBOE VIXCLS${spySource ? ` + ${spySource}` : ''}`,
+    source: `${yieldSourceLabel}${spySource ? ` + ${spySource}` : ''}`,
     sourceLinks: {
       fred10: 'https://fred.stlouisfed.org/series/DGS10',
       fred1: 'https://fred.stlouisfed.org/series/DGS1',
-      vix: 'https://fred.stlouisfed.org/series/VIXCLS',
+      vix: 'https://www.cboe.com/tradable_products/vix/vix_historical_data/',
       etfMonitor: 'https://www.etfmonitor.cn/market-sentiment',
       spy: 'https://www.nasdaq.com/market-activity/etf/spy/historical',
       treasury: 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?page=1&type=daily_treasury_yield_curve',
@@ -988,21 +1502,24 @@ async function fetchUsAnchorYields() {
 
 async function fetchYahooDailySeries(ticker, range = '2y') {
   let lastError;
-  // Nasdaq 历史接口对 NDX、QQQ、TQQQ 都能返回完整日线；优先使用它，
-  // 避免 Vercel 出口同时访问 Yahoo 时被 429 限流。
+  const end = new Date();
+  const start = new Date(end);
+  if (range === '5d') start.setUTCDate(start.getUTCDate() - 14);
+  else start.setUTCFullYear(start.getUTCFullYear() - (range === '5y' ? 5 : 2));
+  const day = (date) => date.toISOString().slice(0, 10);
+  const fromStr = day(start);
+  const toStr = day(end);
+
+  // Nasdaq 历史接口对 NDX、QQQ、TQQQ 都能返回完整复权日线；优先使用它，
+  // 避免 Vercel 出口同时访问 Yahoo 时被 429 限流，并在失败时自动回退新浪/腾讯。
   try {
     const symbol = ticker === '^NDX' ? 'NDX' : ticker.toUpperCase().split('.')[0];
     const assetClass = ticker === '^NDX' ? 'index' : 'etf';
-    const end = new Date();
-    const start = new Date(end);
-    if (range === '5d') start.setUTCDate(start.getUTCDate() - 14);
-    else start.setUTCFullYear(start.getUTCFullYear() - (range === '5y' ? 5 : 2));
-    const day = (date) => date.toISOString().slice(0, 10);
     const url = new URL(`https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol)}/historical`);
     url.searchParams.set('assetclass', assetClass);
-    url.searchParams.set('fromdate', day(start));
-    url.searchParams.set('todate', day(end));
-    url.searchParams.set('limit', range === '5d' ? '50' : '1000');
+    url.searchParams.set('fromdate', fromStr);
+    url.searchParams.set('todate', toStr);
+    url.searchParams.set('limit', range === '5d' ? '50' : '1500');
     const payload = await fetchJson(url.toString(), {
       headers: {
         Accept: 'application/json, text/plain, */*',
@@ -1011,7 +1528,7 @@ async function fetchYahooDailySeries(ticker, range = '2y') {
         Referer: 'https://www.nasdaq.com/',
         'User-Agent': BROWSER_USER_AGENT,
       },
-      timeoutMs: 12000,
+      timeoutMs: 6500,
       attempts: 1,
     });
     const rows = (payload?.data?.tradesTable?.rows || []).map((row) => {
@@ -1029,6 +1546,24 @@ async function fetchYahooDailySeries(ticker, range = '2y') {
   } catch (error) {
     lastError = error;
   }
+
+  // 回退 1：新浪美股日线（支持 .NDX / QQQ / TQQQ，在亚太出口稳定可用）
+  try {
+    const rows = await fetchSinaUsDailySeries(ticker, fromStr, toStr);
+    if (rows.length) return rows;
+  } catch (error) {
+    lastError = error;
+  }
+
+  // 回退 2：腾讯日线（us.NDX / usQQQ.OQ / usTQQQ.OQ）
+  try {
+    const limit = range === '5d' ? 20 : range === '5y' ? 1400 : 600;
+    const rows = await fetchTencentUsDailySeries(ticker, fromStr, toStr, limit);
+    if (rows.length) return rows;
+  } catch (error) {
+    lastError = error;
+  }
+
   for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
     try {
       const payload = await fetchJson(
@@ -1040,7 +1575,7 @@ async function fetchYahooDailySeries(ticker, range = '2y') {
             Referer: 'https://finance.yahoo.com/',
             'User-Agent': BROWSER_USER_AGENT,
           },
-          timeoutMs: 8000,
+          timeoutMs: 5000,
           attempts: 1,
         },
       );
@@ -1064,14 +1599,10 @@ async function fetchYahooDailySeries(ticker, range = '2y') {
   }
   const stooqSymbol = ticker === '^NDX' ? '^ndx' : `${ticker.toLowerCase()}.us`;
   try {
-    const end = new Date();
-    const start = new Date(end);
-    if (range === '5d') start.setUTCDate(start.getUTCDate() - 14);
-    else start.setUTCFullYear(start.getUTCFullYear() - (range === '5y' ? 5 : 2));
     const compact = (date) => date.toISOString().slice(0, 10).replace(/-/g, '');
     const raw = await fetchText(
       `https://stooq.com/q/d/l/?s=${encodeURIComponent(stooqSymbol)}&d1=${compact(start)}&d2=${compact(end)}&i=d`,
-      { headers: { Accept: 'text/csv,text/plain,*/*', 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 8000, attempts: 1 },
+      { headers: { Accept: 'text/csv,text/plain,*/*', 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 5000, attempts: 1 },
     );
     const rows = String(raw || '').trim().split(/\r?\n/).slice(1).map((line) => {
       const fields = line.split(',');
@@ -1283,13 +1814,17 @@ function mergeQqqPriceHistory(history, series) {
 
 async function refreshQqqCachedSnapshot() {
   let history = await readQqqPriceHistory();
-  if (!history || history.length < 200) {
+  const lastCachedDate = history?.[history.length - 1]?.date || '';
+  const staleGapDays = /^\d{4}-\d{2}-\d{2}$/.test(lastCachedDate)
+    ? (Date.now() - Date.parse(`${lastCachedDate}T00:00:00Z`)) / 86400000
+    : Infinity;
+  if (!history || history.length < 200 || staleGapDays > 10) {
     const [ndx, qqq, tqqq] = await Promise.all([
-      fetchYahooDailySeries('^NDX'),
-      fetchYahooDailySeries('QQQ'),
-      fetchYahooDailySeries('TQQQ'),
+      fetchYahooDailySeries('^NDX', '2y'),
+      fetchYahooDailySeries('QQQ', '2y'),
+      fetchYahooDailySeries('TQQQ', '2y'),
     ]);
-    history = mergeQqqPriceHistory([], { ndx, qqq, tqqq });
+    history = mergeQqqPriceHistory(history, { ndx, qqq, tqqq });
   } else {
     // 历史缓存已经足够计算 MA175 / σ20 / 半年年化，此后只取最近几天补齐
     // 周末、节假日和上游延迟造成的缺口，不再每次重拉两年历史。
@@ -1392,18 +1927,22 @@ function enrichLocalGreeks(contracts, spot) {
 }
 
 function fallbackOptionMonths() {
-  const now = new Date();
+  const todayStr = shanghaiDate();
+  const [year, monthNum] = todayStr.split('-').map(Number);
+  const currentMonth = `${year}${String(monthNum).padStart(2, '0')}`;
+  // 当月第 4 个星期三到期日过后，当月合约已摘牌，近月应自动切到下月。
+  const baseMonthIndex = todayStr > fourthWednesday(currentMonth) ? monthNum : (monthNum - 1);
   const result = [];
   const addMonth = (date) => {
-    const value = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}`;
+    const value = `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
     if (!result.includes(value)) result.push(value);
   };
-  addMonth(new Date(now.getFullYear(), now.getMonth(), 1));
-  addMonth(new Date(now.getFullYear(), now.getMonth() + 1, 1));
-  let cursor = new Date(now.getFullYear(), now.getMonth() + 2, 1);
+  addMonth(new Date(Date.UTC(year, baseMonthIndex, 1)));
+  addMonth(new Date(Date.UTC(year, baseMonthIndex + 1, 1)));
+  let cursor = new Date(Date.UTC(year, baseMonthIndex + 2, 1));
   while (result.length < 4) {
-    if ([2, 5, 8, 11].includes(cursor.getMonth())) addMonth(cursor);
-    cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
+    if ([2, 5, 8, 11].includes(cursor.getUTCMonth())) addMonth(cursor);
+    cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
   }
   return result;
 }
@@ -1440,9 +1979,13 @@ function formatSseQuoteTime(dateValue, timeValue) {
 }
 
 function formatTencentQuoteTime(value) {
-  const time = String(value || '');
-  if (!/^\d{14}$/.test(time)) return '';
-  return `${time.slice(0, 4)}-${time.slice(4, 6)}-${time.slice(6, 8)} ${time.slice(8, 10)}:${time.slice(10, 12)}:${time.slice(12, 14)}`;
+  const time = String(value || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(time)) return time;
+  if (/^\d{4}\/\d{2}\/\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(time)) return time.replace(/\//g, '-');
+  if (/^\d{14}$/.test(time)) {
+    return `${time.slice(0, 4)}-${time.slice(4, 6)}-${time.slice(6, 8)} ${time.slice(8, 10)}:${time.slice(10, 12)}:${time.slice(12, 14)}`;
+  }
+  return '';
 }
 
 function pickLatestQuote(quotes) {
@@ -1453,28 +1996,54 @@ function pickLatestQuote(quotes) {
   })[0] || null;
 }
 
-async function fetchTencentCsi500Index() {
-  const text = await fetchText('https://qt.gtimg.cn/q=sh000905', {
+async function fetchTencentBenchmarkIndex(meta) {
+  const text = await fetchText(`https://qt.gtimg.cn/q=${encodeURIComponent(meta.quoteSymbol)}`, {
     headers: {
       Accept: '*/*',
       'User-Agent': BROWSER_USER_AGENT,
       Referer: 'https://gu.qq.com/',
     },
-    timeoutMs: 1800,
+    timeoutMs: 2200,
     attempts: 1,
   });
   const quoted = /="([^"]+)"/.exec(text)?.[1];
   const fields = quoted?.split('~') || [];
   const price = marketNumber(fields[3]);
-  if (!(price > 0) || fields[2] !== '000905') throw new Error('腾讯中证500指数行情为空');
+  if (!(price > 0) || fields[2] !== meta.code) throw new Error(`腾讯${meta.name}行情为空`);
+  const quoteTime = formatTencentQuoteTime(fields[30]) || shanghaiDate();
   return withQuoteMeta({
-    code: '000905', name: '中证500指数', price,
+    code: meta.code, name: meta.name, price,
     change: marketNumber(fields[31]), changePct: marketNumber(fields[32]),
     previousClose: marketNumber(fields[4]),
-    quoteTime: formatTencentQuoteTime(fields[30]) || shanghaiDate(),
+    quoteTime,
     source: 'tencent-quote-index',
   }, {
-    symbol: '000905', source: 'tencent-quote-index', quoteTime: formatTencentQuoteTime(fields[30]) || shanghaiDate(), currency: 'CNY', assetType: 'index',
+    symbol: meta.code, source: 'tencent-quote-index', quoteTime, currency: 'CNY', assetType: 'index',
+  });
+}
+
+async function fetchSinaBenchmarkIndex(meta) {
+  const buffer = await fetchUpstream(`https://hq.sinajs.cn/list=${encodeURIComponent(meta.quoteSymbol)}`, {
+    headers: { Accept: '*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://finance.sina.com.cn/' },
+    timeoutMs: 2200,
+    attempts: 1,
+  }, 'arrayBuffer');
+  const text = new TextDecoder('gb18030').decode(buffer);
+  const quoted = /="([^"]+)"/.exec(text)?.[1];
+  const fields = quoted?.split(',') || [];
+  const price = marketNumber(fields[3]);
+  const prevClose = marketNumber(fields[2]);
+  if (!(price > 0)) throw new Error(`新浪${meta.name}行情为空`);
+  const change = prevClose > 0 ? price - prevClose : null;
+  const changePct = prevClose > 0 ? (change / prevClose) * 100 : null;
+  const quoteTime = fields[30] && fields[31] ? `${fields[30]} ${fields[31]}` : shanghaiDate();
+  return withQuoteMeta({
+    code: meta.code, name: meta.name, price,
+    change, changePct, previousClose: prevClose,
+    quoteTime,
+    source: 'sina-quote-index',
+  }, {
+    symbol: meta.code, source: 'sina-quote-index', quoteTime, currency: 'CNY', assetType: 'index',
   });
 }
 
@@ -1543,39 +2112,57 @@ async function fetchLiveEtfQuote(config) {
   return fetchTencentEtfQuote(config);
 }
 
-async function fetchCsi500Index() {
-  if (csi500IndexCache.data && Date.now() - csi500IndexCache.time < CSI500_INDEX_CACHE_MS) {
-    return { ...csi500IndexCache.data, cached: true };
+async function fetchCnBenchmarkIndex(indexCode = '000905') {
+  const meta = CN_BENCHMARK_INDICES[indexCode] || CN_BENCHMARK_INDICES['000905'];
+  const cached = cnIndexCache.get(meta.code);
+  if (cached?.data && Date.now() - cached.time < CN_INDEX_CACHE_MS) {
+    return { ...cached.data, cached: true };
   }
   try {
-    let data;
-    try {
-      data = await fetchTencentCsi500Index();
-    } catch (realtimeError) {
-      const payload = await fetchJson(sseHqUrl('v1/sh1/list/self/000905', {
-        select: 'code,cpxxextendname,last,change,chg_rate,amp_rate,volume,amount,prev_close',
-      }), { headers: SSE_HEADERS, timeoutMs: 2200, attempts: 1 });
-      const row = payload?.list?.[0];
-      const price = marketNumber(row?.[2]);
-      if (!(price > 0)) throw realtimeError;
-      data = withQuoteMeta({
-        code: '000905', name: '中证500指数', price,
-        change: marketNumber(row?.[3]), changePct: marketNumber(row?.[4]),
-        previousClose: marketNumber(row?.[8]),
-        quoteTime: formatSseQuoteTime(payload.date, payload.time),
-        source: 'sse-official-index',
-      }, {
-        symbol: '000905', source: 'sse-official-index', quoteTime: formatSseQuoteTime(payload.date, payload.time), currency: 'CNY', assetType: 'index',
-      });
+    let data = null;
+    const errors = [];
+    for (const loader of [
+      () => fetchTencentBenchmarkIndex(meta),
+      () => fetchSinaBenchmarkIndex(meta),
+      async () => {
+        const payload = await fetchJson(sseHqUrl(`v1/sh1/list/self/${meta.code}`, {
+          select: 'code,cpxxextendname,last,change,chg_rate,amp_rate,volume,amount,prev_close',
+        }), { headers: SSE_HEADERS, timeoutMs: 2200, attempts: 1 });
+        const row = payload?.list?.[0];
+        const price = marketNumber(row?.[2]);
+        if (!(price > 0)) throw new Error(`上交所${meta.name}行情为空`);
+        const quoteTime = formatSseQuoteTime(payload.date, payload.time);
+        return withQuoteMeta({
+          code: meta.code, name: meta.name, price,
+          change: marketNumber(row?.[3]), changePct: marketNumber(row?.[4]),
+          previousClose: marketNumber(row?.[8]),
+          quoteTime,
+          source: 'sse-official-index',
+        }, {
+          symbol: meta.code, source: 'sse-official-index', quoteTime, currency: 'CNY', assetType: 'index',
+        });
+      },
+    ]) {
+      try {
+        data = await loader();
+        if (data?.price > 0) break;
+      } catch (err) {
+        errors.push(err);
+      }
     }
-    csi500IndexCache = { time: Date.now(), data };
+    if (!data) throw errors[0] || new Error(`${meta.name}行情拉取失败`);
+    cnIndexCache.set(meta.code, { time: Date.now(), data });
     return { ...data, cached: false };
   } catch (error) {
-    if (csi500IndexCache.data) {
-      return { ...csi500IndexCache.data, cached: true, stale: true, freshness: 'stale', staleReason: 'upstream-unavailable' };
+    if (cached?.data) {
+      return { ...cached.data, cached: true, stale: true, freshness: 'stale', staleReason: 'upstream-unavailable' };
     }
     throw error;
   }
+}
+
+async function fetchCsi500Index() {
+  return fetchCnBenchmarkIndex('000905');
 }
 
 function sseHqUrl(path, params) {
@@ -1721,6 +2308,138 @@ async function fetchSzseOfficialCloseChain(config, month, months, realtime = fal
   throw latestError || new Error('深交所最近交易日行情为空');
 }
 
+async function fetchSinaOptionChain(config, month, months) {
+  const yymm = month.slice(2, 6);
+  const upKey = `OP_UP_${config.symbol}${yymm}`;
+  const downKey = `OP_DOWN_${config.symbol}${yymm}`;
+  const listQuery = [upKey, downKey, config.quoteSymbol].map(encodeURIComponent).join(',');
+  const listBuffer = await fetchUpstream(
+    `https://hq.sinajs.cn/list=${listQuery}`,
+    {
+      headers: { Accept: '*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://finance.sina.com.cn/' },
+      timeoutMs: 4000,
+      attempts: 1,
+    },
+    'arrayBuffer',
+  );
+  const listText = new TextDecoder('gb18030').decode(listBuffer);
+  const parseSinaMap = (text) => {
+    const map = new Map();
+    for (const line of text.split(/\r?\n/)) {
+      const match = /var hq_str_([^=]+)="([^"]*)";/.exec(line);
+      if (match) map.set(match[1].trim(), match[2]);
+    }
+    return map;
+  };
+  const listMap = parseSinaMap(listText);
+  const upCodes = (listMap.get(upKey) || '').split(',').map((item) => item.trim()).filter(Boolean);
+  const downCodes = (listMap.get(downKey) || '').split(',').map((item) => item.trim()).filter(Boolean);
+  const rawCodes = [...new Set([...upCodes, ...downCodes])];
+  if (!rawCodes.length) throw new Error(`${config.symbol} ${month} 新浪期权合约列表为空`);
+
+  const etfFields = (listMap.get(config.quoteSymbol) || '').split(',');
+  let underlyingPrice = marketNumber(etfFields[3]) || marketNumber(etfFields[2]);
+  let underlyingQuoteTime = etfFields[30] && etfFields[31] ? `${etfFields[30]} ${etfFields[31]}` : shanghaiDate();
+  let underlyingSource = 'sina-option-realtime';
+  if (!(underlyingPrice > 0)) {
+    const liveEtf = await fetchLiveEtfQuote(config);
+    underlyingPrice = liveEtf.price;
+    underlyingQuoteTime = liveEtf.quoteTime || underlyingQuoteTime;
+    underlyingSource = liveEtf.source || 'tencent-etf-realtime';
+  }
+
+  // 同时批量拉取 CON_OP（实时盘口/量仓）与 CON_SO（标准交易代码），每次最多 60 项避免 URL 过长。
+  const queryItems = rawCodes.flatMap((code) => {
+    const id = code.replace(/^CON_OP_/, '');
+    return [`CON_OP_${id}`, `CON_SO_${id}`];
+  });
+  const quoteMap = new Map();
+  const chunks = [];
+  for (let i = 0; i < queryItems.length; i += 60) chunks.push(queryItems.slice(i, i + 60));
+  const chunkTexts = await Promise.all(chunks.map(async (chunk) => {
+    const buf = await fetchUpstream(
+      `https://hq.sinajs.cn/list=${chunk.join(',')}`,
+      {
+        headers: { Accept: '*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://finance.sina.com.cn/' },
+        timeoutMs: 4500,
+        attempts: 1,
+      },
+      'arrayBuffer',
+    );
+    return new TextDecoder('gb18030').decode(buf);
+  }));
+  chunkTexts.forEach((text) => {
+    parseSinaMap(text).forEach((val, key) => quoteMap.set(key, val));
+  });
+
+  const defaultExpiry = fourthWednesday(month);
+  let latestQuoteTime = '';
+  const contracts = rawCodes.map((rawCode) => {
+    const id = rawCode.replace(/^CON_OP_/, '');
+    const opStr = quoteMap.get(`CON_OP_${id}`) || '';
+    if (!opStr) return null;
+    const f = opStr.split(',');
+    const soFields = (quoteMap.get(`CON_SO_${id}`) || '').split(',');
+    const strike = marketNumber(f[7]);
+    if (!(strike > 0)) return null;
+    const rawLast = marketNumber(f[2]);
+    const bid = marketNumber(f[1]);
+    const ask = marketNumber(f[3]);
+    const prevSettlement = marketNumber(f[44]);
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(f[46] || '') ? f[46] : defaultExpiry;
+    const contractStyle = (f[43] || soFields[16] || 'M').trim() || 'M';
+    const rawTime = String(f[32] || '').trim();
+    const quoteTime = rawTime && !rawTime.endsWith('00:00:00') ? rawTime : underlyingQuoteTime;
+    if (quoteTime && quoteTime > latestQuoteTime) latestQuoteTime = quoteTime;
+    const stdCode = String(soFields[12] || '').trim();
+    const type = (f[45] || '').trim() === 'P' || (f[37] || '').includes('沽') ? 'P' : 'C';
+    return {
+      code: stdCode || id,
+      exchangeCode: id,
+      name: (f[37] || stdCode || id).trim(),
+      type,
+      strike,
+      multiplier: contractStyle === 'M' ? config.multiplier : null,
+      expiry,
+      dte: daysUntil(expiry),
+      bidSize: marketNumber(f[0]),
+      bid: bid > 0 ? bid : null,
+      ask: ask > 0 ? ask : null,
+      askSize: marketNumber(f[4]),
+      last: rawLast > 0 ? rawLast : null,
+      settlement: prevSettlement > 0 ? prevSettlement : null,
+      previousSettlement: prevSettlement > 0 ? prevSettlement : null,
+      changePct: rawLast > 0 ? marketNumber(f[6]) : null,
+      volume: marketNumber(f[41]),
+      openInterest: marketNumber(f[5]),
+      quoteTime,
+      contractStyle,
+      priceSource: 'sina-option-realtime',
+    };
+  }).filter(Boolean);
+
+  if (!contracts.length) throw new Error(`${config.symbol} ${month} 新浪期权解析结果为空`);
+  const chainQuoteTime = latestQuoteTime || underlyingQuoteTime;
+  return {
+    ...config,
+    assetType: 'option-chain',
+    currency: 'CNY',
+    months,
+    selectedMonth: month,
+    underlyingPrice,
+    underlyingQuoteTime,
+    underlyingSource,
+    quoteTime: chainQuoteTime,
+    contracts: enrichLocalGreeks(contracts, underlyingPrice),
+    delayed: false,
+    source: 'sina-option-realtime',
+    freshness: 'realtime',
+    receivedAt: new Date().toISOString(),
+    notice: `实时行情通道（含买卖一档、成交量与持仓量）；标的 ${config.symbol} 现价更新时间 ${underlyingQuoteTime}。`,
+    greekNote: 'IV/Delta 优先按买卖中间价（无盘口时取最新价）以 Black-Scholes 反推，仅供研究。',
+  };
+}
+
 async function getSseMonths() {
   if (cnMonthCache.months.length && Date.now() - cnMonthCache.time < 15 * 60 * 1000) return cnMonthCache.months;
   const months = fallbackOptionMonths();
@@ -1734,10 +2453,10 @@ async function fetchSseOfficialChain(config, month, months) {
     fetchJson(sseHqUrl(`v1/sho/list/tstyle/${config.symbol}_${month.slice(-2)}`, {
       select: 'contractid,last,chg_rate,presetpx,exepx',
       order: 'contractid,ase',
-    }), { headers: SSE_HEADERS, timeoutMs: 9000, attempts: 1 }),
+    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }),
     fetchJson(sseHqUrl(`v1/sh1/list/self/${config.symbol}`, {
       select: 'code,cpxxextendname,last,change,chg_rate,amp_rate,volume,amount,prev_close',
-    }), { headers: SSE_HEADERS, timeoutMs: 9000, attempts: 1 }),
+    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }),
   ]);
   const underlyingRow = underlying?.list?.[0];
   const underlyingPrice = marketNumber(underlyingRow?.[2]);
@@ -1788,39 +2507,61 @@ async function fetchSseOfficialChain(config, month, months) {
   };
 }
 
-async function fetchSseChain(config, requestedMonth) {
+async function fetchSseChain(config, requestedMonth, realtime = true) {
   const months = await getSseMonths();
-  const month = months.includes(requestedMonth) ? requestedMonth : months[0];
+  const requested = /^\d{6}$/.test(String(requestedMonth || '')) ? String(requestedMonth) : '';
+  const month = requested && months.includes(requested) ? requested : (requested || months[0]);
+  if (requested && !months.includes(requested)) months.unshift(requested);
   if (!month) throw new Error('暂未查询到上交所可用合约月份');
-  return fetchSseOfficialChain(config, month, months);
+  // 交互查询优先走新浪实时通道（稳定、含买卖盘口与量仓）；上交所 32042 端口作为回退。
+  // 收盘 Cron 优先官方，失败再回退新浪，避免快照落空。
+  const loaders = realtime
+    ? [() => fetchSinaOptionChain(config, month, months), () => fetchSseOfficialChain(config, month, months)]
+    : [() => fetchSseOfficialChain(config, month, months), () => fetchSinaOptionChain(config, month, months)];
+  let lastError;
+  for (const loader of loaders) {
+    try { return await loader(); } catch (err) { lastError = err; }
+  }
+  throw lastError || new Error(`${config.symbol} 上交所期权链拉取失败`);
 }
 
 async function fetchSzseChain(config, requestedMonth, realtime = false) {
-  // 深交所链路不再调用上交所 32042 端口获取月份。ETF 期权月份规则可在
-  // 本地生成；用户明确选择的 YYYYMM 也直接交给深交所官方接口验证。
   const months = fallbackOptionMonths();
   const requested = /^\d{6}$/.test(String(requestedMonth || '')) ? String(requestedMonth) : '';
   const month = requested || months[0];
   if (requested && !months.includes(requested)) months.unshift(requested);
   if (!month) throw new Error('暂未查询到深交所可用合约月份');
-  return fetchSzseOfficialCloseChain(config, month, months, realtime);
+  // 实时模式优先走新浪实时盘口（毫秒级返回且含 Bid/Ask），深交所日终报表作为回退；
+  // 收盘 Cron 保持深交所日终官方优先、新浪兜底。
+  const loaders = realtime
+    ? [() => fetchSinaOptionChain(config, month, months), () => fetchSzseOfficialCloseChain(config, month, months, realtime)]
+    : [() => fetchSzseOfficialCloseChain(config, month, months, realtime), () => fetchSinaOptionChain(config, month, months)];
+  let lastError;
+  for (const loader of loaders) {
+    try { return await loader(); } catch (err) { lastError = err; }
+  }
+  throw lastError || new Error(`${config.symbol} 深交所期权链拉取失败`);
 }
 
 async function fetchCnOptionChain(symbol, month, force = false, realtime = false, options = {}) {
   const config = CN_OPTION_UNDERLYINGS[symbol];
-  if (!config) throw new Error('仅支持 510500、159922');
+  if (!config) throw new Error('仅支持 510500、159922、588000');
   const cacheKey = `${symbol}-${month || 'near'}-${realtime ? 'realtime' : 'official'}`;
   const cached = cnOptionCache.get(cacheKey);
   if (!force && cached && Date.now() - cached.time < 60000) return { ...cached.data, cached: true };
   try {
-    // 指数仅用于换算展示，不能阻塞期权链主请求。若进程中已有缓存则顺手带回，
-    // 否则由前端独立请求 /api/cn-options?indexOnly=1。
-    const data = config.exchange === 'SSE'
-      ? await fetchSseChain(config, month)
-      : await fetchSzseChain(config, month, realtime);
-    const index = csi500IndexCache.data;
+    // 并行拉取对应基准指数（中证500 / 科创50），异常吞掉绝不阻塞主期权链。
+    const indexCode = config.indexCode || '000905';
+    const [data, index] = await Promise.all([
+      config.exchange === 'SSE'
+        ? fetchSseChain(config, month, realtime)
+        : fetchSzseChain(config, month, realtime),
+      fetchCnBenchmarkIndex(indexCode).catch(() => cnIndexCache.get(indexCode)?.data || null),
+    ]);
     const enriched = index && data.underlyingPrice > 0 ? {
       ...data,
+      indexCode: index.code || indexCode,
+      indexName: index.name || config.indexName,
       indexPrice: index.price,
       indexQuoteTime: index.quoteTime,
       indexSource: index.source,
@@ -1828,7 +2569,11 @@ async function fetchCnOptionChain(symbol, month, force = false, realtime = false
         ...contract,
         indexStrike: contract.strike > 0 ? (contract.strike / data.underlyingPrice) * index.price : null,
       })),
-    } : data;
+    } : {
+      ...data,
+      indexCode,
+      indexName: config.indexName,
+    };
     const fetchedAt = new Date().toISOString();
     const dataDate = String(enriched.quoteTime || enriched.underlyingQuoteTime || shanghaiDate()).slice(0, 10);
     const snapshot = {
@@ -1875,7 +2620,7 @@ async function fetchCnOptionChain(symbol, month, force = false, realtime = false
       const snapshotTime = fallback.dataDate || fallback.quoteTime || (fallback.snapshotSavedAt
         ? new Date(fallback.snapshotSavedAt).toISOString()
         : '时间未知');
-      const isSzseClose = config.exchange === 'SZSE' || fallback.source === 'szse-official-close';
+      const isSzseClose = fallback.source === 'szse-official-close';
       return {
         ...fallback,
         cached: true,
@@ -1885,7 +2630,7 @@ async function fetchCnOptionChain(symbol, month, force = false, realtime = false
         staleReason: isSzseClose ? 'official-close-lag' : 'upstream-unavailable',
         warning: isSzseClose
           ? `深交所期权链为日终口径，最新官方发布日为 ${snapshotTime}；当前为云端保存的官方快照。`
-          : `官方行情暂时不可用，已返回云端最近快照（${snapshotTime}）。`,
+          : `实时行情源暂时不可用，已返回云端最近快照（${snapshotTime}）。`,
       };
     }
     throw error;
@@ -1995,13 +2740,27 @@ async function runCnOptionPrecloseSync(symbol) {
 }
 
 module.exports = async function handler(req, res) {
-  Object.entries(CORS).forEach(([k, v]) => res.setHeader(k, v));
+  applySecurityAndCorsHeaders(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
 
   const reqUrl = req.url || '';
   // 统一在最上面解析一次密码，后面所有需要鉴权的分支都用它
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
   const passwordOk = !!process.env.ACCESS_PASSWORD && safeEqual(token, process.env.ACCESS_PASSWORD);
+  const requirePassword = (message = '密码错误') => {
+    const rate = checkAuthRateLimit(req);
+    if (rate.limited) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: '验证失败次数过多，请稍后再试' });
+      return false;
+    }
+    if (!passwordOk) {
+      rejectUnauthorized(req, res, message);
+      return false;
+    }
+    clearAuthFailures(req);
+    return true;
+  };
 
   // ══════════════════════════════════════════════════
   // A 股期权收盘快照任务（Vercel Cron 专用）
@@ -2018,7 +2777,7 @@ module.exports = async function handler(req, res) {
     const cronUrl = new URL(reqUrl, 'http://localhost');
     const symbol = cronUrl.searchParams.get('symbol')
       || cronUrl.searchParams.get('cronSymbol')
-      || (reqUrl.includes('159922') ? '159922' : '510500');
+      || (reqUrl.includes('588000') ? '588000' : reqUrl.includes('159922') ? '159922' : '510500');
     try {
       const result = reqUrl.includes('preclose') || cronUrl.searchParams.get('cronMode') === 'preclose'
         ? await runCnOptionPrecloseSync(symbol)
@@ -2058,7 +2817,7 @@ module.exports = async function handler(req, res) {
   // 页面手动刷新 QQQ 策略缓存（复用登录密码，不暴露 CRON_SECRET）
   if (reqUrl.startsWith('/api/qqq-strategy/refresh') || reqUrl.includes('manualQqqStrategy=1')) {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-    if (!passwordOk) return res.status(401).json({ error: '请先登录后再刷新 QQQ 策略缓存' });
+    if (!requirePassword('请先登录后再刷新 QQQ 策略缓存')) return;
     try {
       const snapshot = await refreshQqqCachedSnapshot();
       res.setHeader('Cache-Control', 'no-store');
@@ -2071,54 +2830,72 @@ module.exports = async function handler(req, res) {
   // ══════════════════════════════════════════════════
   // 富途 OpenD API 代理（需密码 —— 这条链路能直接访问你的
   // 真实交易网关，不鉴权=任何人都能读写你的行情/仓位接口）
-  // /api/futu/* → 转发到富途服务器
+  // /api/futu/* → 转发到富途服务器（严格白名单路径）
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/futu/')) {
-    if (!passwordOk) {
-      return res.status(401).json({ error: '密码错误' });
-    }
+    if (!requirePassword('密码错误')) return;
     const FUTU_BASE = process.env.FUTU_API_URL;
     if (!FUTU_BASE) {
       // 不再内置任何默认地址，必须在 Vercel 环境变量里配置真实网关地址
       return res.status(500).json({ error: 'FUTU_API_URL 未配置' });
     }
-    // /api/futu/watchlist → /api/watchlist
-    // /api/futu/option-chain?code=US.IBIT&... → /api/option-chain?code=US.IBIT&...
-    const futuPath = reqUrl.replace('/api/futu', '/api');
-    const futuUrl = FUTU_BASE + futuPath;
+    let parsedFutuReq;
+    try {
+      parsedFutuReq = new URL(reqUrl, 'http://localhost');
+    } catch {
+      return res.status(400).json({ error: '非法请求路径' });
+    }
+    const normalizedPath = parsedFutuReq.pathname.replace(/^\/api\/futu(?=\/|$)/, '/api');
+    if (reqUrl.includes('..') || reqUrl.includes('\\') || !FUTU_ALLOWED_PATHS.has(normalizedPath)) {
+      return res.status(403).json({ error: '不允许访问该富途代理路径' });
+    }
+    const futuUrl = new URL(`${normalizedPath}${parsedFutuReq.search}`, FUTU_BASE.endsWith('/') ? FUTU_BASE : `${FUTU_BASE}/`).toString();
 
     try {
       const fetchOpts = {
         method: req.method,
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(15000),
       };
 
-      // POST 请求转发 body
+      // POST 请求转发 body（限制大小）
       if (req.method === 'POST' || req.method === 'PUT') {
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        fetchOpts.body = Buffer.concat(chunks).toString();
+        fetchOpts.body = await readRequestBody(req, 512 * 1024);
       }
 
       const futuRes = await fetch(futuUrl, fetchOpts);
       const data = await futuRes.json();
+      res.setHeader('Cache-Control', 'no-store');
       return res.status(futuRes.status).json(data);
     } catch (e) {
+      if (e.statusCode === 413) return res.status(413).json({ error: '请求体过大' });
       return res.status(502).json({ error: 'Futu API 连接失败', detail: e.message });
     }
   }
 
   // ══════════════════════════════════════════════════
-  // CBOE 期权链代理（保留，作备用）
+  // CBOE 期权链代理（CBOE 被 WAF 拦截时自动回退 Nasdaq 期权链 + 本地 BS Greeks）
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/cboe/')) {
-    const ticker = decodeURIComponent(reqUrl.replace('/api/cboe/', '').split('?')[0]);
+    let ticker = '';
+    try {
+      ticker = decodeURIComponent(reqUrl.replace('/api/cboe/', '').split('?')[0]).trim();
+    } catch {
+      return res.status(400).json({ error: '无效标的代码' });
+    }
+    if (!isValidTicker(ticker)) {
+      return res.status(400).json({ error: '无效标的代码' });
+    }
+    let cboeError = null;
     try {
       const data = await fetchJson(
         `https://cdn.cboe.com/api/global/delayed_quotes/options/${encodeURIComponent(ticker)}.json`,
-        { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 12000, attempts: 1 }
+        { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 4500, attempts: 1 }
       );
       const quote = data?.data || {};
+      if (!Array.isArray(quote.options) || !quote.options.length) {
+        throw new Error('CBOE 期权链为空');
+      }
       const quoteTime = quote.quote_time || quote.timestamp || quote.last_updated || null;
       const payload = {
         ...data,
@@ -2134,7 +2911,17 @@ module.exports = async function handler(req, res) {
       res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
       return res.status(200).json(payload);
     } catch (e) {
-      return res.status(502).json({ error: 'CBOE failed', detail: e.message });
+      cboeError = e;
+    }
+    try {
+      const fallbackPayload = await fetchNasdaqOptionChainAsCboe(ticker);
+      res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
+      return res.status(200).json(fallbackPayload);
+    } catch (fallbackErr) {
+      return res.status(502).json({
+        error: 'CBOE failed',
+        detail: `${cboeError?.message || 'CBOE unavailable'} | Nasdaq fallback: ${fallbackErr.message}`,
+      });
     }
   }
 
@@ -2189,12 +2976,28 @@ module.exports = async function handler(req, res) {
   }
 
   // ══════════════════════════════════════════════════
-  // 股价代理（Yahoo v8，给主面板刷新用）
+  // QQQ 策略快照（优先读 Redis 缓存；若缺失或滞后超过 4 天则自动触发自愈刷新）
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/qqq-strategy')) {
     try {
-      const snapshot = await readQqqStrategySnapshot();
-      if (!snapshot) return res.status(503).json({ error: 'QQQ 策略缓存尚未生成，请等待定时任务完成' });
+      let snapshot = await readQqqStrategySnapshot();
+      const asOfMs = /^\d{4}-\d{2}-\d{2}$/.test(String(snapshot?.asOf || ''))
+        ? Date.parse(`${snapshot.asOf}T00:00:00Z`)
+        : 0;
+      const staleDays = asOfMs ? (Date.now() - asOfMs) / 86400000 : Infinity;
+      if (!snapshot || staleDays > 4) {
+        try {
+          snapshot = await refreshQqqCachedSnapshot();
+          res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=1800');
+          return res.status(200).json({ ...snapshot, cached: false, autoRefreshed: true });
+        } catch (refreshError) {
+          if (!snapshot) {
+            return res.status(503).json({ error: 'QQQ 策略缓存尚未生成，且实时刷新失败', detail: refreshError.message });
+          }
+          res.setHeader('Cache-Control', 'public, s-maxage=120, stale-while-revalidate=600');
+          return res.status(200).json({ ...snapshot, cached: true, stale: true, staleReason: refreshError.message });
+        }
+      }
       res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=1800');
       return res.status(200).json({ ...snapshot, cached: true });
     } catch (e) {
@@ -2202,24 +3005,37 @@ module.exports = async function handler(req, res) {
     }
   }
 
+  // ══════════════════════════════════════════════════
+  // 股价代理（A/H 股腾讯优先免等 Yahoo；美股多源并发 + 新浪兜底）
+  // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/quote/')) {
-    const ticker = decodeURIComponent(reqUrl.replace('/api/quote/', '').split('?')[0]);
+    let ticker = '';
+    try {
+      ticker = decodeURIComponent(reqUrl.replace('/api/quote/', '').split('?')[0]).trim();
+    } catch {
+      return res.status(400).json({ ticker: '', price: null, name: null, error: '无效标的代码' });
+    }
+    if (!isValidTicker(ticker)) {
+      return res.status(400).json({ ticker, price: null, name: null, error: '无效标的代码' });
+    }
     try {
       const upperTicker = ticker.toUpperCase();
       const isHk = upperTicker.endsWith('.HK');
       const isSse = upperTicker.endsWith('.SS');
       const isSzse = upperTicker.endsWith('.SZ');
       const isCnOrHk = isHk || isSse || isSzse;
+      const isFx = upperTicker.includes('=');
+      const isOcc = /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(upperTicker);
       const code = upperTicker.split('.')[0];
       const tencentSymbol = isHk
         ? `hk${code.padStart(5, '0')}`
         : isSse ? `sh${code}`
           : isSzse ? `sz${code}`
-            : !upperTicker.includes('=') ? `us${code}` : '';
+            : (!isFx && !isOcc) ? `us${code}` : '';
       const locale = isHk ? '&lang=zh-Hant-HK&region=HK' : (isSse || isSzse) ? '&lang=zh-CN&region=CN' : '';
-      const yahooRequest = fetchJson(
-        `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=1d${locale}`,
-        { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs: 6000, attempts: 1 }
+      const fetchYahooQuote = (timeoutMs = 2500) => fetchJson(
+        `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1d${locale}`,
+        { headers: { 'User-Agent': BROWSER_USER_AGENT }, timeoutMs, attempts: 1 }
       ).then(data => {
         const meta = data?.chart?.result?.[0]?.meta || {};
         const price = finiteNumber(meta.regularMarketPrice) ?? finiteNumber(meta.previousClose);
@@ -2236,29 +3052,49 @@ module.exports = async function handler(req, res) {
           quoteTime,
           currency: isHk ? 'HKD' : isSse || isSzse ? 'CNY' : 'USD',
         });
-      });
-      const cnQuoteRequest = tencentSymbol
-        ? fetchTencentQuote(tencentSymbol, {
+      }).catch(() => null);
+
+      let selected = null;
+      if (isCnOrHk) {
+        // A/H 股先查腾讯实时行情（约 150-300ms），命中即返回，不再苦等被限流的 Yahoo 6 秒。
+        const tencentQuote = await fetchTencentQuote(tencentSymbol, {
           symbol: ticker,
-          currency: isHk ? 'HKD' : isSse || isSzse ? 'CNY' : 'USD',
-          timeoutMs: 4500,
+          currency: isHk ? 'HKD' : 'CNY',
+          timeoutMs: 2500,
           attempts: 1,
-        })
-        : Promise.resolve(null);
-      const cboeQuoteRequest = !isCnOrHk && !upperTicker.includes('=')
-        ? fetchCboeStockQuote(upperTicker).catch(() => null)
-        : Promise.resolve(null);
-      const fxQuoteRequest = upperTicker.includes('=')
-        ? fetchExchangeRateQuote(upperTicker).catch(() => null)
-        : Promise.resolve(null);
-      const [yahooResult, cnQuoteResult, cboeQuoteResult, fxQuoteResult] = await Promise.allSettled([yahooRequest, cnQuoteRequest, cboeQuoteRequest, fxQuoteRequest]);
-      const yahooQuote = yahooResult.status === 'fulfilled' ? yahooResult.value : null;
-      const cnQuote = cnQuoteResult.status === 'fulfilled' ? cnQuoteResult.value : null;
-      const cboeQuote = cboeQuoteResult.status === 'fulfilled' ? cboeQuoteResult.value : null;
-      const fxQuote = fxQuoteResult.status === 'fulfilled' ? fxQuoteResult.value : null;
-      // A/H 股票优先腾讯盘中价；美股优先 CBOE 延迟价，再回退 Yahoo/腾讯。
-      // 这样不会因为 Yahoo 返回上一交易日的 regularMarketPrice 而覆盖更近的本地行情。
-      const selected = (isCnOrHk ? [cnQuote, yahooQuote, cboeQuote] : [cboeQuote, yahooQuote, cnQuote, fxQuote]).find((quote) => quote?.price > 0 || quote?.name);
+        }).catch(() => null);
+        if (tencentQuote?.price > 0) {
+          selected = tencentQuote;
+        } else {
+          const yahooQuote = await fetchYahooQuote(3500);
+          selected = [tencentQuote, yahooQuote].find((q) => q?.price > 0 || q?.name) || null;
+        }
+      } else if (isFx) {
+        const [fxQuote, yahooQuote] = await Promise.all([
+          fetchExchangeRateQuote(upperTicker).catch(() => null),
+          fetchYahooQuote(3000),
+        ]);
+        selected = [fxQuote, yahooQuote].find((q) => q?.price > 0 || q?.name) || null;
+      } else if (isOcc) {
+        selected = await fetchYahooQuote(4000);
+      } else {
+        const [cboeQuote, yahooQuote, tencentQuote, sinaQuote] = await Promise.all([
+          fetchCboeStockQuote(upperTicker).catch(() => null),
+          fetchYahooQuote(2500),
+          tencentSymbol
+            ? fetchTencentQuote(tencentSymbol, {
+              symbol: ticker,
+              currency: 'USD',
+              timeoutMs: 2500,
+              attempts: 1,
+            }).catch(() => null)
+            : Promise.resolve(null),
+          fetchSinaUsStockQuote(upperTicker).catch(() => null),
+        ]);
+        // 美股优先 CBOE / Yahoo，被限流时平滑回退腾讯 / 新浪。
+        selected = [cboeQuote, yahooQuote, tencentQuote, sinaQuote].find((q) => q?.price > 0 || q?.name) || null;
+      }
+
       const price = selected?.price ?? null;
       const name = selected?.name || null;
       if (price == null && !name) throw new Error('股票行情源暂时不可用');
@@ -2267,8 +3103,8 @@ module.exports = async function handler(req, res) {
         symbol: ticker,
         source: selected?.source || 'unknown',
         quoteTime: selected?.quoteTime || null,
-        currency: selected?.currency || (isHk ? 'HKD' : isSse || isSzse ? 'CNY' : upperTicker.includes('=') ? upperTicker.slice(3, 6) : 'USD'),
-        assetType: upperTicker.includes('=') ? 'fx' : 'stock',
+        currency: selected?.currency || (isHk ? 'HKD' : isSse || isSzse ? 'CNY' : isFx ? upperTicker.slice(3, 6) : 'USD'),
+        assetType: isFx ? 'fx' : 'stock',
       }));
     } catch (e) {
       return res.status(502).json({ ticker, price: null, name: null, error: e.message });
@@ -2281,7 +3117,15 @@ module.exports = async function handler(req, res) {
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/history/')) {
     const [rawTicker, query = ''] = reqUrl.replace('/api/history/', '').split('?');
-    const ticker = decodeURIComponent(rawTicker);
+    let ticker = '';
+    try {
+      ticker = decodeURIComponent(rawTicker).trim();
+    } catch {
+      return res.status(400).json({ ticker: '', price: null, error: '无效标的代码' });
+    }
+    if (!isValidTicker(ticker)) {
+      return res.status(400).json({ ticker, price: null, error: '无效标的代码' });
+    }
     const params = new URLSearchParams(query);
     const date = params.get('date');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) {
@@ -2290,14 +3134,38 @@ module.exports = async function handler(req, res) {
 
     const [y, m, d] = date.split('-').map(Number);
     const target = Date.UTC(y, m - 1, d);
-    const period1 = Math.floor((target - 5 * 86400000) / 1000);
+    const fromDate = new Date(target - 10 * 86400000).toISOString().slice(0, 10);
+    const toDate = new Date(target + 3 * 86400000).toISOString().slice(0, 10);
+    const period1 = Math.floor((target - 10 * 86400000) / 1000);
     const period2 = Math.floor((target + 3 * 86400000) / 1000);
+    const minTs = Math.floor((target - 10 * 86400000) / 1000);
+    const targetEnd = Math.floor((target + 86399999) / 1000);
     const pickClose = (rows) => {
       if (!rows.length) return null;
-      const targetEnd = Math.floor((target + 86399999) / 1000);
-      const beforeOrOn = rows.filter((row) => row.ts <= targetEnd).sort((a, b) => b.ts - a.ts)[0];
-      return beforeOrOn || rows.sort((a, b) => a.ts - b.ts)[0];
+      // 严禁回退到目标到期日之后的交易日价格，也避免拿超过 10 天前的陈旧行情误判行权。
+      return rows
+        .filter((row) => row && Number(row.price) > 0 && row.ts >= minTs && row.ts <= targetEnd)
+        .sort((a, b) => b.ts - a.ts)[0] || null;
     };
+    const sendHistoryHit = (picked, source) => {
+      // 只有命中目标到期日当天收盘价才启用长缓存；若只拿到前一日收盘价（例如盘中查询），缩短缓存以便收盘后尽快刷新。
+      const cacheHeader = picked.date === date
+        ? 'public, s-maxage=86400, stale-while-revalidate=604800'
+        : 'public, s-maxage=300, stale-while-revalidate=600';
+      res.setHeader('Cache-Control', cacheHeader);
+      return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: Number(picked.price), source });
+    };
+    const parseIsoTs = (isoDate) => {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || ''));
+      if (!match) return null;
+      return Math.floor(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 1000);
+    };
+
+    const upperTicker = ticker.toUpperCase();
+    const isSse = upperTicker.endsWith('.SS');
+    const isSzse = upperTicker.endsWith('.SZ');
+    const isHk = upperTicker.endsWith('.HK');
+    const isCnOrHk = isSse || isSzse || isHk;
 
     // 深交所官方接口可直接给出 159922 在指定交易日的标的收盘价。
     // 到期行权判断必须使用这个“标的价格”，不能使用同日某张期权的结算价。
@@ -2310,14 +3178,134 @@ module.exports = async function handler(req, res) {
         const row = (report.data || []).find((item) => marketNumber(item?.ss) > 0);
         const price = marketNumber(row?.ss);
         if (price > 0) {
-          res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-          return res.status(200).json({ ticker, date, requestedDate: date, price, source: 'SZSE official close' });
+          return sendHistoryHit({ date, price }, 'SZSE official close');
+        }
+      } catch {}
+    }
+
+    // 腾讯日线接口（不复权 day）：在 Vercel 云函数出口稳定可用，支持美股（.OQ/.AM/.N）及 A/H 股。
+    try {
+      const qqCodes = isSse
+        ? [`sh${upperTicker.replace('.SS', '')}`]
+        : isSzse
+          ? [`sz${upperTicker.replace('.SZ', '')}`]
+          : isHk
+            ? [`hk${upperTicker.replace('.HK', '').padStart(5, '0')}`]
+            : !upperTicker.includes('=')
+              ? [`us${upperTicker}.OQ`, `us${upperTicker}.AM`, `us${upperTicker}.N`]
+              : [];
+
+      if (qqCodes.length) {
+        const qqResults = await Promise.allSettled(qqCodes.map(async (code) => {
+          const qqRes = await fetch(
+            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(`${code},day,${fromDate},${toDate},20,`)}`,
+            { headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(4000) }
+          );
+          if (!qqRes.ok) return null;
+          const payload = await qqRes.json();
+          const series = payload?.data?.[code]?.day || payload?.data?.[code]?.qfqday || [];
+          const rows = (Array.isArray(series) ? series : [])
+            .map((item) => {
+              const rowDate = String(item?.[0] || '');
+              const ts = parseIsoTs(rowDate);
+              const price = Number(item?.[2]);
+              if (ts == null || !(price > 0)) return null;
+              return { date: rowDate, ts, price };
+            })
+            .filter(Boolean);
+          const inWindow = rows.filter((row) => row.date >= fromDate && row.date <= toDate);
+          const picked = pickClose(inWindow);
+          return picked ? { code, count: inWindow.length, exact: picked.date === date ? 1 : 0, picked } : null;
+        }));
+        const bestQq = qqResults
+          .filter((item) => item.status === 'fulfilled' && item.value)
+          .map((item) => item.value)
+          .sort((a, b) => (b.count - a.count) || (b.exact - a.exact))[0];
+        if (bestQq?.picked) {
+          return sendHistoryHit(bestQq.picked, 'Tencent');
+        }
+      }
+    } catch {}
+
+    // 新浪美股日线接口（不复权）：无需猜测交易所后缀，覆盖美股正股及 Cboe/Arca ETF。
+    if (!isCnOrHk && !upperTicker.includes('=')) {
+      try {
+        const sinaSymbol = upperTicker.replace(/-/g, '.');
+        const sinaRes = await fetch(
+          `https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/x/US_MinKService.getDailyK?symbol=${encodeURIComponent(sinaSymbol)}&___qn=3`,
+          {
+            headers: {
+              'User-Agent': BROWSER_USER_AGENT,
+              Accept: '*/*',
+              Referer: 'https://finance.sina.com.cn/',
+            },
+            signal: AbortSignal.timeout(4500),
+          }
+        );
+        if (sinaRes.ok) {
+          const text = await sinaRes.text();
+          const startIdx = text.indexOf('[');
+          const endIdx = text.lastIndexOf(']');
+          if (startIdx >= 0 && endIdx > startIdx) {
+            const rawRows = JSON.parse(text.slice(startIdx, endIdx + 1));
+            const rows = (Array.isArray(rawRows) ? rawRows : [])
+              .filter((row) => row?.d >= fromDate && row?.d <= date)
+              .map((row) => {
+                const ts = parseIsoTs(row.d);
+                const price = Number(row.c);
+                return ts != null && price > 0 ? { date: row.d, ts, price } : null;
+              })
+              .filter(Boolean);
+            const picked = pickClose(rows);
+            if (picked) {
+              return sendHistoryHit(picked, 'Sina');
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // Nasdaq 对 ETF 和股票使用不同 assetclass。DRAM 等 Cboe ETF 若按 stocks
+    // 请求会直接返回 Symbol not exists，因此并行查询 etf 与 stocks 缩短耗时。
+    if (!isCnOrHk && !upperTicker.includes('=')) {
+      try {
+        const nasdaqResults = await Promise.allSettled(['etf', 'stocks'].map(async (assetClass) => {
+          const nasdaqUrl = new URL(`https://api.nasdaq.com/api/quote/${encodeURIComponent(ticker)}/historical`);
+          nasdaqUrl.searchParams.set('assetclass', assetClass);
+          nasdaqUrl.searchParams.set('fromdate', fromDate);
+          nasdaqUrl.searchParams.set('todate', toDate);
+          nasdaqUrl.searchParams.set('limit', '20');
+          const nasdaqRes = await fetch(nasdaqUrl, {
+            headers: {
+              'User-Agent': BROWSER_USER_AGENT,
+              Accept: 'application/json, text/plain, */*',
+              Origin: 'https://www.nasdaq.com',
+              Referer: 'https://www.nasdaq.com/',
+            },
+            signal: AbortSignal.timeout(3500),
+          });
+          if (!nasdaqRes.ok) return null;
+          const rows = ((await nasdaqRes.json())?.data?.tradesTable?.rows || [])
+            .map((row) => {
+              const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(row.date || '');
+              const price = Number(String(row.close || '').replace(/[$,]/g, ''));
+              if (!match || !(price > 0)) return null;
+              const isoDate = `${match[3]}-${match[1]}-${match[2]}`;
+              return { date: isoDate, ts: Math.floor(Date.UTC(Number(match[3]), Number(match[1]) - 1, Number(match[2])) / 1000), price };
+            })
+            .filter(Boolean);
+          const picked = pickClose(rows);
+          return picked ? { picked, source: `Nasdaq-${assetClass}` } : null;
+        }));
+        const hit = nasdaqResults.find((item) => item.status === 'fulfilled' && item.value)?.value;
+        if (hit) {
+          return sendHistoryHit(hit.picked, hit.source);
         }
       } catch {}
     }
 
     // Yahoo 的 query1 在云函数出口偶尔会返回 429；query2 使用同一数据但
-    // 不同边缘节点，作为低成本的第二次尝试。
+    // 不同边缘节点，作为回退尝试。
     for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
       try {
         const payload = await fetchJson(
@@ -2329,7 +3317,7 @@ module.exports = async function handler(req, res) {
               Referer: 'https://finance.yahoo.com/',
               'User-Agent': BROWSER_USER_AGENT,
             },
-            timeoutMs: 4500,
+            timeoutMs: 3500,
             attempts: 1,
           },
         );
@@ -2341,102 +3329,65 @@ module.exports = async function handler(req, res) {
           .filter((row) => Number(row.price) > 0);
         const picked = pickClose(rows);
         if (picked) {
-          res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-          return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: Number(picked.price), source: 'Yahoo' });
+          return sendHistoryHit(picked, 'Yahoo');
         }
       } catch {}
     }
 
-    // Nasdaq 对 ETF 和股票使用不同 assetclass。DRAM 等 Cboe ETF 若按 stocks
-    // 请求会直接返回 Symbol not exists，因此 ETF 必须优先尝试。
-    const fromDate = new Date(target - 5 * 86400000).toISOString().slice(0, 10);
-    const toDate = new Date(target + 3 * 86400000).toISOString().slice(0, 10);
-    for (const assetClass of ['etf', 'stocks']) {
+    if (!isCnOrHk && !upperTicker.includes('=')) {
       try {
-        const nasdaqUrl = new URL(`https://api.nasdaq.com/api/quote/${encodeURIComponent(ticker)}/historical`);
-        nasdaqUrl.searchParams.set('assetclass', assetClass);
-        nasdaqUrl.searchParams.set('fromdate', fromDate);
-        nasdaqUrl.searchParams.set('todate', toDate);
-        nasdaqUrl.searchParams.set('limit', '20');
-        const nasdaqRes = await fetch(nasdaqUrl, {
-          headers: {
-            'User-Agent': BROWSER_USER_AGENT,
-            Accept: 'application/json, text/plain, */*',
-            Origin: 'https://www.nasdaq.com',
-            Referer: 'https://www.nasdaq.com/',
-          },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!nasdaqRes.ok) continue;
-        const rows = ((await nasdaqRes.json())?.data?.tradesTable?.rows || [])
-          .map((row) => {
-            const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(row.date || '');
-            const price = Number(String(row.close || '').replace(/[$,]/g, ''));
-            if (!match || !(price > 0)) return null;
-            const isoDate = `${match[3]}-${match[1]}-${match[2]}`;
-            return { date: isoDate, ts: Math.floor(Date.UTC(Number(match[3]), Number(match[1]) - 1, Number(match[2])) / 1000), price };
+        const d1 = fromDate.replace(/-/g, '');
+        const d2 = toDate.replace(/-/g, '');
+        const stooqRes = await fetch(
+          `https://stooq.com/q/d/l/?s=${encodeURIComponent(ticker.toLowerCase() + '.us')}&d1=${d1}&d2=${d2}&i=d`,
+          { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3500) }
+        );
+        const rows = (await stooqRes.text()).trim().split(/\r?\n/).slice(1)
+          .map((line) => {
+            const [rowDate, , , , close] = line.split(',');
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(rowDate || '')) return null;
+            const [yy, mm, dd] = rowDate.split('-').map(Number);
+            return { date: rowDate, ts: Math.floor(Date.UTC(yy, mm - 1, dd) / 1000), price: Number(close) };
           })
-          .filter(Boolean);
+          .filter((row) => row && Number.isFinite(row.price));
         const picked = pickClose(rows);
         if (picked) {
-          res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-          return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: picked.price, source: `Nasdaq-${assetClass}` });
+          return sendHistoryHit(picked, 'Stooq');
         }
       } catch {}
     }
 
-    try {
-      const d1 = new Date(target - 5 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
-      const d2 = new Date(target + 3 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
-      const stooqRes = await fetch(
-        `https://stooq.com/q/d/l/?s=${encodeURIComponent(ticker.toLowerCase() + '.us')}&d1=${d1}&d2=${d2}&i=d`,
-        { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
-      );
-      const rows = (await stooqRes.text()).trim().split(/\r?\n/).slice(1)
-        .map((line) => {
-          const [rowDate, , , , close] = line.split(',');
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(rowDate || '')) return null;
-          const [yy, mm, dd] = rowDate.split('-').map(Number);
-          return { date: rowDate, ts: Math.floor(Date.UTC(yy, mm - 1, dd) / 1000), price: Number(close) };
-        })
-        .filter((row) => row && Number.isFinite(row.price));
-      const picked = pickClose(rows);
-      if (picked) {
-        res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-        return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: Number(picked.price), source: 'Stooq' });
-      }
-    } catch {}
-
-    return res.status(200).json({ ticker, date, price: null });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({ ticker, date, price: null, error: '历史收盘价数据源暂时不可用' });
   }
 
   // ══════════════════════════════════════════════════
-  // A 股中证 500 ETF 期权查询（公开只读，无需账户密码）
+  // A 股 ETF 期权查询（中证500 / 科创50，公开只读，无需账户密码）
   // /api/cn-options?symbol=510500&month=202608
   // ══════════════════════════════════════════════════
   if (reqUrl.startsWith('/api/cn-options')) {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
     const url = new URL(reqUrl, 'http://localhost');
     if (url.searchParams.get('indexOnly') === '1') {
+      const indexCode = url.searchParams.get('index') || '000905';
       try {
-        const data = await fetchCsi500Index();
+        const data = await fetchCnBenchmarkIndex(indexCode);
         res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
         return res.status(200).json(data);
       } catch (e) {
-        return res.status(502).json({ error: '中证500指数行情拉取失败', detail: e.message });
+        const name = (CN_BENCHMARK_INDICES[indexCode] || CN_BENCHMARK_INDICES['000905']).name;
+        return res.status(502).json({ error: `${name}行情拉取失败`, detail: e.message });
       }
     }
-      const symbol = url.searchParams.get('symbol') || '510500';
-      const month = url.searchParams.get('month') || '';
+    const symbol = url.searchParams.get('symbol') || '510500';
+    const month = url.searchParams.get('month') || '';
     try {
       const force = url.searchParams.get('refresh') === '1';
       const realtime = url.searchParams.get('realtime') === '1';
       const data = await fetchCnOptionChain(symbol, month, force, realtime);
-      // 深交所期权链本身仍是官方收盘口径，但标的 ETF 使用腾讯盘中价，
-      // 因此不能再让 CDN 长时间复用旧的标的价格。刷新请求同时绕过进程缓存。
-      res.setHeader('Cache-Control', data.exchange === 'SZSE'
-        ? 'public, s-maxage=30, stale-while-revalidate=120'
-        : 'public, s-maxage=30, stale-while-revalidate=600');
+      res.setHeader('Cache-Control', force
+        ? 'no-store'
+        : 'public, s-maxage=30, stale-while-revalidate=300');
       return res.status(200).json(data);
     } catch (e) {
       return res.status(502).json({ error: 'A 股期权行情拉取失败', detail: e.message });
@@ -2446,10 +3397,9 @@ module.exports = async function handler(req, res) {
   // ══════════════════════════════════════════════════
   // 云端数据同步（需密码）
   // ══════════════════════════════════════════════════
-  if (!passwordOk) {
-    return res.status(401).json({ error: '密码错误' });
-  }
+  if (!requirePassword('密码错误')) return;
 
+  res.setHeader('Cache-Control', 'no-store');
   const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
   const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
   const key = 'wheel_data';
@@ -2468,11 +3418,19 @@ module.exports = async function handler(req, res) {
   }
 
   if (req.method === 'PUT') {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
-    try { JSON.parse(body); } catch {
+    let body = '';
+    try {
+      body = await readRequestBody(req, MAX_BODY_BYTES);
+    } catch (e) {
+      if (e.statusCode === 413) return res.status(413).json({ error: '同步数据超过 2MB 上限' });
+      return res.status(400).json({ error: '请求体读取失败' });
+    }
+    let parsed;
+    try { parsed = JSON.parse(body); } catch {
       return res.status(400).json({ error: '无效 JSON' });
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return res.status(400).json({ error: '同步数据必须是 JSON 对象' });
     }
     if (redisUrl && redisToken) await redisSet(redisUrl, redisToken, key, body);
     else await localSet(body);

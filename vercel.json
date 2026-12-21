@@ -12,12 +12,20 @@
       "schedule": "50 5 * * 1-5"
     },
     {
+      "path": "/api/cron/cn-options-preclose-588000",
+      "schedule": "51 5 * * 1-5"
+    },
+    {
       "path": "/api/cron/cn-options-510500",
       "schedule": "10 8 * * 1-5"
     },
     {
       "path": "/api/cron/cn-options-159922",
       "schedule": "20 8 * * 1-5"
+    },
+    {
+      "path": "/api/cron/cn-options-588000",
+      "schedule": "15 8 * * 1-5"
     },
     {
       "path": "/api/cron/qqq-strategy",
@@ -28,8 +36,10 @@
     { "source": "/api/cn-options",     "destination": "/api/data" },
     { "source": "/api/cron/cn-options-preclose-510500", "destination": "/api/data?cronSymbol=510500&cronMode=preclose" },
     { "source": "/api/cron/cn-options-preclose-159922", "destination": "/api/data?cronSymbol=159922&cronMode=preclose" },
+    { "source": "/api/cron/cn-options-preclose-588000", "destination": "/api/data?cronSymbol=588000&cronMode=preclose" },
     { "source": "/api/cron/cn-options-510500", "destination": "/api/data?cronSymbol=510500" },
     { "source": "/api/cron/cn-options-159922", "destination": "/api/data?cronSymbol=159922" },
+    { "source": "/api/cron/cn-options-588000", "destination": "/api/data?cronSymbol=588000" },
     { "source": "/api/cron/qqq-strategy", "destination": "/api/data?cronQqqStrategy=1" },
     { "source": "/api/qqq-strategy/refresh", "destination": "/api/data?manualQqqStrategy=1" },
     { "source": "/api/qqq-strategy", "destination": "/api/data" },
@@ -50,7 +60,27 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https: http:; img-src 'self' data: https:;"
+          "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https:; img-src 'self' data: https:;"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "camera=(), microphone=(), geolocation=()"
+        },
+        {
+          "key": "Strict-Transport-Security",
+          "value": "max-age=63072000; includeSubDomains"
         }
       ]
     }
