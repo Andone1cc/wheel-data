@@ -550,21 +550,28 @@ async function refreshQqqStrategyCache(){
 }
 
 async function fetchStockCloseOnDate(ticker,date,{force=false}={}){
-  const proxyBase=localStorage.getItem('whl-cloud-url')||DEFAULT_CLOUD_URL;
-  try{
-    const params=new URLSearchParams({date:String(date)});
-    // 到期日当天可能先拿到前一交易日收盘价；自动结算重试时绕过 CDN/浏览器缓存。
-    if(force)params.set('refresh',String(Math.floor(Date.now()/300000)));
-    const res=await fetch(`${proxyBase}/api/history/${encodeURIComponent(ticker)}?${params.toString()}`,{signal:AbortSignal.timeout(10000),cache:force?'no-store':'default'});
-    if(!res.ok)return null;
-    const data=await res.json();
-    const price=Number(data?.price);
-    if(!(Number.isFinite(price)&&price>0))return null;
-    return{price,date:data?.date||date,requestedDate:data?.requestedDate||date,source:data?.source||'History'};
-  }catch(e){
-    console.warn(`history fetch ${ticker} ${date}:`,e.message);
-    return null;
+  const host=window.location.hostname;
+  const preferOrigin=['localhost','127.0.0.1',''].includes(host)||host.endsWith('.vercel.app');
+  const candidates=preferOrigin
+    ?[window.location.origin,localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL]
+    :[localStorage.getItem('whl-cloud-url'),DEFAULT_CLOUD_URL,window.location.origin];
+  const bases=candidates.filter(Boolean).filter((base,index,list)=>list.indexOf(base)===index);
+  const params=new URLSearchParams({date:String(date)});
+  // 到期日当天可能先拿到前一交易日收盘价；自动结算重试时绕过 CDN/浏览器缓存。
+  if(force)params.set('refresh',String(Math.floor(Date.now()/300000)));
+  for(const proxyBase of bases){
+    try{
+      const res=await fetch(`${proxyBase}/api/history/${encodeURIComponent(ticker)}?${params.toString()}`,{signal:AbortSignal.timeout(12000),cache:force?'no-store':'default'});
+      if(!res.ok)continue;
+      const data=await res.json();
+      const price=Number(data?.price);
+      if(!(Number.isFinite(price)&&price>0))continue;
+      return{price,date:data?.date||date,requestedDate:data?.requestedDate||date,source:data?.source||'History'};
+    }catch(e){
+      console.warn(`history fetch ${ticker} ${date} (${proxyBase}):`,e.message);
+    }
   }
+  return null;
 }
 
 async function fetchCnExpiryPrice(position,{force=false}={}){
@@ -5275,7 +5282,9 @@ function App(){
   const cloudLoaded=React.useRef(false); // 防止初始化期间空数据覆盖云端 // idle | syncing | ok | err
   const cloudWriteQueue=React.useRef(Promise.resolve(true));
   const latestData=React.useRef(null);
-  const expiryAutoRun=React.useRef(false);
+  const expiryAutoInFlight=React.useRef(false);
+  const expiryRetryAfter=React.useRef(new Map());
+  const [expiryNotice,setExpiryNotice]=useState(null);
   const [showCloudModal,setShowCloudModal]=useState(false);
 
   const [tab,setTab]=useState('active');
@@ -5500,106 +5509,180 @@ function App(){
     setAnchor(normalized);lss(SK.ANCHOR,normalized);
     persistPatch({anchor:normalized});
   };
-  const autoCloseExpiredPositions=useCallback(async()=>{
-    if(expiryAutoRun.current)return;
+  const autoCloseExpiredPositions=useCallback(async({manual=false}={})=>{
+    if(expiryAutoInFlight.current)return;
     // 云端数据尚未加载完成时不能处理本机初始数据，否则可能把远程仓位重复结算。
     if(cloudPwd&&!cloudLoaded.current)return;
     const asOf=usToday();
     const due=positions.filter(p=>p?.expDate&&String(p.expDate).slice(0,10)<=asOf);
-    if(!due.length){expiryAutoRun.current=false;return;}
-    expiryAutoRun.current=true;
-
-    const checked=await Promise.all(due.map(async position=>{
-      const quote=await fetchStockCloseOnDate(position.ticker,position.expDate,{force:String(position.expDate).slice(0,10)===asOf});
-      if(!quote?.price)return null;
-      // 到期日当天必须拿到当天收盘价，避免盘中启动时误用前一交易日价格。
-      if(String(position.expDate).slice(0,10)===asOf&&String(quote.date)!==String(position.expDate))return null;
-      const decision=calcExpiryDecision(position,quote.price);
-      if(!decision)return null;
-      return{position,quote,decision};
-    }));
-    const ready=checked.filter(Boolean);
-    if(!ready.length){
-      // 到期日当天收盘价还没发布时，下一次行情刷新或重新打开页面会重试。
-      expiryAutoRun.current=false;
+    if(!due.length){
+      setExpiryNotice(null);
+      return;
+    }
+    const now=Date.now();
+    if(manual)expiryRetryAfter.current.clear();
+    const eligible=manual?due:due.filter(p=>{
+      const key=`${String(p.ticker||'').toUpperCase()}|${String(p.expDate).slice(0,10)}`;
+      return(expiryRetryAfter.current.get(key)||0)<=now;
+    });
+    if(!eligible.length){
+      const tickers=[...new Set(due.map(p=>String(p.ticker||'').toUpperCase()).filter(Boolean))];
+      const waitingTodayClose=due.every(p=>String(p.expDate).slice(0,10)===asOf);
+      setExpiryNotice({count:due.length,tickers,waitingTodayClose,checking:false});
       return;
     }
 
-    let nextPositions=[...positions];
-    let nextClosed=[...closed];
-    let nextStocks=[...stocks];
-    let nextSgov=sgov;
-    let assignedCount=0;
-    let expiredCount=0;
-    let assignmentShortfall=0;
+    expiryAutoInFlight.current=true;
+    const dueTickers=[...new Set(due.map(p=>String(p.ticker||'').toUpperCase()).filter(Boolean))];
+    if(manual){
+      setExpiryNotice(prev=>({count:due.length,tickers:dueTickers,waitingTodayClose:prev?.waitingTodayClose||false,checking:true}));
+    }
+    try{
+      // 同一标的同一到期日只查一次历史收盘价，避免重复请求（例如多笔同日 TQQQ）。
+      const quoteRequests=new Map();
+      const getExpiryQuote=(ticker,expDate)=>{
+        const normalizedTicker=String(ticker||'').trim().toUpperCase();
+        const normalizedDate=String(expDate||'').slice(0,10);
+        const key=`${normalizedTicker}|${normalizedDate}`;
+        if(!quoteRequests.has(key)){
+          const force=manual||normalizedDate===asOf;
+          quoteRequests.set(key,fetchStockCloseOnDate(normalizedTicker,normalizedDate,{force}));
+        }
+        return quoteRequests.get(key);
+      };
 
-    ready.forEach(({position,quote,decision})=>{
-      const qty=Number(position.qty)||1;
-      const shares=qty*100;
-      const closeType=decision.wouldAssign?'assigned':'expired';
-      const premPerShare=position.type==='P'?Number(position.premium||0)-(commPerSide/100):0;
-      const assignedMarketValue=Number(position.strike||0)*shares;
-      const settlement={
-        assignedShares:shares,
-        assignedCostPerShare:Number(position.strike)||0,
-        assignedNetCostPerShare:position.type==='P'?Number(position.strike||0)-premPerShare:Number(position.strike)||0,
-        assignedMarketValue,
-        assignedTicker:position.ticker,
-        closeDate:position.expDate,
-      };
-      const record={
-        ...position,
-        closePrice:0,
-        closeDate:position.expDate,
-        closeType,
-        closedAt:Date.now(),
-        autoExpiry:true,
-        expiryDecision:decision.wouldAssign?'assigned':'expired',
-        expiryStockPrice:decision.expiryStockPrice,
-        expiryPriceDate:quote.date||position.expDate,
-        expiryPriceSource:quote.source||'History',
-        expiryIntrinsicPerShare:decision.intrinsicPerShare,
-        expiryReviewPrice:decision.expiryStockPrice,
-        expiryReviewDate:quote.date||position.expDate,
-        expiryReviewSource:quote.source||'History',
-        expiryReviewManual:false,
-        ...(decision.wouldAssign?settlement:{}),
-      };
-      nextPositions=nextPositions.filter(item=>item.id!==position.id);
-      nextClosed=[record,...nextClosed];
-      if(decision.wouldAssign){
-        assignedCount++;
-        const applied=applyAssignedSettlement(position,settlement,nextStocks,nextSgov);
-        nextStocks=applied.stocks;
-        nextSgov=applied.sgov;
-        assignmentShortfall+=applied.shortfall||0;
-      }else{
-        expiredCount++;
+      const checked=await Promise.all(eligible.map(async position=>{
+        const expDate=String(position.expDate).slice(0,10);
+        const key=`${String(position.ticker||'').trim().toUpperCase()}|${expDate}`;
+        const quote=await getExpiryQuote(position.ticker,expDate);
+        if(!quote?.price){
+          expiryRetryAfter.current.set(key,Date.now()+60*1000);
+          return{position,reason:'no_quote'};
+        }
+        // 到期日当天必须拿到当天收盘价，避免盘中启动时误用前一交易日价格。
+        if(expDate===asOf&&String(quote.date)!==expDate){
+          expiryRetryAfter.current.set(key,Date.now()+60*1000);
+          return{position,reason:'waiting_close'};
+        }
+        const decision=calcExpiryDecision(position,quote.price);
+        if(!decision)return{position,reason:'no_decision'};
+        expiryRetryAfter.current.delete(key);
+        return{position,quote,decision};
+      }));
+
+      const ready=checked.filter(item=>item?.decision);
+      const pendingItems=checked.filter(item=>!item?.decision);
+      if(!ready.length){
+        const waitingTodayClose=pendingItems.length>0&&pendingItems.every(item=>item.reason==='waiting_close');
+        setExpiryNotice({count:due.length,tickers:dueTickers,waitingTodayClose,checking:false});
+        if(manual){
+          showToast(
+            waitingTodayClose
+              ?'到期日当天收盘价尚未发布，请美股收盘后再试'
+              :'暂未获取到到期日收盘价，可稍后重试或点击「平仓」手动处理',
+            ACC.amber
+          );
+        }
+        return;
       }
-    });
 
-    const patch={positions:nextPositions,closed:nextClosed,stocks:nextStocks};
-    const sgovChanged=nextSgov!==sgov;
-    if(sgovChanged)patch.sgov=nextSgov;
-    setPositions(nextPositions);setClosed(nextClosed);setStocks(nextStocks);
-    if(sgovChanged)setSgov(nextSgov);
-    persistLocal({...latestData.current,...patch});
-    latestData.current={...latestData.current,...patch};
-    pushCloud({...latestData.current,updatedAt:Date.now()});
-    // 仍有未拿到到期价的仓位时，允许下一次刷新继续尝试。
-    expiryAutoRun.current=ready.length===due.length;
-    const warning=assignmentShortfall?`，Call 股票短缺 ${assignmentShortfall}股`:'';
-    showToast(`自动到期处理：${assignedCount} 笔行权、${expiredCount} 笔归零${warning}`,assignmentShortfall?ACC.loss:ACC.amber);
+      // 合并写入时基于 latestData.current，防止拉取历史价期间的并发编辑被覆盖或重复结算。
+      const snapshot=latestData.current||{positions,closed,stocks,sgov};
+      const liveIds=new Set((snapshot.positions||[]).map(item=>item.id));
+      const readyLive=ready.filter(({position})=>liveIds.has(position.id));
+      if(!readyLive.length){
+        setExpiryNotice(null);
+        return;
+      }
+
+      let nextPositions=[...(snapshot.positions||[])];
+      let nextClosed=[...(snapshot.closed||[])];
+      let nextStocks=[...(snapshot.stocks||[])];
+      let nextSgov=snapshot.sgov;
+      let assignedCount=0;
+      let expiredCount=0;
+      let assignmentShortfall=0;
+
+      readyLive.forEach(({position,quote,decision})=>{
+        const qty=Number(position.qty)||1;
+        const shares=qty*100;
+        const closeType=decision.wouldAssign?'assigned':'expired';
+        const premPerShare=position.type==='P'?Number(position.premium||0)-(commPerSide/100):0;
+        const assignedMarketValue=Number(position.strike||0)*shares;
+        const settlement={
+          assignedShares:shares,
+          assignedCostPerShare:Number(position.strike)||0,
+          assignedNetCostPerShare:position.type==='P'?Number(position.strike||0)-premPerShare:Number(position.strike)||0,
+          assignedMarketValue,
+          assignedTicker:position.ticker,
+          closeDate:position.expDate,
+        };
+        const record={
+          ...position,
+          closePrice:0,
+          closeDate:position.expDate,
+          closeType,
+          closedAt:Date.now(),
+          autoExpiry:true,
+          expiryDecision:decision.wouldAssign?'assigned':'expired',
+          expiryStockPrice:decision.expiryStockPrice,
+          expiryPriceDate:quote.date||position.expDate,
+          expiryPriceSource:quote.source||'History',
+          expiryIntrinsicPerShare:decision.intrinsicPerShare,
+          expiryReviewPrice:decision.expiryStockPrice,
+          expiryReviewDate:quote.date||position.expDate,
+          expiryReviewSource:quote.source||'History',
+          expiryReviewManual:false,
+          ...(decision.wouldAssign?settlement:{}),
+        };
+        nextPositions=nextPositions.filter(item=>item.id!==position.id);
+        nextClosed=[record,...nextClosed];
+        if(decision.wouldAssign){
+          assignedCount++;
+          const applied=applyAssignedSettlement(position,settlement,nextStocks,nextSgov);
+          nextStocks=applied.stocks;
+          nextSgov=applied.sgov;
+          assignmentShortfall+=applied.shortfall||0;
+        }else{
+          expiredCount++;
+        }
+      });
+
+      const patch={positions:nextPositions,closed:nextClosed,stocks:nextStocks};
+      const sgovChanged=nextSgov!==snapshot.sgov;
+      if(sgovChanged)patch.sgov=nextSgov;
+      setPositions(nextPositions);setClosed(nextClosed);setStocks(nextStocks);
+      if(sgovChanged)setSgov(nextSgov);
+      const merged={...latestData.current,...patch};
+      persistLocal(merged);
+      latestData.current=merged;
+      pushCloud({...merged,updatedAt:Date.now()});
+
+      const remainingDue=nextPositions.filter(p=>p?.expDate&&String(p.expDate).slice(0,10)<=asOf);
+      if(remainingDue.length){
+        const remainingTickers=[...new Set(remainingDue.map(p=>String(p.ticker||'').toUpperCase()).filter(Boolean))];
+        const waitingTodayClose=remainingDue.every(p=>String(p.expDate).slice(0,10)===asOf);
+        setExpiryNotice({count:remainingDue.length,tickers:remainingTickers,waitingTodayClose,checking:false});
+      }else{
+        setExpiryNotice(null);
+      }
+
+      const warning=assignmentShortfall?`，Call 股票短缺 ${assignmentShortfall}股`:'';
+      showToast(`自动到期处理：${assignedCount} 笔行权、${expiredCount} 笔归零${warning}`,assignmentShortfall?ACC.loss:ACC.amber);
+    }finally{
+      expiryAutoInFlight.current=false;
+    }
   },[positions,closed,stocks,sgov,commPerSide,cloudPwd,pushCloud,showToast]);
 
   useEffect(()=>{
+    if(lastRefresh)expiryRetryAfter.current.clear();
     autoCloseExpiredPositions();
   },[autoCloseExpiredPositions,cloudStatus,lastRefresh]);
   useEffect(()=>{
     const hasDue=positions.some(p=>p?.expDate&&String(p.expDate).slice(0,10)<=usToday());
     if(!hasDue)return undefined;
     const timer=window.setInterval(()=>{
-      expiryAutoRun.current=false;
+      expiryRetryAfter.current.clear();
       autoCloseExpiredPositions();
     },5*60*1000);
     return()=>window.clearInterval(timer);
@@ -6009,6 +6092,26 @@ function App(){
                   <div style={{fontSize:38,marginBottom:12,opacity:.3}}>◎</div>
                   <div style={{fontSize:15,marginBottom:6,color:V('dim')}}>还没有活跃仓位</div>
                   <div style={{fontSize:13}}>点击上方「＋ 录入期权」开始</div>
+                </div>
+              )}
+              {expiryNotice&&positions.length>0&&(
+                <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,flexWrap:'wrap',
+                  padding:'10px 14px',marginBottom:12,borderRadius:12,
+                  background:`${ACC.amber}12`,border:`1px solid ${ACC.amber}38`,fontSize:12,color:V('ink')}}>
+                  <div style={{display:'flex',alignItems:'center',gap:8,minWidth:0}}>
+                    <span style={{color:ACC.amber,fontWeight:700,flexShrink:0}}>⏱ 待到期结算</span>
+                    <span style={{color:V('dim')}}>
+                      {expiryNotice.count} 笔期权已到期（{expiryNotice.tickers.join(' / ')}），
+                      {expiryNotice.waitingTodayClose
+                        ?'正在等待美股今日收盘价发布，收盘后将自动判断行权或归零。'
+                        :'暂未拉取到到期日历史收盘价，可点击右侧重试或展开仓位手动平仓。'}
+                    </span>
+                  </div>
+                  <button type="button" className="btn" disabled={expiryNotice.checking}
+                    onClick={()=>autoCloseExpiredPositions({manual:true})}
+                    style={{background:ACC.amberSoft,color:ACC.amber,border:`1px solid ${ACC.amber}44`,fontWeight:600,padding:'5px 12px',fontSize:12,flexShrink:0}}>
+                    {expiryNotice.checking?'检测中…':'↻ 重新检测到期结算'}
+                  </button>
                 </div>
               )}
               {positions.length>0&&(

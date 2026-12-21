@@ -2464,14 +2464,38 @@ module.exports = async function handler(req, res) {
 
     const [y, m, d] = date.split('-').map(Number);
     const target = Date.UTC(y, m - 1, d);
-    const period1 = Math.floor((target - 5 * 86400000) / 1000);
+    const fromDate = new Date(target - 10 * 86400000).toISOString().slice(0, 10);
+    const toDate = new Date(target + 3 * 86400000).toISOString().slice(0, 10);
+    const period1 = Math.floor((target - 10 * 86400000) / 1000);
     const period2 = Math.floor((target + 3 * 86400000) / 1000);
+    const minTs = Math.floor((target - 10 * 86400000) / 1000);
+    const targetEnd = Math.floor((target + 86399999) / 1000);
     const pickClose = (rows) => {
       if (!rows.length) return null;
-      const targetEnd = Math.floor((target + 86399999) / 1000);
-      const beforeOrOn = rows.filter((row) => row.ts <= targetEnd).sort((a, b) => b.ts - a.ts)[0];
-      return beforeOrOn || rows.sort((a, b) => a.ts - b.ts)[0];
+      // 严禁回退到目标到期日之后的交易日价格，也避免拿超过 10 天前的陈旧行情误判行权。
+      return rows
+        .filter((row) => row && Number(row.price) > 0 && row.ts >= minTs && row.ts <= targetEnd)
+        .sort((a, b) => b.ts - a.ts)[0] || null;
     };
+    const sendHistoryHit = (picked, source) => {
+      // 只有命中目标到期日当天收盘价才启用长缓存；若只拿到前一日收盘价（例如盘中查询），缩短缓存以便收盘后尽快刷新。
+      const cacheHeader = picked.date === date
+        ? 'public, s-maxage=86400, stale-while-revalidate=604800'
+        : 'public, s-maxage=300, stale-while-revalidate=600';
+      res.setHeader('Cache-Control', cacheHeader);
+      return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: Number(picked.price), source });
+    };
+    const parseIsoTs = (isoDate) => {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || ''));
+      if (!match) return null;
+      return Math.floor(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 1000);
+    };
+
+    const upperTicker = ticker.toUpperCase();
+    const isSse = upperTicker.endsWith('.SS');
+    const isSzse = upperTicker.endsWith('.SZ');
+    const isHk = upperTicker.endsWith('.HK');
+    const isCnOrHk = isSse || isSzse || isHk;
 
     // 深交所官方接口可直接给出 159922 在指定交易日的标的收盘价。
     // 到期行权判断必须使用这个“标的价格”，不能使用同日某张期权的结算价。
@@ -2484,14 +2508,134 @@ module.exports = async function handler(req, res) {
         const row = (report.data || []).find((item) => marketNumber(item?.ss) > 0);
         const price = marketNumber(row?.ss);
         if (price > 0) {
-          res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-          return res.status(200).json({ ticker, date, requestedDate: date, price, source: 'SZSE official close' });
+          return sendHistoryHit({ date, price }, 'SZSE official close');
+        }
+      } catch {}
+    }
+
+    // 腾讯日线接口（不复权 day）：在 Vercel 云函数出口稳定可用，支持美股（.OQ/.AM/.N）及 A/H 股。
+    try {
+      const qqCodes = isSse
+        ? [`sh${upperTicker.replace('.SS', '')}`]
+        : isSzse
+          ? [`sz${upperTicker.replace('.SZ', '')}`]
+          : isHk
+            ? [`hk${upperTicker.replace('.HK', '').padStart(5, '0')}`]
+            : !upperTicker.includes('=')
+              ? [`us${upperTicker}.OQ`, `us${upperTicker}.AM`, `us${upperTicker}.N`]
+              : [];
+
+      if (qqCodes.length) {
+        const qqResults = await Promise.allSettled(qqCodes.map(async (code) => {
+          const qqRes = await fetch(
+            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(`${code},day,${fromDate},${toDate},20,`)}`,
+            { headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(4000) }
+          );
+          if (!qqRes.ok) return null;
+          const payload = await qqRes.json();
+          const series = payload?.data?.[code]?.day || payload?.data?.[code]?.qfqday || [];
+          const rows = (Array.isArray(series) ? series : [])
+            .map((item) => {
+              const rowDate = String(item?.[0] || '');
+              const ts = parseIsoTs(rowDate);
+              const price = Number(item?.[2]);
+              if (ts == null || !(price > 0)) return null;
+              return { date: rowDate, ts, price };
+            })
+            .filter(Boolean);
+          const inWindow = rows.filter((row) => row.date >= fromDate && row.date <= toDate);
+          const picked = pickClose(inWindow);
+          return picked ? { code, count: inWindow.length, exact: picked.date === date ? 1 : 0, picked } : null;
+        }));
+        const bestQq = qqResults
+          .filter((item) => item.status === 'fulfilled' && item.value)
+          .map((item) => item.value)
+          .sort((a, b) => (b.count - a.count) || (b.exact - a.exact))[0];
+        if (bestQq?.picked) {
+          return sendHistoryHit(bestQq.picked, 'Tencent');
+        }
+      }
+    } catch {}
+
+    // 新浪美股日线接口（不复权）：无需猜测交易所后缀，覆盖美股正股及 Cboe/Arca ETF。
+    if (!isCnOrHk && !upperTicker.includes('=')) {
+      try {
+        const sinaSymbol = upperTicker.replace(/-/g, '.');
+        const sinaRes = await fetch(
+          `https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/x/US_MinKService.getDailyK?symbol=${encodeURIComponent(sinaSymbol)}&___qn=3`,
+          {
+            headers: {
+              'User-Agent': BROWSER_USER_AGENT,
+              Accept: '*/*',
+              Referer: 'https://finance.sina.com.cn/',
+            },
+            signal: AbortSignal.timeout(4500),
+          }
+        );
+        if (sinaRes.ok) {
+          const text = await sinaRes.text();
+          const startIdx = text.indexOf('[');
+          const endIdx = text.lastIndexOf(']');
+          if (startIdx >= 0 && endIdx > startIdx) {
+            const rawRows = JSON.parse(text.slice(startIdx, endIdx + 1));
+            const rows = (Array.isArray(rawRows) ? rawRows : [])
+              .filter((row) => row?.d >= fromDate && row?.d <= date)
+              .map((row) => {
+                const ts = parseIsoTs(row.d);
+                const price = Number(row.c);
+                return ts != null && price > 0 ? { date: row.d, ts, price } : null;
+              })
+              .filter(Boolean);
+            const picked = pickClose(rows);
+            if (picked) {
+              return sendHistoryHit(picked, 'Sina');
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // Nasdaq 对 ETF 和股票使用不同 assetclass。DRAM 等 Cboe ETF 若按 stocks
+    // 请求会直接返回 Symbol not exists，因此并行查询 etf 与 stocks 缩短耗时。
+    if (!isCnOrHk && !upperTicker.includes('=')) {
+      try {
+        const nasdaqResults = await Promise.allSettled(['etf', 'stocks'].map(async (assetClass) => {
+          const nasdaqUrl = new URL(`https://api.nasdaq.com/api/quote/${encodeURIComponent(ticker)}/historical`);
+          nasdaqUrl.searchParams.set('assetclass', assetClass);
+          nasdaqUrl.searchParams.set('fromdate', fromDate);
+          nasdaqUrl.searchParams.set('todate', toDate);
+          nasdaqUrl.searchParams.set('limit', '20');
+          const nasdaqRes = await fetch(nasdaqUrl, {
+            headers: {
+              'User-Agent': BROWSER_USER_AGENT,
+              Accept: 'application/json, text/plain, */*',
+              Origin: 'https://www.nasdaq.com',
+              Referer: 'https://www.nasdaq.com/',
+            },
+            signal: AbortSignal.timeout(3500),
+          });
+          if (!nasdaqRes.ok) return null;
+          const rows = ((await nasdaqRes.json())?.data?.tradesTable?.rows || [])
+            .map((row) => {
+              const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(row.date || '');
+              const price = Number(String(row.close || '').replace(/[$,]/g, ''));
+              if (!match || !(price > 0)) return null;
+              const isoDate = `${match[3]}-${match[1]}-${match[2]}`;
+              return { date: isoDate, ts: Math.floor(Date.UTC(Number(match[3]), Number(match[1]) - 1, Number(match[2])) / 1000), price };
+            })
+            .filter(Boolean);
+          const picked = pickClose(rows);
+          return picked ? { picked, source: `Nasdaq-${assetClass}` } : null;
+        }));
+        const hit = nasdaqResults.find((item) => item.status === 'fulfilled' && item.value)?.value;
+        if (hit) {
+          return sendHistoryHit(hit.picked, hit.source);
         }
       } catch {}
     }
 
     // Yahoo 的 query1 在云函数出口偶尔会返回 429；query2 使用同一数据但
-    // 不同边缘节点，作为低成本的第二次尝试。
+    // 不同边缘节点，作为回退尝试。
     for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
       try {
         const payload = await fetchJson(
@@ -2503,7 +2647,7 @@ module.exports = async function handler(req, res) {
               Referer: 'https://finance.yahoo.com/',
               'User-Agent': BROWSER_USER_AGENT,
             },
-            timeoutMs: 4500,
+            timeoutMs: 3500,
             attempts: 1,
           },
         );
@@ -2515,73 +2659,36 @@ module.exports = async function handler(req, res) {
           .filter((row) => Number(row.price) > 0);
         const picked = pickClose(rows);
         if (picked) {
-          res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-          return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: Number(picked.price), source: 'Yahoo' });
+          return sendHistoryHit(picked, 'Yahoo');
         }
       } catch {}
     }
 
-    // Nasdaq 对 ETF 和股票使用不同 assetclass。DRAM 等 Cboe ETF 若按 stocks
-    // 请求会直接返回 Symbol not exists，因此 ETF 必须优先尝试。
-    const fromDate = new Date(target - 5 * 86400000).toISOString().slice(0, 10);
-    const toDate = new Date(target + 3 * 86400000).toISOString().slice(0, 10);
-    for (const assetClass of ['etf', 'stocks']) {
+    if (!isCnOrHk && !upperTicker.includes('=')) {
       try {
-        const nasdaqUrl = new URL(`https://api.nasdaq.com/api/quote/${encodeURIComponent(ticker)}/historical`);
-        nasdaqUrl.searchParams.set('assetclass', assetClass);
-        nasdaqUrl.searchParams.set('fromdate', fromDate);
-        nasdaqUrl.searchParams.set('todate', toDate);
-        nasdaqUrl.searchParams.set('limit', '20');
-        const nasdaqRes = await fetch(nasdaqUrl, {
-          headers: {
-            'User-Agent': BROWSER_USER_AGENT,
-            Accept: 'application/json, text/plain, */*',
-            Origin: 'https://www.nasdaq.com',
-            Referer: 'https://www.nasdaq.com/',
-          },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!nasdaqRes.ok) continue;
-        const rows = ((await nasdaqRes.json())?.data?.tradesTable?.rows || [])
-          .map((row) => {
-            const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(row.date || '');
-            const price = Number(String(row.close || '').replace(/[$,]/g, ''));
-            if (!match || !(price > 0)) return null;
-            const isoDate = `${match[3]}-${match[1]}-${match[2]}`;
-            return { date: isoDate, ts: Math.floor(Date.UTC(Number(match[3]), Number(match[1]) - 1, Number(match[2])) / 1000), price };
+        const d1 = fromDate.replace(/-/g, '');
+        const d2 = toDate.replace(/-/g, '');
+        const stooqRes = await fetch(
+          `https://stooq.com/q/d/l/?s=${encodeURIComponent(ticker.toLowerCase() + '.us')}&d1=${d1}&d2=${d2}&i=d`,
+          { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3500) }
+        );
+        const rows = (await stooqRes.text()).trim().split(/\r?\n/).slice(1)
+          .map((line) => {
+            const [rowDate, , , , close] = line.split(',');
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(rowDate || '')) return null;
+            const [yy, mm, dd] = rowDate.split('-').map(Number);
+            return { date: rowDate, ts: Math.floor(Date.UTC(yy, mm - 1, dd) / 1000), price: Number(close) };
           })
-          .filter(Boolean);
+          .filter((row) => row && Number.isFinite(row.price));
         const picked = pickClose(rows);
         if (picked) {
-          res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-          return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: picked.price, source: `Nasdaq-${assetClass}` });
+          return sendHistoryHit(picked, 'Stooq');
         }
       } catch {}
     }
 
-    try {
-      const d1 = new Date(target - 5 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
-      const d2 = new Date(target + 3 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
-      const stooqRes = await fetch(
-        `https://stooq.com/q/d/l/?s=${encodeURIComponent(ticker.toLowerCase() + '.us')}&d1=${d1}&d2=${d2}&i=d`,
-        { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
-      );
-      const rows = (await stooqRes.text()).trim().split(/\r?\n/).slice(1)
-        .map((line) => {
-          const [rowDate, , , , close] = line.split(',');
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(rowDate || '')) return null;
-          const [yy, mm, dd] = rowDate.split('-').map(Number);
-          return { date: rowDate, ts: Math.floor(Date.UTC(yy, mm - 1, dd) / 1000), price: Number(close) };
-        })
-        .filter((row) => row && Number.isFinite(row.price));
-      const picked = pickClose(rows);
-      if (picked) {
-        res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
-        return res.status(200).json({ ticker, date: picked.date, requestedDate: date, price: Number(picked.price), source: 'Stooq' });
-      }
-    } catch {}
-
-    return res.status(200).json({ ticker, date, price: null });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({ ticker, date, price: null, error: '历史收盘价数据源暂时不可用' });
   }
 
   // ══════════════════════════════════════════════════
