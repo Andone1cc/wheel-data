@@ -185,10 +185,12 @@ const CN_OPTION_UNDERLYINGS = {
   '510500': { symbol: '510500', quoteSymbol: 'sh510500', name: '南方中证500ETF', exchange: 'SSE', multiplier: 10000, indexCode: '000905', indexName: '中证500指数' },
   '159922': { symbol: '159922', quoteSymbol: 'sz159922', name: '嘉实中证500ETF', exchange: 'SZSE', multiplier: 10000, indexCode: '000905', indexName: '中证500指数' },
   '588000': { symbol: '588000', quoteSymbol: 'sh588000', name: '华夏科创50ETF', exchange: 'SSE', multiplier: 10000, indexCode: '000688', indexName: '科创50指数' },
+  'MO': { symbol: 'MO', quoteSymbol: 'sh000852', name: '中证1000股指期权', exchange: 'CFFEX', multiplier: 100, indexCode: '000852', indexName: '中证1000指数', isIndexOption: true },
 };
 const CN_BENCHMARK_INDICES = {
   '000905': { code: '000905', quoteSymbol: 'sh000905', name: '中证500指数' },
   '000688': { code: '000688', quoteSymbol: 'sh000688', name: '科创50指数' },
+  '000852': { code: '000852', quoteSymbol: 'sh000852', name: '中证1000指数' },
 };
 const cnOptionCache = new Map();
 let cnMonthCache = { time: 0, months: [] };
@@ -2142,6 +2144,37 @@ function fourthWednesday(month) {
   return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
+function thirdFriday(month) {
+  const year = Number(month.slice(0, 4));
+  const monthIndex = Number(month.slice(4, 6)) - 1;
+  const first = new Date(Date.UTC(year, monthIndex, 1));
+  const firstFriday = 1 + ((5 - first.getUTCDay() + 7) % 7);
+  const day = firstFriday + 14;
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function fallbackCffexOptionMonths() {
+  const todayStr = shanghaiDate();
+  const [year, monthNum] = todayStr.split('-').map(Number);
+  const currentMonth = `${year}${String(monthNum).padStart(2, '0')}`;
+  // 中金所股指期权到期日为当月第 3 个星期五，过后近月自动切至下月。
+  const baseMonthIndex = todayStr > thirdFriday(currentMonth) ? monthNum : (monthNum - 1);
+  const result = [];
+  const addMonth = (date) => {
+    const value = `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+    if (!result.includes(value)) result.push(value);
+  };
+  addMonth(new Date(Date.UTC(year, baseMonthIndex, 1)));
+  addMonth(new Date(Date.UTC(year, baseMonthIndex + 1, 1)));
+  addMonth(new Date(Date.UTC(year, baseMonthIndex + 2, 1)));
+  let cursor = new Date(Date.UTC(year, baseMonthIndex + 3, 1));
+  while (result.length < 6) {
+    if ([2, 5, 8, 11].includes(cursor.getUTCMonth())) addMonth(cursor);
+    cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
+  }
+  return result;
+}
+
 function formatSseQuoteTime(dateValue, timeValue) {
   const date = String(dateValue || '').padStart(8, '0');
   const time = String(timeValue || '').padStart(6, '0');
@@ -2726,19 +2759,193 @@ async function fetchSzseChain(config, requestedMonth, realtime = false) {
   return loadByPriority(loaders, `${config.symbol} 深交所期权链拉取失败`);
 }
 
+async function fetchCffexSinaMoChain(config, month, months) {
+  const yymm = month.slice(2, 6);
+  const pinzhong = `mo${yymm}`;
+  const [payload, indexQuote] = await Promise.all([
+    fetchJson(
+      `https://stock.finance.sina.com.cn/futures/api/openapi.php/OptionService.getOptionData?type=futures&product=mo&exchange=cffex&pinzhong=${encodeURIComponent(pinzhong)}`,
+      {
+        headers: { Accept: 'application/json,*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://stock.finance.sina.com.cn/' },
+        timeoutMs: 4500,
+        attempts: 1,
+      },
+    ).catch((err) => { throw new Error(`新浪MO期权链: ${err.message}`); }),
+    fetchCnBenchmarkIndex(config.indexCode || '000852').catch(() => null),
+  ]);
+  const up = Array.isArray(payload?.result?.data?.up) ? payload.result.data.up : [];
+  const down = Array.isArray(payload?.result?.data?.down) ? payload.result.data.down : [];
+  if (!up.length && !down.length) throw new Error(`${config.symbol} ${month} 新浪中金所期权链为空`);
+
+  const expiry = thirdFriday(month);
+  const dte = daysUntil(expiry);
+  const quoteTime = indexQuote?.quoteTime || shanghaiDate();
+  const parseSide = (rows, type) => rows.map((row) => {
+    const rawCode = String(row?.[8] || (typeof row?.[7] === 'string' && /[CP]\d/i.test(row[7]) ? row[7] : '')).trim();
+    const strikeFromCode = marketNumber(/[CP](\d+(?:\.\d+)?)$/i.exec(rawCode)?.[1]);
+    const strike = marketNumber(row?.[7]) || strikeFromCode;
+    if (!(strike > 0)) return null;
+    const bid = marketNumber(row?.[1]);
+    const last = marketNumber(row?.[2]);
+    const ask = marketNumber(row?.[3]);
+    const code = (rawCode || `MO${yymm}-${type}-${strike}`).toUpperCase();
+    return {
+      code,
+      name: code,
+      type,
+      strike,
+      multiplier: config.multiplier,
+      expiry,
+      dte,
+      bidSize: marketNumber(row?.[0]),
+      bid: bid > 0 ? bid : null,
+      ask: ask > 0 ? ask : null,
+      askSize: marketNumber(row?.[4]),
+      last: last > 0 ? last : null,
+      settlement: null,
+      previousSettlement: null,
+      changePct: marketNumber(row?.[6]),
+      volume: null,
+      openInterest: marketNumber(row?.[5]),
+      quoteTime,
+      contractStyle: 'M',
+      priceSource: 'sina-cffex-realtime',
+    };
+  }).filter(Boolean);
+
+  const contracts = [...parseSide(up, 'C'), ...parseSide(down, 'P')];
+  if (!contracts.length) throw new Error(`${config.symbol} ${month} 新浪中金所期权解析为空`);
+  const underlyingPrice = indexQuote?.price || null;
+  return {
+    ...config,
+    assetType: 'option-chain',
+    currency: 'CNY',
+    months,
+    selectedMonth: month,
+    underlyingPrice,
+    underlyingQuoteTime: quoteTime,
+    underlyingSource: indexQuote?.source || 'tencent-index',
+    quoteTime,
+    contracts: underlyingPrice > 0 ? enrichLocalGreeks(contracts, underlyingPrice) : contracts,
+    delayed: false,
+    source: 'sina-cffex-realtime',
+    freshness: 'realtime',
+    receivedAt: new Date().toISOString(),
+    notice: `中金所中证1000股指期权（MO，乘数 ¥100/点，到期日为合约月第3个周五）；基准中证1000指数更新时间 ${quoteTime}。`,
+    greekNote: 'IV/Delta 优先按买卖中间价（无盘口时取最新价）以 Black-Scholes 反推，仅供研究。',
+  };
+}
+
+async function fetchCffexOfficialMoChain(config, month, months) {
+  const yymm = month.slice(2, 6);
+  const prefix = `MO${yymm}-`;
+  const expiry = thirdFriday(month);
+  const indexQuote = await fetchCnBenchmarkIndex(config.indexCode || '000852').catch(() => null);
+  let lastError = null;
+  for (let offset = 0; offset >= -7; offset -= 1) {
+    const dateStr = shanghaiDate(offset);
+    const ym = dateStr.slice(0, 7).replace('-', '');
+    const dd = dateStr.slice(8, 10);
+    const ymd = dateStr.replace(/-/g, '');
+    try {
+      const buf = await fetchUpstream(
+        `http://www.cffex.com.cn/sj/hqsj/rtj/${ym}/${dd}/${ymd}_1.csv`,
+        { headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'http://www.cffex.com.cn/' }, timeoutMs: 4500, attempts: 1 },
+        'arrayBuffer',
+      );
+      const text = new TextDecoder('gb18030').decode(buf);
+      const lines = text.split(/\r?\n/).filter((line) => line.startsWith(prefix));
+      if (!lines.length) continue;
+      const dte = daysUntil(expiry, dateStr);
+      const contracts = lines.map((line) => {
+        const f = line.split(',');
+        const code = String(f[0] || '').trim();
+        const match = /^MO\d{4}-([CP])-(\d+(?:\.\d+)?)$/.exec(code);
+        if (!match) return null;
+        const type = match[1];
+        const strike = marketNumber(match[2]);
+        const close = marketNumber(f[8]);
+        const settlement = marketNumber(f[9]);
+        const prevSettlement = marketNumber(f[10]);
+        const delta = marketNumber(f[13]);
+        return {
+          code,
+          name: code,
+          type,
+          strike,
+          multiplier: config.multiplier,
+          expiry,
+          dte,
+          bidSize: null,
+          bid: null,
+          ask: null,
+          askSize: null,
+          last: close > 0 ? close : (settlement > 0 ? settlement : null),
+          settlement: settlement > 0 ? settlement : null,
+          previousSettlement: prevSettlement > 0 ? prevSettlement : null,
+          changePct: prevSettlement > 0 && close > 0 ? Number(((close - prevSettlement) / prevSettlement * 100).toFixed(2)) : null,
+          volume: marketNumber(f[4]),
+          openInterest: marketNumber(f[6]),
+          delta: delta != null ? (type === 'P' ? -Math.abs(delta) : Math.abs(delta)) : null,
+          quoteTime: dateStr,
+          contractStyle: 'M',
+          priceSource: 'cffex-official-close',
+        };
+      }).filter(Boolean);
+      if (!contracts.length) continue;
+      const underlyingPrice = indexQuote?.price || null;
+      return {
+        ...config,
+        assetType: 'option-chain',
+        currency: 'CNY',
+        months,
+        selectedMonth: month,
+        underlyingPrice,
+        underlyingQuoteTime: indexQuote?.quoteTime || dateStr,
+        underlyingSource: indexQuote?.source || 'cffex-official-close',
+        quoteTime: dateStr,
+        contracts: underlyingPrice > 0 ? enrichLocalGreeks(contracts, underlyingPrice) : contracts,
+        delayed: true,
+        source: 'cffex-official-close',
+        freshness: 'official-close',
+        receivedAt: new Date().toISOString(),
+        notice: `中金所中证1000股指期权官方日终行情（${dateStr}，乘数 ¥100/点，含官方 Delta）。`,
+        greekNote: 'IV 按结算/收盘价以 Black-Scholes 反推，仅供研究。',
+      };
+    } catch (err) {
+      lastError = new Error(`中金所官方CSV: ${err.message}`);
+    }
+  }
+  throw lastError || new Error(`${config.symbol} ${month} 中金所官方行情为空`);
+}
+
+async function fetchCffexChain(config, requestedMonth, realtime = true) {
+  const months = fallbackCffexOptionMonths();
+  const requested = /^\d{6}$/.test(String(requestedMonth || '')) ? String(requestedMonth) : '';
+  const month = requested || months[0];
+  if (requested && !months.includes(requested)) months.unshift(requested);
+  const loaders = realtime
+    ? [() => fetchCffexSinaMoChain(config, month, months), () => fetchCffexOfficialMoChain(config, month, months)]
+    : [() => fetchCffexOfficialMoChain(config, month, months), () => fetchCffexSinaMoChain(config, month, months)];
+  return loadByPriority(loaders, `${config.symbol} 中金所期权链拉取失败`);
+}
+
 async function fetchCnOptionChain(symbol, month, force = false, realtime = false, options = {}) {
-  const config = CN_OPTION_UNDERLYINGS[symbol];
-  if (!config) throw new Error('仅支持 510500、159922、588000');
-  const cacheKey = `${symbol}-${month || 'near'}-${realtime ? 'realtime' : 'official'}`;
+  const normSymbol = String(symbol || '').trim().toUpperCase();
+  const config = CN_OPTION_UNDERLYINGS[normSymbol];
+  if (!config) throw new Error('仅支持 510500、159922、588000、MO');
+  const cacheKey = `${normSymbol}-${month || 'near'}-${realtime ? 'realtime' : 'official'}`;
   const cached = cnOptionCache.get(cacheKey);
   if (!force && cached && Date.now() - cached.time < 60000) return { ...cached.data, cached: true };
   try {
-    // 并行拉取对应基准指数（中证500 / 科创50），异常吞掉绝不阻塞主期权链。
+    // 并行拉取对应基准指数（中证500 / 科创50 / 中证1000），异常吞掉绝不阻塞主期权链。
     const indexCode = config.indexCode || '000905';
     const [data, index] = await Promise.all([
       config.exchange === 'SSE'
         ? fetchSseChain(config, month, realtime)
-        : fetchSzseChain(config, month, realtime),
+        : config.exchange === 'CFFEX'
+          ? fetchCffexChain(config, month, realtime)
+          : fetchSzseChain(config, month, realtime),
       fetchCnBenchmarkIndex(indexCode).catch(() => cnIndexCache.get(indexCode)?.data || null),
     ]);
     const enriched = index && data.underlyingPrice > 0 ? {
