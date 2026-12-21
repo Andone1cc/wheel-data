@@ -2523,7 +2523,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     const heldMap=new Map();
     grouped.forEach(s=>{
       const ticker=String(s.ticker||'').toUpperCase();
-      const wheel=calcStockWheelNetCost(s,closed,positions,commPerSide);
+      const wheel=calcStockWheelCost(s,closed,positions,commPerSide);
       const openCalls=(positions||[]).filter(p=>p.type==='C'&&String(p.ticker||'').toUpperCase()===ticker);
       const openCallQty=openCalls.reduce((sum,p)=>sum+Math.max(1,num(p.qty,1)),0);
       const maxCallQty=Math.floor(s.shares/100);
