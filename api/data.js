@@ -927,7 +927,12 @@ async function fetchOptionChartsOptionChain(ticker, opts = {}) {
 
   const pricePlain = String(priceHtml || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
   let currentPrice = marketNumber(pricePlain.match(/\b([0-9][0-9,]*\.\d+)\s*USD\b/i)?.[1]);
-  const quoteTime = pricePlain.match(/At close:\s*([^()]+?)(?:\s*\(\(\)|$)/i)?.[1]?.trim() || null;
+  const quoteTime = (
+    pricePlain.match(/(?:As of|At close:?)\s+([A-Z][a-z]{2}\s+\d{1,2},?\s+\d{1,2}:\d{2}\s*(?:AM|PM)\s*(?:EST|EDT|ET))/i)?.[1]
+    || pricePlain.match(/At close:\s*([^()]+?)(?:\s*\(\(\)|$)/i)?.[1]
+    || null
+  )?.trim() || null;
+  const marketStatus = pricePlain.match(/\b(Market Open|Market Closed|Pre-Market|After Hours)\b/i)?.[1] || null;
   if (!(currentPrice > 0)) {
     const q = await fetchTencentQuote(`us${upperTicker}`, { symbol: upperTicker, currency: 'USD', timeoutMs: 2200 }).catch(() => null);
     currentPrice = q?.price || null;
@@ -1019,6 +1024,7 @@ async function fetchOptionChartsOptionChain(ticker, opts = {}) {
       current_price: currentPrice,
       close: currentPrice,
       quote_time: quoteTime,
+      market_status: marketStatus,
       iv30,
       iv30_one_year_high: iv30High,
       iv30_one_year_low: iv30Low,
@@ -1029,6 +1035,7 @@ async function fetchOptionChartsOptionChain(ticker, opts = {}) {
     currency: 'USD',
     source: 'OptionCharts',
     quoteTime,
+    marketStatus,
     receivedAt: new Date().toISOString(),
     freshness: 'delayed',
     stale: false,
@@ -3388,6 +3395,8 @@ module.exports = async function handler(req, res) {
     }
     const reqParsedUrl = new URL(reqUrl, 'http://localhost');
     const mode = reqParsedUrl.searchParams.get('mode') === 'leaps' ? 'leaps' : 'wheel';
+    const forceRefresh = reqParsedUrl.searchParams.get('refresh') === '1';
+    const cacheHeader = forceRefresh ? 'no-store' : 'public, s-maxage=20, stale-while-revalidate=60';
     let cboeError = null;
     try {
       const data = await fetchJson(
@@ -3410,7 +3419,7 @@ module.exports = async function handler(req, res) {
         freshness: 'delayed',
         stale: false,
       };
-      res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
+      res.setHeader('Cache-Control', cacheHeader);
       return res.status(200).json(payload);
     } catch (e) {
       cboeError = e;
@@ -3420,7 +3429,7 @@ module.exports = async function handler(req, res) {
         fetchOptionChartsOptionChain(ticker, { mode }),
         fetchNasdaqOptionChainAsCboe(ticker),
       ]);
-      res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
+      res.setHeader('Cache-Control', cacheHeader);
       return res.status(200).json(fallbackPayload);
     } catch (fallbackErr) {
       const details = Array.isArray(fallbackErr?.errors)

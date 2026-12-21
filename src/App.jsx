@@ -699,20 +699,24 @@ function normalizeCboeOption(option,meta={}){
   };
 }
 
-async function fetchOptionChainCBOE(ticker, signal, mode = 'wheel'){
+async function fetchOptionChainCBOE(ticker, signal, mode = 'wheel', force = false){
   const key=String(ticker||'').trim().toUpperCase();
   if(!key)throw new Error('CBOE ticker 为空');
   const normMode=mode==='leaps'?'leaps':'wheel';
   const cacheKey=`${key}:${normMode}`;
+  if(force)cboeChainCache.delete(cacheKey);
   const cached=cboeChainCache.get(cacheKey);
-  if(cached&&Date.now()-cached.savedAt<CBOE_CHAIN_CACHE_MS)return cached.payload;
-  if(cboeChainPending.has(cacheKey))return cboeChainPending.get(cacheKey);
+  if(!force&&cached&&Date.now()-cached.savedAt<CBOE_CHAIN_CACHE_MS)return cached.payload;
+  if(!force&&cboeChainPending.has(cacheKey))return cboeChainPending.get(cacheKey);
   const pending=(async()=>{
     let lastError=null;
-    const qs=normMode==='leaps'?'?mode=leaps':'';
+    const params=new URLSearchParams();
+    if(normMode==='leaps')params.set('mode','leaps');
+    if(force)params.set('refresh','1');
+    const qs=params.toString()?`?${params.toString()}`:'';
     for(const proxyBase of getApiBaseCandidates()){
       try{
-        const res=await fetch(`${proxyBase}/api/cboe/${encodeURIComponent(key)}${qs}`,{signal:signal||AbortSignal.timeout(12000)});
+        const res=await fetch(`${proxyBase}/api/cboe/${encodeURIComponent(key)}${qs}`,{signal:signal||AbortSignal.timeout(12000),cache:force?'no-store':'default'});
         if(!res.ok){lastError=new Error(`CBOE ${key} HTTP ${res.status}`);continue;}
         const data=await res.json();
         const dd=data?.data||{};
@@ -727,6 +731,7 @@ async function fetchOptionChainCBOE(ticker, signal, mode = 'wheel'){
           ivRank:(iv30!=null&&hi!=null&&lo!=null&&hi>lo)?Math.round((iv30-lo)/(hi-lo)*100):null,
           source:data?.source||'CBOE',
           quoteTime:data?.quoteTime||dd.quote_time||dd.timestamp||dd.last_updated||null,
+          marketStatus:data?.marketStatus||dd.market_status||null,
           receivedAt:data?.receivedAt||new Date().toISOString(),
           freshness:data?.freshness||'delayed',
         };
@@ -2033,21 +2038,23 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     return list;
   };
 
-  const runScreener=async(overrideTargets=null,overrideMode=null)=>{
+  const runScreener=async(overrideTargets=null,overrideMode=null,force=false)=>{
     const targets=Array.isArray(overrideTargets)&&overrideTargets.length
       ?overrideTargets
       :(selectedTickers.length?selectedTickers:['SOXL','TQQQ','MSTR','SPXL','LABU']);
     const mode=overrideMode||(preset==='leaps'||Number(minDte)>=250?'leaps':'wheel');
     setScanLoading(true);setScanErrors([]);
-    const all=[];const errs=[];
+    const all=[];const errs=[];let latestQuoteTime='';let latestMarketStatus='';
     const batchSize=3;
     for(let i=0;i<targets.length;i+=batchSize){
       const batch=targets.slice(i,i+batchSize);
       setScanStatus(`正在拉取 ${batch.join(' / ')} (${Math.min(i+batchSize,targets.length)}/${targets.length})…`);
-      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),mode)));
+      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),mode,force)));
       resList.forEach((res,idx)=>{
         const t=batch[idx];
         if(res.status==='fulfilled'){
+          if(!latestQuoteTime&&res.value?.quoteTime)latestQuoteTime=res.value.quoteTime;
+          if(!latestMarketStatus&&res.value?.marketStatus)latestMarketStatus=res.value.marketStatus;
           all.push(...parseChainOptions(t,res.value));
         }else{
           errs.push(`${t}: ${res.reason?.message||'拉取失败'}`);
@@ -2057,7 +2064,9 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     loadedMetaRef.current={mode,tickers:[...targets]};
     setScanRows(all);
     setScanErrors(errs);
-    setScanStatus(`已扫描 ${targets.length} 个标的，共获取 ${all.length} 条合约`);
+    const timeTag=latestQuoteTime?` · 行情 ${latestQuoteTime}`:` · 拉取 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
+    const mktTag=latestMarketStatus==='Market Open'?'（盘中 · 正股实时 / 期权延迟15m）':'（正股实时 / 期权OPRA延迟15m）';
+    setScanStatus(`已扫描 ${targets.length} 个标的，共 ${all.length} 条合约${timeTag}${mktTag}`);
     setScanLoading(false);
   };
 
@@ -2161,12 +2170,12 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     });
   };
 
-  const loadSingleChain=async(ticker=chainTicker,mode=chainMode)=>{
+  const loadSingleChain=async(ticker=chainTicker,mode=chainMode,force=false)=>{
     const t=String(ticker||'').trim().toUpperCase();
     if(!t)return;
     setChainTicker(t);setChainLoading(true);setChainError('');
     try{
-      const chain=await fetchOptionChainCBOE(t,AbortSignal.timeout(14000),mode);
+      const chain=await fetchOptionChainCBOE(t,AbortSignal.timeout(14000),mode,force);
       const parsed=parseChainOptions(t,chain);
       const expiries=[...new Set(parsed.map(x=>x.expiry))].sort();
       const sweetExp=expiries.find(e=>{
@@ -2198,10 +2207,9 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
       setStudioExp(sweet);
       return;
     }
-    if(force)cboeChainCache.delete(`${t}:wheel`);
     setStudioLoading(true);
     try{
-      const chain=await fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel');
+      const chain=await fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel',force);
       const rows=parseChainOptions(t,chain);
       setAiChains(prev=>({...prev,[t]:{chain,rows}}));
       const exps=[...new Set(rows.map(x=>x.expiry))].sort();
@@ -2320,7 +2328,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     return{ccAdvice,topPuts,topLeapsCalls,topPutSpreads:topPutSpreads.slice(0,6),sgovSharesNow,sgovValueNow,totalActiveMargin};
   };
 
-  const runAiAdvisor=async()=>{
+  const runAiAdvisor=async(force=false)=>{
     setAiLoading(true);
     const targets=[...new Set([
       studioTicker,
@@ -2331,11 +2339,11 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     const leapsTargets=['SPY','QQQ','SMH'];
     const nextChains={...aiChains};
     const nextLeaps={...leapsChains};
-    const leapsPromise=Promise.allSettled(leapsTargets.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'leaps')));
+    const leapsPromise=Promise.allSettled(leapsTargets.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'leaps',force)));
     const batchSize=3;
     for(let i=0;i<targets.length;i+=batchSize){
       const batch=targets.slice(i,i+batchSize);
-      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel')));
+      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel',force)));
       resList.forEach((res,idx)=>{
         const t=batch[idx];
         if(res.status==='fulfilled'){
@@ -2352,7 +2360,8 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     });
     setAiChains(nextChains);
     setLeapsChains(nextLeaps);
-    setAiUpdatedAt(new Date().toLocaleTimeString('zh-CN',{hour12:false}));
+    const sampleQt=Object.values(nextChains).find(x=>x?.chain?.quoteTime)?.chain?.quoteTime||'';
+    setAiUpdatedAt(sampleQt||new Date().toLocaleTimeString('zh-CN',{hour12:false}));
     if(!studioExp&&nextChains[studioTicker]?.rows?.length){
       const exps=[...new Set(nextChains[studioTicker].rows.map(x=>x.expiry))].sort();
       const sweet=exps.find(e=>{const d=nextChains[studioTicker].rows.find(x=>x.expiry===e)?.dte||0;return d>=20&&d<=45;})||exps[0]||'';
@@ -2420,9 +2429,9 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
         </div>
         <div className="market-account-hero-side">
           <div className="market-account-hero-badges">
+            <span>正股实时 · 期权延迟15m</span>
             <span>持股 {portfolioCtx.heldList.length} 只</span>
             <span>历史标的 {portfolioCtx.historyTickers.length} 只</span>
-            <span>内部量化引擎</span>
           </div>
         </div>
       </div>
@@ -2446,13 +2455,13 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
                 style={{background:filterDirty?ACC.amber:ACC.amberSoft,color:filterDirty?'#090d16':ACC.amber,border:`1.5px solid ${ACC.amber}55`,fontWeight:700}}>
                 {filterDirty?'🔍 应用新条件':'🔍 执行筛选'}
               </button>
-              <button className="btn btn-ghost" onClick={()=>runScreener()} disabled={scanLoading} style={{fontSize:12}}>
+              <button className="btn btn-ghost" onClick={()=>runScreener(null,null,true)} disabled={scanLoading} style={{fontSize:12}}>
                 {scanLoading?'拉取中…':'↻ 刷新筛查数据'}
               </button>
             </>
           )}
           {subTab==='chain'&&(
-            <button className="btn" onClick={()=>loadSingleChain(chainTicker,chainMode)} disabled={chainLoading}
+            <button className="btn" onClick={()=>loadSingleChain(chainTicker,chainMode,true)} disabled={chainLoading}
               style={{background:ACC.tealBg,color:ACC.teal,border:`1.5px solid ${ACC.teal}44`,fontWeight:600}}>
               {chainLoading?'拉取中…':`↻ 刷新 ${chainTicker} 期权链`}
             </button>
@@ -2462,7 +2471,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
               <button className="btn btn-ghost" onClick={()=>loadStudioTicker(studioTicker,true)} disabled={studioLoading} style={{fontSize:12}}>
                 {studioLoading?'刷新中…':`↻ 刷新 ${studioTicker} 策略图`}
               </button>
-              <button className="btn" onClick={runAiAdvisor} disabled={aiLoading}
+              <button className="btn" onClick={()=>runAiAdvisor(true)} disabled={aiLoading}
                 style={{background:aiLoading?V('line'):ACC.teal,color:aiLoading?V('dim'):'#090d16',fontWeight:700}}>
                 {aiLoading?'扫描中…':'⚡ 扫描全账户策略'}
               </button>
@@ -2645,7 +2654,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
                   <option value="wheel">近月 / Wheel</option>
                   <option value="leaps">LEAPS 远期</option>
                 </select>
-                <button className="btn btn-primary" onClick={()=>loadSingleChain(chainTicker,chainMode)} disabled={chainLoading} style={{fontSize:12}}>
+                <button className="btn btn-primary" onClick={()=>loadSingleChain(chainTicker,chainMode,true)} disabled={chainLoading} style={{fontSize:12}}>
                   {chainLoading?'拉取中…':'查询'}
                 </button>
               </div>
@@ -2660,7 +2669,11 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
                   const h=portfolioCtx.heldMap.get(chainTicker);
                   return <span style={{color:ACC.profit}}>当前持股 {h.shares} 股 · 均价 ${fmt(h.cashCost,2)} · Wheel 净成本 ${fmt(h.wheelNetCost,2)} · 可卖 Call {h.availCallQty}/{h.maxCallQty} 张</span>;
                 })()}
-                <span style={{marginLeft:'auto',fontSize:11,color:V('faint')}}>数据源：{chainData.chain.source}</span>
+                <span style={{marginLeft:'auto',fontSize:11,color:V('faint')}}>
+                  数据源：{chainData.chain.source}（正股实时 · 期权延迟15m）
+                  {chainData.chain.quoteTime?` · ${chainData.chain.quoteTime}`:''}
+                  {chainData.chain.marketStatus==='Market Open'?' · 盘中':chainData.chain.marketStatus==='Market Closed'?' · 已收盘':''}
+                </span>
               </div>
             )}
           </div>
