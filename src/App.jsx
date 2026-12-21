@@ -691,17 +691,20 @@ function normalizeCboeOption(option,meta={}){
   };
 }
 
-async function fetchOptionChainCBOE(ticker, signal){
+async function fetchOptionChainCBOE(ticker, signal, mode = 'wheel'){
   const key=String(ticker||'').trim().toUpperCase();
   if(!key)throw new Error('CBOE ticker 为空');
-  const cached=cboeChainCache.get(key);
+  const normMode=mode==='leaps'?'leaps':'wheel';
+  const cacheKey=`${key}:${normMode}`;
+  const cached=cboeChainCache.get(cacheKey);
   if(cached&&Date.now()-cached.savedAt<CBOE_CHAIN_CACHE_MS)return cached.payload;
-  if(cboeChainPending.has(key))return cboeChainPending.get(key);
+  if(cboeChainPending.has(cacheKey))return cboeChainPending.get(cacheKey);
   const pending=(async()=>{
     let lastError=null;
+    const qs=normMode==='leaps'?'?mode=leaps':'';
     for(const proxyBase of getApiBaseCandidates()){
       try{
-        const res=await fetch(`${proxyBase}/api/cboe/${encodeURIComponent(key)}`,{signal:signal||AbortSignal.timeout(12000)});
+        const res=await fetch(`${proxyBase}/api/cboe/${encodeURIComponent(key)}${qs}`,{signal:signal||AbortSignal.timeout(12000)});
         if(!res.ok){lastError=new Error(`CBOE ${key} HTTP ${res.status}`);continue;}
         const data=await res.json();
         const dd=data?.data||{};
@@ -723,12 +726,12 @@ async function fetchOptionChainCBOE(ticker, signal){
     }
     throw lastError||new Error(`CBOE ${key} 暂不可用`);
   })();
-  cboeChainPending.set(key,pending);
+  cboeChainPending.set(cacheKey,pending);
   try{
     const payload=await pending;
-    cboeChainCache.set(key,{savedAt:Date.now(),payload});
+    cboeChainCache.set(cacheKey,{savedAt:Date.now(),payload});
     return payload;
-  }finally{cboeChainPending.delete(key);}
+  }finally{cboeChainPending.delete(cacheKey);}
 }
 
 async function fetchOptionPriceCBOE(ticker, expDate, strike, type){
@@ -2486,6 +2489,762 @@ function ScanPanel(){
           <div style={{fontSize:15,marginBottom:6,color:V('dim')}}>{'点击「开始扫描」'}</div>
           <div style={{fontSize:12}}>{'将从观察列表中 '+getWatchlist().length+' 个标的中筛选 Put 合约'}</div>
           <div style={{fontSize:11,marginTop:8,color:V('faint')}}>{'标的池：'+getWatchlist().join(' · ')}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ══ 美股期权链 & AI Wheel 建议 ═════════════════════ */
+function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM,sgov}){
+  const [subTab,setSubTab]=useState('screener'); // screener | chain | ai
+  const [preset,setPreset]=useState('put'); // put | cc | leaps
+  const [optType,setOptType]=useState('P');
+  const [minDte,setMinDte]=useState('25');
+  const [maxDte,setMaxDte]=useState('45');
+  const [minAbsDelta,setMinAbsDelta]=useState('0.01');
+  const [maxAbsDelta,setMaxAbsDelta]=useState('0.15');
+  const [minBid,setMinBid]=useState('0.5');
+  const [minAsk,setMinAsk]=useState('0.5');
+  const [minStockIv,setMinStockIv]=useState('50');
+  const [minOptIv,setMinOptIv]=useState('50');
+  const [maxOptIv,setMaxOptIv]=useState('160');
+  const [minAnnual,setMinAnnual]=useState('8');
+  const [maxAnnual,setMaxAnnual]=useState('40');
+  const [minVol,setMinVol]=useState('2');
+  const [filtersOpen,setFiltersOpen]=useState(true);
+  const [customTicker,setCustomTicker]=useState('');
+  const [sortCol,setSortCol]=useState('annualPct');
+  const [sortDir,setSortDir]=useState('desc');
+
+  // 汇总持仓正股（可开 Covered Call）与历史参与标的战绩
+  const portfolioCtx=useMemo(()=>{
+    const grouped=aggregateUsStocks(stocks||[]).filter(s=>s.shares>0);
+    const heldMap=new Map();
+    grouped.forEach(s=>{
+      const ticker=String(s.ticker||'').toUpperCase();
+      const wheel=calcStockWheelNetCost(s,closed,positions,commPerSide);
+      const openCalls=(positions||[]).filter(p=>p.type==='C'&&String(p.ticker||'').toUpperCase()===ticker);
+      const openCallQty=openCalls.reduce((sum,p)=>sum+Math.max(1,num(p.qty,1)),0);
+      const maxCallQty=Math.floor(s.shares/100);
+      heldMap.set(ticker,{
+        ...s,
+        ticker,
+        wheelNetCost:wheel.wheelNetCost,
+        cashCost:wheel.cashCost,
+        openCallQty,
+        maxCallQty,
+        availCallQty:Math.max(0,maxCallQty-openCallQty),
+      });
+    });
+
+    const statsMap=new Map();
+    const ensure=(t)=>{
+      const k=String(t||'').trim().toUpperCase();
+      if(!k||k==='SGOV')return null;
+      if(!statsMap.has(k))statsMap.set(k,{ticker:k,closedCount:0,wins:0,realizedPnl:0,activePuts:0,activeCalls:0});
+      return statsMap.get(k);
+    };
+    (closed||[]).forEach(c=>{
+      if(c?.assetType==='stock')return;
+      const item=ensure(c?.ticker);
+      if(!item)return;
+      const pnl=calcClosed(c,commPerSide).profit;
+      item.closedCount+=1;
+      if(pnl>=0)item.wins+=1;
+      item.realizedPnl+=pnl;
+    });
+    (positions||[]).forEach(p=>{
+      const item=ensure(p?.ticker);
+      if(!item)return;
+      if(p.type==='P')item.activePuts+=Math.max(1,num(p.qty,1));
+      else item.activeCalls+=Math.max(1,num(p.qty,1));
+    });
+    grouped.forEach(s=>ensure(s.ticker));
+
+    const historyTickers=[...statsMap.values()]
+      .sort((a,b)=>(b.closedCount+(heldMap.has(b.ticker)?5:0))-(a.closedCount+(heldMap.has(a.ticker)?5:0)))
+      .map(x=>x.ticker);
+    const corePool=[...new Set([
+      ...historyTickers.slice(0,8),
+      'SPXL','LABU','QQQ','SPY','SMH',
+    ])];
+    return{heldMap,heldList:[...heldMap.values()],statsMap,historyTickers,corePool};
+  },[stocks,closed,positions,commPerSide]);
+
+  const [selectedTickers,setSelectedTickers]=useState([]);
+  useEffect(()=>{
+    if(!selectedTickers.length&&portfolioCtx.historyTickers.length){
+      const init=[...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])];
+      setSelectedTickers(init);
+    }
+  },[portfolioCtx.historyTickers.length]);
+
+  const [scanRows,setScanRows]=useState([]);
+  const [scanLoading,setScanLoading]=useState(false);
+  const [scanStatus,setScanStatus]=useState('');
+  const [scanErrors,setScanErrors]=useState([]);
+
+  // 单标的期权链状态
+  const [chainTicker,setChainTicker]=useState('SOXL');
+  const [chainMode,setChainMode]=useState('wheel');
+  const [chainData,setChainData]=useState(null);
+  const [chainLoading,setChainLoading]=useState(false);
+  const [chainError,setChainError]=useState('');
+  const [chainExp,setChainExp]=useState('');
+  const [chainSide,setChainSide]=useState('P');
+
+  // AI 建议状态
+  const [aiChains,setAiChains]=useState({});
+  const [aiLoading,setAiLoading]=useState(false);
+  const [aiUpdatedAt,setAiUpdatedAt]=useState(null);
+
+  const applyPreset=(key)=>{
+    setPreset(key);
+    if(key==='put'){
+      setOptType('P');setMinDte('25');setMaxDte('45');
+      setMinAbsDelta('0.01');setMaxAbsDelta('0.15');
+      setMinBid('0.5');setMinAsk('0.5');
+      setMinStockIv('50');setMinOptIv('50');setMaxOptIv('160');
+      setMinAnnual('8');setMaxAnnual('40');setMinVol('2');
+      setSelectedTickers([...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])]);
+    }else if(key==='cc'){
+      setOptType('C');setMinDte('14');setMaxDte('45');
+      setMinAbsDelta('0.12');setMaxAbsDelta('0.35');
+      setMinBid('0.1');setMinAsk('0.1');
+      setMinStockIv('0');setMinOptIv('0');setMaxOptIv('300');
+      setMinAnnual('5');setMaxAnnual('150');setMinVol('1');
+      const ccTickers=portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker);
+      setSelectedTickers(ccTickers.length?ccTickers:['SOXL','TQQQ','MSTR','IAU']);
+    }else if(key==='leaps'){
+      setOptType('C');setMinDte('350');setMaxDte('500');
+      setMinAbsDelta('0.75');setMaxAbsDelta('0.85');
+      setMinBid('1');setMinAsk('1');
+      setMinStockIv('0');setMinOptIv('0');setMaxOptIv('100');
+      setMinAnnual('0');setMaxAnnual('500');setMinVol('1');
+      setSelectedTickers(['SPY','QQQ','SMH']);
+    }
+  };
+
+  const toggleTicker=(t)=>{
+    const u=t.toUpperCase();
+    setSelectedTickers(prev=>prev.includes(u)?prev.filter(x=>x!==u):[...prev,u]);
+  };
+  const addCustomTicker=()=>{
+    const u=customTicker.trim().toUpperCase().replace(/[^A-Z0-9.-]/g,'');
+    if(!u)return;
+    setSelectedTickers(prev=>prev.includes(u)?prev:[...prev,u]);
+    setCustomTicker('');
+  };
+
+  const formatContractName=(ticker,expiry,strike,type)=>{
+    const yymmdd=String(expiry||'').replace(/-/g,'').slice(2,8);
+    return `${ticker} ${yymmdd} ${Number(strike).toFixed(2)}${type}`;
+  };
+
+  const parseChainOptions=(ticker,chain)=>{
+    const now=new Date();
+    const toPct=(v)=>{const x=Number(v);if(!Number.isFinite(x))return null;return Math.abs(x)<=3?x*100:x;};
+    const list=[];
+    for(const opt of (chain?.options||[])){
+      const parsed=parseOCC(opt.option);
+      if(!parsed)continue;
+      const dte=Math.round((new Date(parsed.expiry+'T16:00:00Z')-now)/86400000);
+      if(dte<0)continue;
+      const bid=Number(opt.bid)||0;
+      const ask=Number(opt.ask)||0;
+      const last=Number(opt.last_trade_price)||0;
+      const mid=(bid>0&&ask>0)?(bid+ask)/2:(last>0?last:(bid||ask));
+      const delta=Number.isFinite(Number(opt.delta))?Number(opt.delta):null;
+      const absDelta=delta!=null?Math.abs(delta):null;
+      const iv=toPct(opt.iv);
+      const vol=Number(opt.volume)||0;
+      const oi=Number(opt.open_interest)||0;
+      const annualMid=mid>0&&parsed.strike>0&&dte>0?((mid*100-commPerSide)/(parsed.strike*100))*(365/dte)*100:null;
+      const annualBid=bid>0&&parsed.strike>0&&dte>0?((bid*100-commPerSide)/(parsed.strike*100))*(365/dte)*100:null;
+      const spot=Number(chain.stockPrice)||null;
+      const cushionPct=spot>0?(parsed.type==='put'?(spot-parsed.strike)/spot*100:(parsed.strike-spot)/spot*100):null;
+      list.push({
+        ticker,
+        occ:opt.option,
+        name:formatContractName(ticker,parsed.expiry,parsed.strike,parsed.type==='put'?'P':'C'),
+        type:parsed.type==='put'?'P':'C',
+        expiry:parsed.expiry,
+        dte,
+        strike:parsed.strike,
+        bid,ask,mid,last,
+        delta,absDelta,
+        iv,
+        stockIV:chain.stockIV??null,
+        ivRank:chain.ivRank??null,
+        stockPrice:spot,
+        vol,oi,
+        annualPct:annualMid,
+        annualBidPct:annualBid,
+        profitProb:absDelta!=null?(1-absDelta)*100:null,
+        cushionPct,
+        source:chain.source||'OptionCharts',
+      });
+    }
+    return list;
+  };
+
+  const runScreener=async()=>{
+    const targets=selectedTickers.length?selectedTickers:['SOXL','TQQQ','MSTR'];
+    setScanLoading(true);setScanErrors([]);
+    const mode=preset==='leaps'||Number(minDte)>=250?'leaps':'wheel';
+    const all=[];const errs=[];
+    const batchSize=3;
+    for(let i=0;i<targets.length;i+=batchSize){
+      const batch=targets.slice(i,i+batchSize);
+      setScanStatus(`正在拉取 ${batch.join(' / ')} (${Math.min(i+batchSize,targets.length)}/${targets.length})…`);
+      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),mode)));
+      resList.forEach((res,idx)=>{
+        const t=batch[idx];
+        if(res.status==='fulfilled'){
+          all.push(...parseChainOptions(t,res.value));
+        }else{
+          errs.push(`${t}: ${res.reason?.message||'拉取失败'}`);
+        }
+      });
+    }
+    setScanRows(all);
+    setScanErrors(errs);
+    setScanStatus(`已扫描 ${targets.length} 个标的，共获取 ${all.length} 条合约`);
+    setScanLoading(false);
+  };
+
+  const filteredRows=useMemo(()=>{
+    const nMinDte=Number(minDte)||0,nMaxDte=Number(maxDte)||9999;
+    const nMinD=Number(minAbsDelta)||0,nMaxD=Number(maxAbsDelta)||1;
+    const nMinBid=Number(minBid)||0,nMinAsk=Number(minAsk)||0;
+    const nMinStockIv=Number(minStockIv)||0;
+    const nMinOptIv=Number(minOptIv)||0,nMaxOptIv=Number(maxOptIv)||9999;
+    const nMinAnn=Number(minAnnual)||0,nMaxAnn=Number(maxAnnual)||9999;
+    const nMinVol=Number(minVol)||0;
+    const rows=scanRows.filter(r=>{
+      if(r.type!==optType)return false;
+      if(r.dte<nMinDte||r.dte>nMaxDte)return false;
+      if(r.absDelta==null||r.absDelta<nMinD||r.absDelta>nMaxD)return false;
+      if(r.bid<nMinBid||r.ask<nMinAsk)return false;
+      if(nMinStockIv>0&&(r.stockIV==null||r.stockIV<nMinStockIv))return false;
+      if(nMinOptIv>0&&(r.iv==null||r.iv<nMinOptIv))return false;
+      if(nMaxOptIv<9999&&r.iv!=null&&r.iv>nMaxOptIv)return false;
+      if(preset!=='leaps'){
+        if(r.annualPct==null||r.annualPct<nMinAnn||r.annualPct>nMaxAnn)return false;
+      }
+      if(r.vol<nMinVol)return false;
+      return true;
+    });
+    const dir=sortDir==='asc'?1:-1;
+    return rows.sort((a,b)=>{
+      const av=a[sortCol]??-Infinity,bv=b[sortCol]??-Infinity;
+      return (av===bv?0:(av>bv?1:-1))*dir;
+    });
+  },[scanRows,optType,minDte,maxDte,minAbsDelta,maxAbsDelta,minBid,minAsk,minStockIv,minOptIv,maxOptIv,minAnnual,maxAnnual,minVol,preset,sortCol,sortDir]);
+
+  const loadSingleChain=async(ticker=chainTicker,mode=chainMode)=>{
+    const t=String(ticker||'').trim().toUpperCase();
+    if(!t)return;
+    setChainTicker(t);setChainLoading(true);setChainError('');
+    try{
+      const chain=await fetchOptionChainCBOE(t,AbortSignal.timeout(14000),mode);
+      const parsed=parseChainOptions(t,chain);
+      const expiries=[...new Set(parsed.map(x=>x.expiry))].sort();
+      const sweetExp=expiries.find(e=>{
+        const d=parsed.find(x=>x.expiry===e)?.dte||0;
+        return d>=25&&d<=45;
+      })||expiries[0]||'';
+      setChainData({chain,rows:parsed,expiries});
+      setChainExp(sweetExp);
+    }catch(e){
+      setChainError(e.message||'期权链加载失败');
+    }finally{
+      setChainLoading(false);
+    }
+  };
+
+  useEffect(()=>{
+    if(active&&subTab==='chain'&&!chainData&&!chainLoading){
+      loadSingleChain(chainTicker,chainMode);
+    }
+  },[active,subTab]);
+
+  const runAiAdvisor=async()=>{
+    setAiLoading(true);
+    const targets=[...new Set([
+      ...portfolioCtx.heldList.filter(s=>s.shares>=100).map(s=>s.ticker),
+      ...portfolioCtx.historyTickers.slice(0,6),
+      'QQQ',
+    ])];
+    const nextChains={};
+    const batchSize=3;
+    for(let i=0;i<targets.length;i+=batchSize){
+      const batch=targets.slice(i,i+batchSize);
+      const resList=await Promise.allSettled(batch.map(t=>fetchOptionChainCBOE(t,AbortSignal.timeout(14000),'wheel')));
+      resList.forEach((res,idx)=>{
+        const t=batch[idx];
+        if(res.status==='fulfilled'){
+          nextChains[t]={chain:res.value,rows:parseChainOptions(t,res.value)};
+        }
+      });
+    }
+    setAiChains(nextChains);
+    setAiUpdatedAt(new Date().toLocaleTimeString('zh-CN',{hour12:false}));
+    setAiLoading(false);
+  };
+
+  const aiReport=useMemo(()=>{
+    const ccAdvice=[];
+    const putCandidates=[];
+    portfolioCtx.heldList.filter(s=>s.shares>=100).forEach(s=>{
+      const entry=aiChains[s.ticker];
+      const spot=entry?.chain?.stockPrice||s.currentPrice||null;
+      const calls=(entry?.rows||[]).filter(r=>r.type==='C'&&r.dte>=14&&r.dte<=45&&r.bid>0&&r.absDelta!=null&&r.absDelta>=0.08&&r.absDelta<=0.38);
+      const costRef=s.wheelNetCost??s.cashCost;
+      const safeCalls=calls.filter(r=>costRef?r.strike>=costRef:true).sort((a,b)=>(b.annualPct||0)-(a.annualPct||0));
+      const lowDeltaCalls=calls.filter(r=>r.absDelta<=0.16).sort((a,b)=>(b.annualPct||0)-(a.annualPct||0));
+      const best=safeCalls[0]||lowDeltaCalls[0]||calls[0]||null;
+      ccAdvice.push({
+        stock:s,
+        spot,
+        iv30:entry?.chain?.stockIV??null,
+        costRef,
+        best,
+        hasSafeAboveCost:safeCalls.length>0,
+        deepUnderwater:Boolean(spot&&costRef&&spot<costRef*0.85),
+      });
+    });
+
+    Object.entries(aiChains).forEach(([ticker,entry])=>{
+      const puts=(entry?.rows||[]).filter(r=>
+        r.type==='P'&&r.dte>=21&&r.dte<=49&&
+        r.absDelta!=null&&r.absDelta>=0.04&&r.absDelta<=0.16&&
+        r.bid>=0.3&&r.annualPct!=null&&r.annualPct>=6&&r.annualPct<=50
+      );
+      const hist=portfolioCtx.statsMap.get(ticker);
+      puts.forEach(p=>{
+        const winRate=hist&&hist.closedCount>0?(hist.wins/hist.closedCount*100):null;
+        const score=(p.annualPct||0)*0.45+(p.cushionPct||0)*0.6+((1-(p.absDelta||0.1))*12)+(p.vol>=5?4:0)+(winRate&&winRate>=70?5:0)-(p.absDelta>0.13?4:0);
+        putCandidates.push({...p,score,hist,winRate,marginPerContract:p.strike*100});
+      });
+    });
+    putCandidates.sort((a,b)=>b.score-a.score);
+    const seen=new Set();const topPuts=[];
+    for(const item of putCandidates){
+      if(seen.has(item.ticker))continue;
+      seen.add(item.ticker);
+      topPuts.push(item);
+      if(topPuts.length>=6)break;
+    }
+
+    const sgovSharesNow=sgovCurrentShares(sgov);
+    const sgovValueNow=sgovCurrentMarketValue(sgov)||0;
+    const totalActiveMargin=(positions||[]).reduce((sum,p)=>{
+      if(p.type!=='P')return sum;
+      return sum+num(p.strike)*100*Math.max(1,num(p.qty,1));
+    },0);
+    return{ccAdvice,topPuts,sgovSharesNow,sgovValueNow,totalActiveMargin};
+  },[aiChains,portfolioCtx,sgov,positions]);
+
+  const toggleSort=(col)=>{
+    if(sortCol===col)setSortDir(d=>d==='desc'?'asc':'desc');
+    else{setSortCol(col);setSortDir('desc');}
+  };
+
+  const thBtn=(label,col)=>(
+    <button onClick={()=>toggleSort(col)} style={{background:'none',border:'none',padding:0,cursor:'pointer',color:sortCol===col?ACC.amber:V('faint'),fontSize:11,fontWeight:600,fontFamily:'IBM Plex Mono,monospace',display:'inline-flex',alignItems:'center',gap:3}}>
+      <span>{label}</span>
+      {sortCol===col&&<span>{sortDir==='desc'?'↓':'↑'}</span>}
+    </button>
+  );
+
+  const chipBtn=(activeChip,onClick,label)=>(
+    <button onClick={onClick} style={{padding:'5px 12px',borderRadius:20,fontSize:12,fontWeight:activeChip?600:500,cursor:'pointer',
+      background:activeChip?ACC.amberSoft:V('surface'),color:activeChip?ACC.amber:V('dim'),
+      border:`1px solid ${activeChip?ACC.amber+'55':V('line')}`}}>{label}</button>
+  );
+
+  return(
+    <div className="market-account-shell us-market">
+      <div className="market-account-hero">
+        <div>
+          <div className="cnopt-kicker">US OPTIONS · SCREENER &amp; AI WHEEL</div>
+          <h2>美股期权链与 AI 策略建议</h2>
+          <p>对齐富途「高 IV 期权 / LEAPS」筛选字段，结合你的历史参与标的、当前持股 Wheel 净成本与 SGOV 保证金生成实时策略建议。</p>
+        </div>
+        <div className="market-account-hero-side">
+          <div className="market-account-hero-badges">
+            <span>持股 {portfolioCtx.heldList.length} 只</span>
+            <span>历史标的 {portfolioCtx.historyTickers.length} 只</span>
+            <span>OptionCharts 延迟链</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="market-account-nav" style={{marginBottom:14}}>
+        <div className="market-account-tabs">
+          {[
+            ['screener','高 IV 筛查（富途同款）',filteredRows.length||null],
+            ['chain','单标的期权链',null],
+            ['ai','AI Wheel 策略建议',null],
+          ].map(([k,l,c])=>(
+            <button key={k} className={subTab===k?'active':''} onClick={()=>setSubTab(k)}>
+              <span>{l}</span>{c!=null&&<b>{c}</b>}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {subTab==='screener'&&(
+        <div>
+          <div className="glass-card" style={{padding:'14px 18px',marginBottom:12}}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10,marginBottom:10}}>
+              <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
+                <span style={{fontSize:11,color:V('faint'),fontFamily:'IBM Plex Mono,monospace'}}>预设模板：</span>
+                {chipBtn(preset==='put',()=>applyPreset('put'),'🛡 保守卖 Put（富途同款）')}
+                {chipBtn(preset==='cc',()=>applyPreset('cc'),'📈 备兑卖 Call（持仓增强）')}
+                {chipBtn(preset==='leaps',()=>applyPreset('leaps'),'🚀 LEAPS 看涨（SPY/QQQ/SMH）')}
+              </div>
+              <div style={{display:'flex',gap:8,alignItems:'center'}}>
+                <button className="btn btn-ghost" onClick={()=>setFiltersOpen(v=>!v)} style={{fontSize:12}}>{filtersOpen?'收起条件':'展开条件'}</button>
+                <button className="btn" onClick={runScreener} disabled={scanLoading}
+                  style={{background:scanLoading?V('line'):ACC.amber,color:scanLoading?V('dim'):'#090d16',fontWeight:700,padding:'7px 16px'}}>
+                  {scanLoading?'扫描中…':'🔍 开始扫描'}
+                </button>
+              </div>
+            </div>
+
+            <div style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center',marginBottom:filtersOpen?12:0}}>
+              <span style={{fontSize:11,color:V('faint'),marginRight:4}}>标的池 ({selectedTickers.length})：</span>
+              {portfolioCtx.corePool.map(t=>{
+                const activeT=selectedTickers.includes(t);
+                const held=portfolioCtx.heldMap.get(t);
+                const hist=portfolioCtx.statsMap.get(t);
+                return(
+                  <button key={t} onClick={()=>toggleTicker(t)} style={{
+                    padding:'3px 10px',borderRadius:14,fontSize:11,fontFamily:'IBM Plex Mono,monospace',cursor:'pointer',
+                    background:activeT?ACC.tealBg:V('surface'),color:activeT?ACC.teal:V('dim'),
+                    border:`1px solid ${activeT?ACC.teal+'55':V('line')}`,
+                  }}>
+                    {t}{held?` · ${held.shares}股`:(hist?.closedCount?` · ${hist.closedCount}笔`:'')}
+                  </button>
+                );
+              })}
+              <div style={{display:'inline-flex',gap:4,marginLeft:4}}>
+                <input value={customTicker} onChange={e=>setCustomTicker(e.target.value)} onKeyDown={e=>e.key==='Enter'&&addCustomTicker()}
+                  placeholder="＋ 代码如 NVDA" style={{width:105,padding:'3px 8px',fontSize:11,borderRadius:6,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink')}}/>
+                <button className="btn btn-ghost" onClick={addCustomTicker} style={{fontSize:11,padding:'3px 8px'}}>添加</button>
+              </div>
+            </div>
+
+            {filtersOpen&&(
+              <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(135px,1fr))',gap:8,paddingTop:10,borderTop:`1px solid ${V('line')}`}}>
+                <div>
+                  <label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>方向</label>
+                  <select value={optType} onChange={e=>setOptType(e.target.value)} style={{width:'100%',padding:'6px 8px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}>
+                    <option value="P">看跌 Put（卖Put）</option>
+                    <option value="C">看涨 Call（备兑/LEAPS）</option>
+                  </select>
+                </div>
+                <div><label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>距到期日（天）</label>
+                  <div style={{display:'flex',gap:4}}><input value={minDte} onChange={e=>setMinDte(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/><input value={maxDte} onChange={e=>setMaxDte(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/></div>
+                </div>
+                <div><label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>|Delta| 范围</label>
+                  <div style={{display:'flex',gap:4}}><input value={minAbsDelta} onChange={e=>setMinAbsDelta(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/><input value={maxAbsDelta} onChange={e=>setMaxAbsDelta(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/></div>
+                </div>
+                <div><label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>买价 / 卖价 ≥</label>
+                  <div style={{display:'flex',gap:4}}><input value={minBid} onChange={e=>setMinBid(e.target.value)} placeholder="Bid" style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/><input value={minAsk} onChange={e=>setMinAsk(e.target.value)} placeholder="Ask" style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/></div>
+                </div>
+                <div><label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>正股 IV ≥ (%) / 成交量 ≥</label>
+                  <div style={{display:'flex',gap:4}}><input value={minStockIv} onChange={e=>setMinStockIv(e.target.value)} placeholder="IV30" style={{width:'55%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/><input value={minVol} onChange={e=>setMinVol(e.target.value)} placeholder="Vol" style={{width:'45%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/></div>
+                </div>
+                <div><label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>合约 IV (%)</label>
+                  <div style={{display:'flex',gap:4}}><input value={minOptIv} onChange={e=>setMinOptIv(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/><input value={maxOptIv} onChange={e=>setMaxOptIv(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/></div>
+                </div>
+                <div><label style={{fontSize:10,color:V('faint'),display:'block',marginBottom:3}}>潜在年化 (%)</label>
+                  <div style={{display:'flex',gap:4}}><input value={minAnnual} onChange={e=>setMinAnnual(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/><input value={maxAnnual} onChange={e=>setMaxAnnual(e.target.value)} style={{width:'50%',padding:'6px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}/></div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {(scanStatus||scanErrors.length>0)&&(
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:8,marginBottom:10,fontSize:12,color:V('dim')}}>
+              <span>{scanStatus} · 符合当前条件 <strong style={{color:ACC.amber}}>{filteredRows.length}</strong> 条</span>
+              {scanErrors.length>0&&<span style={{color:ACC.loss,fontSize:11}}>部分失败：{scanErrors.join('；')}</span>}
+            </div>
+          )}
+
+          {filteredRows.length>0?(
+            <div className="glass-card" style={{padding:'10px 14px',overflowX:'auto'}}>
+              <table style={{width:'100%',borderCollapse:'collapse',minWidth:920,fontSize:12,fontFamily:'IBM Plex Mono,monospace'}}>
+                <thead>
+                  <tr style={{borderBottom:`1px solid ${V('line')}`,textAlign:'left'}}>
+                    <th style={{padding:'8px 6px'}}>合约名称</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('DTE','dte')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('买价','bid')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('卖价','ask')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('中间价','mid')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('最新价','last')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('卖出潜在年化','annualPct')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('Delta','absDelta')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('合约IV','iv')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('正股IV','stockIV')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('正股/安全垫','cushionPct')}</th>
+                    <th style={{padding:'8px 6px'}}>{thBtn('成交量/OI','vol')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredRows.slice(0,120).map(r=>{
+                    const held=portfolioCtx.heldMap.get(r.ticker);
+                    const safeCc=r.type==='C'&&held&&r.strike>=(held.wheelNetCost||held.cashCost||0);
+                    return(
+                      <tr key={r.occ} onClick={()=>{setSubTab('chain');setChainSide(r.type);loadSingleChain(r.ticker,preset==='leaps'?'leaps':'wheel');}}
+                        style={{borderBottom:`1px solid ${V('line')}66`,cursor:'pointer'}}
+                        title="点击查看该标的完整期权链">
+                        <td style={{padding:'9px 6px',fontWeight:600,color:V('ink')}}>
+                          <div>{r.name}</div>
+                          <div style={{fontSize:10,color:V('faint'),marginTop:2}}>
+                            {held?`持股 ${held.shares} · 净成本 $${fmt(held.wheelNetCost,2)}`:'历史标的'}
+                            {safeCc&&<span style={{marginLeft:6,color:ACC.profit}}>✓ 高于净成本</span>}
+                          </div>
+                        </td>
+                        <td style={{padding:'9px 6px',color:V('dim')}}>{r.dte}天<div style={{fontSize:10,color:V('faint')}}>{r.expiry}</div></td>
+                        <td style={{padding:'9px 6px'}}>{fmt(r.bid,2)}</td>
+                        <td style={{padding:'9px 6px'}}>{fmt(r.ask,2)}</td>
+                        <td style={{padding:'9px 6px',color:ACC.teal,fontWeight:600}}>{fmt(r.mid,2)}</td>
+                        <td style={{padding:'9px 6px',color:V('dim')}}>{r.last>0?fmt(r.last,2):'—'}</td>
+                        <td style={{padding:'9px 6px',color:(r.annualPct||0)>=12?ACC.profit:ACC.amber,fontWeight:700}}>
+                          {r.annualPct!=null?`+${r.annualPct.toFixed(2)}%`:'—'}
+                          {r.annualBidPct!=null&&<div style={{fontSize:10,color:V('faint'),fontWeight:400}}>Bid +{r.annualBidPct.toFixed(1)}%</div>}
+                        </td>
+                        <td style={{padding:'9px 6px'}}>{r.delta!=null?r.delta.toFixed(4):'—'}<div style={{fontSize:10,color:V('faint')}}>{r.profitProb!=null?`胜率 ${r.profitProb.toFixed(1)}%`:''}</div></td>
+                        <td style={{padding:'9px 6px'}}>{r.iv!=null?`${r.iv.toFixed(1)}%`:'—'}</td>
+                        <td style={{padding:'9px 6px'}}>{r.stockIV!=null?`${r.stockIV.toFixed(1)}%`:'—'}</td>
+                        <td style={{padding:'9px 6px'}}>
+                          <div>{r.stockPrice!=null?`$${fmt(r.stockPrice,2)}`:'—'}</div>
+                          <div style={{fontSize:10,color:(r.cushionPct||0)>=15?ACC.profit:V('faint')}}>{r.cushionPct!=null?`安全垫 ${r.cushionPct.toFixed(1)}%`:''}</div>
+                        </td>
+                        <td style={{padding:'9px 6px',color:V('dim')}}>{r.vol} / {r.oi}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ):!scanLoading&&(
+            <div className="glass-card" style={{textAlign:'center',padding:'48px 20px',color:V('faint')}}>
+              <div style={{fontSize:28,marginBottom:8}}>🎯</div>
+              <div style={{fontSize:14,color:V('dim'),marginBottom:6}}>{scanRows.length?'当前筛选条件下暂无匹配合约，可放宽 Bid / IV / 年化范围':'点击右上角「开始扫描」，拉取你参与过的美股期权链'}</div>
+              <div style={{fontSize:11}}>已预置你在富途常用的「高 IV 卖 Put（25-45天 / Delta -0.15~-0.01 / 年化 8-40%）」「备兑卖 Call」「LEAPS」三套模板</div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab==='chain'&&(
+        <div>
+          <div className="glass-card" style={{padding:'14px 18px',marginBottom:12}}>
+            <div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'center',justifyContent:'space-between',marginBottom:10}}>
+              <div style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
+                {portfolioCtx.corePool.map(t=>{
+                  const held=portfolioCtx.heldMap.get(t);
+                  return chipBtn(chainTicker===t,()=>loadSingleChain(t,chainMode),`${t}${held?` (${held.shares}股)`:''}`);
+                })}
+              </div>
+              <div style={{display:'flex',gap:6,alignItems:'center'}}>
+                <input value={chainTicker} onChange={e=>setChainTicker(e.target.value.toUpperCase())} onKeyDown={e=>e.key==='Enter'&&loadSingleChain(chainTicker,chainMode)}
+                  style={{width:86,padding:'5px 8px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12,fontFamily:'IBM Plex Mono,monospace'}}/>
+                <select value={chainMode} onChange={e=>{setChainMode(e.target.value);loadSingleChain(chainTicker,e.target.value);}}
+                  style={{padding:'5px 8px',borderRadius:8,border:`1px solid ${V('line')}`,background:V('surface'),color:V('ink'),fontSize:12}}>
+                  <option value="wheel">近月 / Wheel</option>
+                  <option value="leaps">LEAPS 远期</option>
+                </select>
+                <button className="btn btn-primary" onClick={()=>loadSingleChain(chainTicker,chainMode)} disabled={chainLoading} style={{fontSize:12}}>
+                  {chainLoading?'拉取中…':'查询期权链'}
+                </button>
+              </div>
+            </div>
+
+            {chainData?.chain&&(
+              <div style={{display:'flex',flexWrap:'wrap',gap:16,paddingTop:10,borderTop:`1px solid ${V('line')}`,fontSize:12,alignItems:'center'}}>
+                <span>正股现价：<strong style={{color:ACC.teal,fontFamily:'IBM Plex Mono,monospace'}}>${fmt(chainData.chain.stockPrice,2)}</strong></span>
+                <span>正股 IV30：<strong style={{color:ACC.amber,fontFamily:'IBM Plex Mono,monospace'}}>{chainData.chain.stockIV!=null?`${chainData.chain.stockIV.toFixed(1)}%`:'—'}</strong></span>
+                {chainData.chain.ivRank!=null&&<span>1年 IV Rank：<strong style={{color:chainData.chain.ivRank>=50?ACC.profit:V('dim'),fontFamily:'IBM Plex Mono,monospace'}}>{chainData.chain.ivRank}%</strong></span>}
+                {portfolioCtx.heldMap.get(chainTicker)&&(()=>{
+                  const h=portfolioCtx.heldMap.get(chainTicker);
+                  return <span style={{color:ACC.profit}}>当前持股 {h.shares} 股 · 均价 ${fmt(h.cashCost,2)} · Wheel 净成本 ${fmt(h.wheelNetCost,2)} · 可卖 Call {h.availCallQty}/{h.maxCallQty} 张</span>;
+                })()}
+                <span style={{marginLeft:'auto',fontSize:11,color:V('faint')}}>数据源：{chainData.chain.source}</span>
+              </div>
+            )}
+          </div>
+
+          {chainError&&<div style={{padding:'10px 14px',borderRadius:10,background:ACC.loss+'15',color:ACC.loss,fontSize:12,marginBottom:12}}>{chainError}</div>}
+
+          {chainData&&(
+            <div className="glass-card" style={{padding:'12px 16px'}}>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:8,marginBottom:12}}>
+                <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
+                  {chainData.expiries.map(exp=>{
+                    const dte=chainData.rows.find(x=>x.expiry===exp)?.dte;
+                    return chipBtn(chainExp===exp,()=>setChainExp(exp),`${exp} (${dte}d)`);
+                  })}
+                </div>
+                <div style={{display:'flex',gap:6}}>
+                  {chipBtn(chainSide==='P',()=>setChainSide('P'),'看跌 Put（卖Put）')}
+                  {chipBtn(chainSide==='C',()=>setChainSide('C'),'看涨 Call（备兑/LEAPS）')}
+                </div>
+              </div>
+
+              <div style={{overflowX:'auto'}}>
+                <table style={{width:'100%',borderCollapse:'collapse',minWidth:820,fontSize:12,fontFamily:'IBM Plex Mono,monospace'}}>
+                  <thead>
+                    <tr style={{borderBottom:`1px solid ${V('line')}`,textAlign:'left',color:V('faint'),fontSize:11}}>
+                      <th style={{padding:'7px 6px'}}>行权价</th>
+                      <th style={{padding:'7px 6px'}}>买价</th>
+                      <th style={{padding:'7px 6px'}}>卖价</th>
+                      <th style={{padding:'7px 6px'}}>中间价</th>
+                      <th style={{padding:'7px 6px'}}>最新价</th>
+                      <th style={{padding:'7px 6px'}}>卖出潜在年化</th>
+                      <th style={{padding:'7px 6px'}}>Delta</th>
+                      <th style={{padding:'7px 6px'}}>合约 IV</th>
+                      <th style={{padding:'7px 6px'}}>安全垫</th>
+                      <th style={{padding:'7px 6px'}}>成交量 / OI</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {chainData.rows.filter(r=>r.expiry===chainExp&&r.type===chainSide).sort((a,b)=>a.strike-b.strike).map(r=>{
+                      const held=portfolioCtx.heldMap.get(chainTicker);
+                      const inPutZone=r.type==='P'&&r.absDelta!=null&&r.absDelta>=0.01&&r.absDelta<=0.15;
+                      const safeCc=r.type==='C'&&held&&r.strike>=(held.wheelNetCost||held.cashCost||0);
+                      return(
+                        <tr key={r.occ} style={{borderBottom:`1px solid ${V('line')}55`,background:(inPutZone||safeCc)?`${ACC.teal}10`:'transparent'}}>
+                          <td style={{padding:'8px 6px',fontWeight:700,color:V('ink')}}>
+                            ${fmt(r.strike,2)}
+                            {inPutZone&&<span style={{marginLeft:6,fontSize:10,color:ACC.teal}}>卖Put区</span>}
+                            {safeCc&&<span style={{marginLeft:6,fontSize:10,color:ACC.profit}}>≥净成本</span>}
+                          </td>
+                          <td style={{padding:'8px 6px'}}>{fmt(r.bid,2)}</td>
+                          <td style={{padding:'8px 6px'}}>{fmt(r.ask,2)}</td>
+                          <td style={{padding:'8px 6px',color:ACC.teal,fontWeight:600}}>{fmt(r.mid,2)}</td>
+                          <td style={{padding:'8px 6px',color:V('dim')}}>{r.last>0?fmt(r.last,2):'—'}</td>
+                          <td style={{padding:'8px 6px',color:(r.annualPct||0)>=10?ACC.profit:ACC.amber,fontWeight:600}}>{r.annualPct!=null?`+${r.annualPct.toFixed(2)}%`:'—'}</td>
+                          <td style={{padding:'8px 6px'}}>{r.delta!=null?r.delta.toFixed(4):'—'}</td>
+                          <td style={{padding:'8px 6px'}}>{r.iv!=null?`${r.iv.toFixed(1)}%`:'—'}</td>
+                          <td style={{padding:'8px 6px',color:(r.cushionPct||0)>=15?ACC.profit:V('dim')}}>{r.cushionPct!=null?`${r.cushionPct.toFixed(1)}%`:'—'}</td>
+                          <td style={{padding:'8px 6px',color:V('dim')}}>{r.vol} / {r.oi}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab==='ai'&&(
+        <div style={{display:'flex',flexDirection:'column',gap:14}}>
+          <div className="glass-card" style={{padding:'14px 18px',display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10}}>
+            <div>
+              <div style={{fontWeight:700,fontSize:14,color:ACC.teal}}>🤖 基于你账户实盘数据的 AI Wheel 建议</div>
+              <div style={{fontSize:12,color:V('dim'),marginTop:3}}>
+                当前 SGOV 底仓：{aiReport.sgovSharesNow} 股（${fmt(aiReport.sgovValueNow,0)}） · 在途卖 Put 名义接货敞口：${fmt(aiReport.totalActiveMargin,0)}
+                {aiUpdatedAt&&` · 最近分析 ${aiUpdatedAt}`}
+              </div>
+            </div>
+            <button className="btn" onClick={runAiAdvisor} disabled={aiLoading}
+              style={{background:aiLoading?V('line'):ACC.teal,color:aiLoading?V('dim'):'#090d16',fontWeight:700,padding:'8px 16px'}}>
+              {aiLoading?'正在拉取实时链并分析…':'⚡ 一键生成实时 AI 建议'}
+            </button>
+          </div>
+
+          {Object.keys(aiChains).length>0&&(
+            <>
+              <div className="glass-card" style={{padding:'16px 18px'}}>
+                <div style={{fontWeight:700,fontSize:14,color:ACC.amber,marginBottom:10}}>1. 接货正股备兑卖 Call 建议（按 Wheel 净成本校准）</div>
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(280px,1fr))',gap:12}}>
+                  {aiReport.ccAdvice.map(({stock,spot,iv30,costRef,best,hasSafeAboveCost,deepUnderwater})=>{
+                    const maxNet=stock.availCallQty>0?stock.availCallQty:stock.maxCallQty;
+                    return(
+                      <div key={stock.ticker} style={{padding:'12px 14px',borderRadius:12,border:`1px solid ${V('line')}`,background:V('surface')}}>
+                        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6}}>
+                          <strong style={{fontSize:15,fontFamily:'IBM Plex Mono,monospace',color:V('ink')}}>{stock.ticker} · {stock.shares} 股</strong>
+                          <span style={{fontSize:11,color:stock.availCallQty>0?ACC.profit:ACC.amber}}>
+                            {stock.availCallQty>0?`可新开 ${stock.availCallQty} 张 Call`:`已覆盖 ${stock.openCallQty}/${stock.maxCallQty} 张`}
+                          </span>
+                        </div>
+                        <div style={{fontSize:12,color:V('dim'),lineHeight:1.6}}>
+                          <div>现价 <strong>${fmt(spot,2)}</strong> · Wheel 净成本 <strong>${fmt(costRef,2)}</strong>{iv30!=null?` · IV30 ${iv30.toFixed(1)}%`:''}</div>
+                          {best?(
+                            <div style={{marginTop:6,padding:'8px 10px',borderRadius:8,background:`${ACC.teal}12`,color:V('ink')}}>
+                              <div>建议：<strong style={{color:ACC.teal}}>{best.name}</strong>（{best.dte}天 · Delta {best.delta?.toFixed(3)}）</div>
+                              <div>参考权利金 Mid <strong>${fmt(best.mid,2)}</strong> · 年化 <strong style={{color:ACC.profit}}>+{best.annualPct?.toFixed(1)}%</strong> · 可收约 ${fmt(best.mid*100*Math.max(1,maxNet),0)}</div>
+                              <div style={{fontSize:11,color:hasSafeAboveCost?ACC.profit:ACC.amber,marginTop:3}}>
+                                {hasSafeAboveCost
+                                  ?`✓ 行权价 $${fmt(best.strike,2)} 高于 Wheel 净成本，被行权仍锁定利润。`
+                                  :deepUnderwater
+                                    ?'⚠ 现价明显低于净成本，若不想低位卖飞，建议仅轻仓做低 Delta（≤0.12）或等反弹再开 Call。'
+                                    :'⚠ 高于净成本的合约权利金较薄，当前为折中防卖飞档位。'}
+                              </div>
+                            </div>
+                          ):<div style={{marginTop:6,color:V('faint')}}>暂无匹配 14~45 天合适 Call 合约</div>}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="glass-card" style={{padding:'16px 18px'}}>
+                <div style={{fontWeight:700,fontSize:14,color:ACC.profit,marginBottom:4}}>2. 实时高性价比卖 Put 推荐（对齐富途 21-49天 · Delta -0.16~-0.04）</div>
+                {aiReport.sgovSharesNow===0&&(
+                  <div style={{fontSize:12,color:ACC.amber,marginBottom:10}}>⚠ 提示：当前 SGOV 底仓为 0 股，卖出 Put 需确认账户可用现金或券商保证金冗余，避免极端波动追加保证金。</div>
+                )}
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(290px,1fr))',gap:12}}>
+                  {aiReport.topPuts.map(p=>(
+                    <div key={p.occ} style={{padding:'12px 14px',borderRadius:12,border:`1px solid ${V('line')}`,background:V('surface')}}>
+                      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6}}>
+                        <strong style={{fontFamily:'IBM Plex Mono,monospace',fontSize:14,color:V('ink')}}>{p.name}</strong>
+                        <span style={{fontSize:12,fontWeight:700,color:ACC.profit}}>+{p.annualPct?.toFixed(1)}% 年化</span>
+                      </div>
+                      <div style={{fontSize:12,color:V('dim'),lineHeight:1.65}}>
+                        <div>DTE {p.dte} 天 · Delta {p.delta?.toFixed(3)} · 盈利概率 {p.profitProb?.toFixed(1)}%</div>
+                        <div>Mid <strong>${fmt(p.mid,2)}</strong>（Bid {fmt(p.bid,2)} / Ask {fmt(p.ask,2)}）· 合约 IV {p.iv?.toFixed(1)}%</div>
+                        <div>安全垫 <strong style={{color:ACC.teal}}>{p.cushionPct?.toFixed(1)}%</strong> · 单张保证金 ${fmt(p.marginPerContract,0)}</div>
+                        {p.hist&&<div style={{fontSize:11,color:V('faint')}}>你的历史战绩：{p.hist.closedCount} 笔 · 胜率 {p.winRate?.toFixed(0)}% · 累计 {fmtM(p.hist.realizedPnl)}</div>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          <div className="glass-card" style={{padding:'16px 18px'}}>
+            <div style={{fontWeight:700,fontSize:14,color:V('ink'),marginBottom:10}}>3. 你过去参与过的美股期权标的战绩汇总（{portfolioCtx.historyTickers.length} 只）</div>
+            <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(175px,1fr))',gap:8}}>
+              {[...portfolioCtx.statsMap.values()].filter(x=>x.closedCount>0||portfolioCtx.heldMap.has(x.ticker)).sort((a,b)=>b.closedCount-a.closedCount).map(x=>{
+                const wr=x.closedCount>0?(x.wins/x.closedCount*100):null;
+                const held=portfolioCtx.heldMap.get(x.ticker);
+                return(
+                  <div key={x.ticker} onClick={()=>{setSubTab('chain');loadSingleChain(x.ticker,'wheel');}}
+                    style={{padding:'10px 12px',borderRadius:10,border:`1px solid ${V('line')}`,background:V('surface'),cursor:'pointer'}}>
+                    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                      <strong style={{fontFamily:'IBM Plex Mono,monospace',color:V('ink')}}>{x.ticker}</strong>
+                      <span style={{fontSize:11,color:x.realizedPnl>=0?ACC.profit:ACC.loss}}>{fmtM(x.realizedPnl)}</span>
+                    </div>
+                    <div style={{fontSize:11,color:V('faint'),marginTop:4}}>
+                      已平仓 {x.closedCount} 笔{wr!=null?` · 胜率 ${wr.toFixed(0)}%`:''}{held?` · 持股${held.shares}`:''}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -6244,6 +7003,10 @@ function App(){
           </button>
           <div className="sidebar-sep"/>
           <div className="sidebar-section">工具</div>
+          <button className={`tab-btn${tab==='usoptions'?' active':''}`} onClick={()=>selectTab('usoptions')}>
+            <span className="tab-anchor-icon" aria-hidden="true">🎯</span>
+            <span className="tab-label tab-label-full">美股期权链</span><span className="tab-label tab-label-short">期权链</span>
+          </button>
           <button className={`tab-btn${tab==='qqq'?' active':''}`} onClick={()=>selectTab('qqq')}>
             <span className="tab-anchor-icon qqq-tab-icon" aria-hidden="true">◈</span>
             <span className="tab-label tab-label-full">QQQ 策略</span><span className="tab-label tab-label-short">QQQ</span>
@@ -6430,6 +7193,12 @@ function App(){
           {visitedTabs.has('anchor')&&(
             <div style={{display:tab==='anchor'?'block':'none'}}>
               <AnchorPanel active={tab==='anchor'} anchor={anchor} onChange={mutateAnchor} showToast={showToast} onConfirmAction={openConfirm}/>
+            </div>
+          )}
+
+          {visitedTabs.has('usoptions')&&(
+            <div style={{display:tab==='usoptions'?'block':'none'}}>
+              <UsOptionsPanel active={tab==='usoptions'} positions={positions} stocks={stocks} closed={closed} commPerSide={commPerSide} sgov={sgov}/>
             </div>
           )}
 

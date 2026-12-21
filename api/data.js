@@ -894,7 +894,8 @@ async function fetchNasdaqOptionChainAsCboe(ticker) {
   };
 }
 
-async function fetchOptionChartsOptionChain(ticker) {
+async function fetchOptionChartsOptionChain(ticker, opts = {}) {
+  const mode = opts?.mode === 'leaps' ? 'leaps' : 'wheel';
   const upperTicker = String(ticker || '').trim().toUpperCase();
   const baseHeaders = {
     'User-Agent': BROWSER_USER_AGENT,
@@ -936,8 +937,23 @@ async function fetchOptionChartsOptionChain(ticker) {
   const iv30Low = finiteNumber(rangeMatch?.[1]);
   const iv30High = finiteNumber(rangeMatch?.[2]);
 
-  // 并行拉取最近 8 个到期日（覆盖近月周度 + 月度 + 季月合约，总耗时约 200-400ms）
-  const selectedExps = expTokens.slice(0, 8);
+  // 按模式筛选到期日：wheel 模式覆盖近周 + 15-65 天主力卖方窗口 + 66-150 天季月；leaps 模式覆盖 270-600 天远期。
+  const nowMs = Date.now();
+  const tokenized = expTokens.map((token) => ({
+    token,
+    dte: Math.round((Date.parse(`${token.slice(0, 10)}T16:00:00Z`) - nowMs) / 86400000),
+  }));
+  let selectedExps = [];
+  if (mode === 'leaps') {
+    selectedExps = tokenized.filter((item) => item.dte >= 270 && item.dte <= 600).slice(0, 8).map((item) => item.token);
+    if (!selectedExps.length) selectedExps = expTokens.slice(-4);
+  } else {
+    const near = tokenized.filter((item) => item.dte >= 0 && item.dte <= 14).slice(0, 3);
+    const wheel = tokenized.filter((item) => item.dte >= 15 && item.dte <= 65).slice(0, 6);
+    const mid = tokenized.filter((item) => item.dte >= 66 && item.dte <= 150).slice(0, 2);
+    selectedExps = [...new Set([...near, ...wheel, ...mid].map((item) => item.token))].slice(0, 10);
+    if (!selectedExps.length) selectedExps = expTokens.slice(0, 8);
+  }
   const pageResults = await Promise.allSettled(selectedExps.map((expToken) => fetchText(
     `https://optioncharts.io/async/option_chain?ticker=${encodeURIComponent(upperTicker)}&expiration_dates=${encodeURIComponent(expToken)}&view=list&columns=last%2Cbid%2Cask%2Cvolume%2Coi%2Civ%2Cdelta`,
     { headers: baseHeaders, timeoutMs: 4500, attempts: 1 },
@@ -3044,6 +3060,8 @@ module.exports = async function handler(req, res) {
     if (!isValidTicker(ticker)) {
       return res.status(400).json({ error: '无效标的代码' });
     }
+    const reqParsedUrl = new URL(reqUrl, 'http://localhost');
+    const mode = reqParsedUrl.searchParams.get('mode') === 'leaps' ? 'leaps' : 'wheel';
     let cboeError = null;
     try {
       const data = await fetchJson(
@@ -3073,7 +3091,7 @@ module.exports = async function handler(req, res) {
     }
     try {
       const fallbackPayload = await Promise.any([
-        fetchOptionChartsOptionChain(ticker),
+        fetchOptionChartsOptionChain(ticker, { mode }),
         fetchNasdaqOptionChainAsCboe(ticker),
       ]);
       res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
