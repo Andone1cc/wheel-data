@@ -241,10 +241,70 @@ export function detectRejectionWicks(candles, lookback = 24) {
 }
 
 /**
+ * 识别严格高低交替的市场结构转折点（HH / HL / LH / LL），用于绘制结构折线段与高低点抬高/降低标注
+ */
+export function detectMarketStructure(candles, tfKey = '1h') {
+  if (!Array.isArray(candles) || candles.length < 25) return [];
+  const radius = tfKey === '4h' ? 3 : 4;
+  const raw = detectSwings(candles, radius, radius);
+  const combined = [
+    ...raw.highs.map((h) => ({ ...h, type: 'H' })),
+    ...raw.lows.map((l) => ({ ...l, type: 'L' })),
+  ].sort((a, b) => a.index - b.index || (a.type === 'H' ? -1 : 1));
+
+  if (!combined.length) return [];
+
+  // 自适应最小波动幅度（基于近期 K 线平均振幅），同时兼容 BTC/ETH/HYPE 与低波黄金白银
+  const sample = candles.slice(-120);
+  const avgRangePct = sample.reduce((s, c) => s + (c.close > 0 ? (c.high - c.low) / c.close : 0), 0) / Math.max(1, sample.length);
+  const minSwingPct = Math.max(0.0022, avgRangePct * 1.45);
+
+  const zigzag = [];
+  for (const pt of combined) {
+    if (!zigzag.length) {
+      zigzag.push(pt);
+      continue;
+    }
+    const last = zigzag[zigzag.length - 1];
+    if (pt.type === last.type) {
+      if (pt.type === 'H' && pt.price > last.price) zigzag[zigzag.length - 1] = pt;
+      if (pt.type === 'L' && pt.price < last.price) zigzag[zigzag.length - 1] = pt;
+      continue;
+    }
+    const movePct = last.price > 0 ? Math.abs(pt.price - last.price) / last.price : 0;
+    if (movePct < minSwingPct) continue;
+    if (pt.index - last.index < 3) continue;
+    zigzag.push(pt);
+  }
+
+  let prevHigh = null;
+  let prevLow = null;
+  return zigzag.map((pt) => {
+    let tag = pt.type;
+    let bullBias = null;
+    if (pt.type === 'H') {
+      if (prevHigh) {
+        tag = pt.price > prevHigh.price ? 'HH' : 'LH';
+        bullBias = tag === 'HH';
+      }
+      prevHigh = pt;
+    } else {
+      if (prevLow) {
+        tag = pt.price > prevLow.price ? 'HL' : 'LL';
+        bullBias = tag === 'HL';
+      }
+      prevLow = pt;
+    }
+    return { ...pt, tag, bullBias };
+  });
+}
+
+/**
  * 15m 双底（二测前低不破 + 上 21 均线）/ 双顶（二测前高不过 + 破 21 均线）识别
+ * 同时输出用于主图绘制 W 底 / M 顶 折线线段与颈线的精确顶点坐标
  */
 export function detect15mPattern(candles, ema21Series, oscSeries) {
-  const empty = { doubleBottom: null, doubleTop: null, bullDivergence: false, bearDivergence: false };
+  const empty = { doubleBottom: null, doubleTop: null, bullDivergence: false, bearDivergence: false, visualPatterns: [] };
   if (!Array.isArray(candles) || candles.length < 40) return empty;
   const swings = detectSwings(candles, 2, 2);
   const oscByTime = new Map((oscSeries || []).map((o) => [o.time, o.value]));
@@ -252,7 +312,37 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
   const lastEma21 = ema21Series?.length ? ema21Series[ema21Series.length - 1].value : null;
   const recentStart = candles.length - 64;
 
-  // 双底：最近 64 根 15m K 线内的两个低点，二测在最近 22 根内，二测不明显破前低且中间有反弹颈线
+  const findLeftAnchor = (pivotIdx, isBottom) => {
+    const from = Math.max(0, pivotIdx - 12);
+    if (from >= pivotIdx) return null;
+    let bestIdx = from;
+    for (let k = from; k < pivotIdx; k++) {
+      if (isBottom ? candles[k].high > candles[bestIdx].high : candles[k].low < candles[bestIdx].low) {
+        bestIdx = k;
+      }
+    }
+    const c = candles[bestIdx];
+    const price = isBottom ? c.high : c.low;
+    const pivotPrice = isBottom ? candles[pivotIdx].low : candles[pivotIdx].high;
+    if (Math.abs(price - pivotPrice) / Math.max(1e-9, pivotPrice) < 0.0025) return null;
+    return { index: bestIdx, time: c.time, price };
+  };
+
+  const findMidExtreme = (startIdx, endIdx, findHigh) => {
+    let bestIdx = startIdx + 1;
+    let bestVal = findHigh ? -Infinity : Infinity;
+    for (let k = startIdx + 1; k < endIdx; k++) {
+      const v = findHigh ? candles[k].high : candles[k].low;
+      if (findHigh ? v > bestVal : v < bestVal) {
+        bestVal = v;
+        bestIdx = k;
+      }
+    }
+    if (!Number.isFinite(bestVal) || !candles[bestIdx]) return null;
+    return { index: bestIdx, time: candles[bestIdx].time, price: bestVal };
+  };
+
+  // 1) 当前活跃双底（最近 64 根 15m 内，二测在最近 24 根内，未跌穿）
   let doubleBottom = null;
   let bullDivergence = false;
   const lows = swings.lows.filter((l) => l.index >= recentStart);
@@ -264,23 +354,25 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
       const gap = l2.index - l1.index;
       if (gap < 4 || gap > 44) continue;
       const diffPct = (l2.price - l1.price) / l1.price;
-      if (diffPct < -0.004 || diffPct > 0.014) continue; // 二测低点不破（允许0.4%插针假破或抬高底1.4%内）
-      let midHigh = -Infinity;
-      for (let k = l1.index + 1; k < l2.index; k++) {
-        if (candles[k].high > midHigh) midHigh = candles[k].high;
-      }
-      const bouncePct = (midHigh - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
+      if (diffPct < -0.004 || diffPct > 0.014) continue;
+      const peak = findMidExtreme(l1.index, l2.index, true);
+      if (!peak) continue;
+      const bouncePct = (peak.price - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
       if (bouncePct < 0.004) continue;
-      // 确保现价还在双底上方未跌穿
       if (latest.close < Math.min(l1.price, l2.price) * 0.998) continue;
       const aboveEma21 = lastEma21 != null && latest.close >= lastEma21;
       const o1 = oscByTime.get(l1.time);
       const o2 = oscByTime.get(l2.time);
       if (o1 != null && o2 != null && o2 > o1 + 4) bullDivergence = true;
       doubleBottom = {
+        type: 'DOUBLE_BOTTOM',
+        active: true,
         l1,
+        peak,
         l2,
-        neckline: midHigh,
+        leftAnchor: findLeftAnchor(l1.index, true),
+        endPoint: { index: candles.length - 1, time: latest.time, price: Math.max(latest.close, l2.price) },
+        neckline: peak.price,
         aboveEma21,
         higherSecondLow: l2.price >= l1.price,
         bullDivergence,
@@ -290,7 +382,7 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     if (doubleBottom) break;
   }
 
-  // 双顶：镜像逻辑
+  // 2) 当前活跃双顶（镜像逻辑）
   let doubleTop = null;
   let bearDivergence = false;
   const highs = swings.highs.filter((h) => h.index >= recentStart);
@@ -303,11 +395,9 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
       if (gap < 4 || gap > 44) continue;
       const diffPct = (h2.price - h1.price) / h1.price;
       if (diffPct > 0.004 || diffPct < -0.014) continue;
-      let midLow = Infinity;
-      for (let k = h1.index + 1; k < h2.index; k++) {
-        if (candles[k].low < midLow) midLow = candles[k].low;
-      }
-      const dropPct = (Math.max(h1.price, h2.price) - midLow) / Math.max(h1.price, h2.price);
+      const trough = findMidExtreme(h1.index, h2.index, false);
+      if (!trough) continue;
+      const dropPct = (Math.max(h1.price, h2.price) - trough.price) / Math.max(h1.price, h2.price);
       if (dropPct < 0.004) continue;
       if (latest.close > Math.max(h1.price, h2.price) * 1.002) continue;
       const belowEma21 = lastEma21 != null && latest.close <= lastEma21;
@@ -315,9 +405,14 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
       const o2 = oscByTime.get(h2.time);
       if (o1 != null && o2 != null && o2 < o1 - 4) bearDivergence = true;
       doubleTop = {
+        type: 'DOUBLE_TOP',
+        active: true,
         h1,
+        trough,
         h2,
-        neckline: midLow,
+        leftAnchor: findLeftAnchor(h1.index, false),
+        endPoint: { index: candles.length - 1, time: latest.time, price: Math.min(latest.close, h2.price) },
+        neckline: trough.price,
         belowEma21,
         lowerSecondHigh: h2.price <= h1.price,
         bearDivergence,
@@ -340,7 +435,107 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     }
   }
 
-  return { doubleBottom, doubleTop, bullDivergence, bearDivergence };
+  // 3) 近期历史可视化的 15m 双底/双顶形态（最近 175 根内最多补 2 个不重叠的清晰形态，方便复盘 W/M 线段）
+  const visualPatterns = [];
+  if (doubleBottom) visualPatterns.push(doubleBottom);
+  if (doubleTop) visualPatterns.push(doubleTop);
+
+  const overlapsExisting = (startIdx, endIdx) =>
+    visualPatterns.some((p) => {
+      const pStart = p.l1?.index ?? p.h1?.index ?? 0;
+      const pEnd = p.l2?.index ?? p.h2?.index ?? 0;
+      return !(endIdx < pStart - 4 || startIdx > pEnd + 4);
+    });
+
+  const histStart = Math.max(0, candles.length - 175);
+  const allLows = swings.lows.filter((l) => l.index >= histStart);
+  const allHighs = swings.highs.filter((h) => h.index >= histStart);
+  const histCandidates = [];
+
+  for (let b = allLows.length - 1; b >= 1; b--) {
+    const l2 = allLows[b];
+    for (let a = b - 1; a >= 0; a--) {
+      const l1 = allLows[a];
+      const gap = l2.index - l1.index;
+      if (gap < 5 || gap > 38) continue;
+      const diffPct = (l2.price - l1.price) / l1.price;
+      if (diffPct < -0.0035 || diffPct > 0.011) continue;
+      const peak = findMidExtreme(l1.index, l2.index, true);
+      if (!peak) continue;
+      const bouncePct = (peak.price - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
+      if (bouncePct < 0.0055) continue;
+      // 找二测后 4~18 根内的反弹高点，作为 W 底右腿终点（需真正走出至少 50% 颈线高度）
+      const endLimit = Math.min(candles.length - 1, l2.index + 18);
+      if (endLimit <= l2.index + 1) continue;
+      let rightHighIdx = l2.index + 1;
+      for (let k = l2.index + 1; k <= endLimit; k++) {
+        if (candles[k].high > candles[rightHighIdx].high) rightHighIdx = k;
+      }
+      const rightRise = candles[rightHighIdx].high - l2.price;
+      if (rightRise < (peak.price - l2.price) * 0.55) continue;
+      histCandidates.push({
+        type: 'DOUBLE_BOTTOM',
+        active: false,
+        l1,
+        peak,
+        l2,
+        leftAnchor: findLeftAnchor(l1.index, true),
+        endPoint: { index: rightHighIdx, time: candles[rightHighIdx].time, price: candles[rightHighIdx].high },
+        neckline: peak.price,
+        higherSecondLow: l2.price >= l1.price,
+        sortIdx: l2.index,
+      });
+      break;
+    }
+  }
+
+  for (let b = allHighs.length - 1; b >= 1; b--) {
+    const h2 = allHighs[b];
+    for (let a = b - 1; a >= 0; a--) {
+      const h1 = allHighs[a];
+      const gap = h2.index - h1.index;
+      if (gap < 5 || gap > 38) continue;
+      const diffPct = (h2.price - h1.price) / h1.price;
+      if (diffPct > 0.0035 || diffPct < -0.011) continue;
+      const trough = findMidExtreme(h1.index, h2.index, false);
+      if (!trough) continue;
+      const dropPct = (Math.max(h1.price, h2.price) - trough.price) / Math.max(h1.price, h2.price);
+      if (dropPct < 0.0055) continue;
+      const endLimit = Math.min(candles.length - 1, h2.index + 18);
+      if (endLimit <= h2.index + 1) continue;
+      let rightLowIdx = h2.index + 1;
+      for (let k = h2.index + 1; k <= endLimit; k++) {
+        if (candles[k].low < candles[rightLowIdx].low) rightLowIdx = k;
+      }
+      const rightDrop = h2.price - candles[rightLowIdx].low;
+      if (rightDrop < (h2.price - trough.price) * 0.55) continue;
+      histCandidates.push({
+        type: 'DOUBLE_TOP',
+        active: false,
+        h1,
+        trough,
+        h2,
+        leftAnchor: findLeftAnchor(h1.index, false),
+        endPoint: { index: rightLowIdx, time: candles[rightLowIdx].time, price: candles[rightLowIdx].low },
+        neckline: trough.price,
+        lowerSecondHigh: h2.price <= h1.price,
+        sortIdx: h2.index,
+      });
+      break;
+    }
+  }
+
+  histCandidates.sort((a, b) => b.sortIdx - a.sortIdx);
+  for (const cand of histCandidates) {
+    if (visualPatterns.length >= 3) break;
+    const sIdx = cand.l1?.index ?? cand.h1?.index ?? 0;
+    const eIdx = cand.l2?.index ?? cand.h2?.index ?? 0;
+    if (!overlapsExisting(sIdx, eIdx)) {
+      visualPatterns.push(cand);
+    }
+  }
+
+  return { doubleBottom, doubleTop, bullDivergence, bearDivergence, visualPatterns };
 }
 
 export function analyzeSingleTimeframe(candles, tfKey) {
@@ -351,6 +546,7 @@ export function analyzeSingleTimeframe(candles, tfKey) {
   const osc = calcOscillator(candles, 14);
   const leftRight = tfKey === '4h' ? 3 : tfKey === '1h' ? 3 : 2;
   const swings = detectSwings(candles, leftRight, leftRight);
+  const structurePivots = detectMarketStructure(candles, tfKey);
   const latest = candles[candles.length - 1];
   const prev = candles[candles.length - 2];
   const spot = latest.close;
@@ -363,9 +559,11 @@ export function analyzeSingleTimeframe(candles, tfKey) {
   const minOscRecent = osc.slice(-6).reduce((m, x) => Math.min(m, x.value), Infinity);
   const maxOscRecent = osc.slice(-6).reduce((m, x) => Math.max(m, x.value), -Infinity);
 
-  // 结构高低点方向（最后两个摆动低点/高点）
-  const last2Lows = swings.lows.slice(-2);
-  const last2Highs = swings.highs.slice(-2);
+  // 结构高低点方向（优先采用严格交替的 HH/HL/LH/LL 结构点，无则回退原始摆动点）
+  const structHighs = structurePivots.filter((p) => p.type === 'H');
+  const structLows = structurePivots.filter((p) => p.type === 'L');
+  const last2Lows = (structLows.length >= 2 ? structLows : swings.lows).slice(-2);
+  const last2Highs = (structHighs.length >= 2 ? structHighs : swings.highs).slice(-2);
   const higherLow = last2Lows.length === 2 && last2Lows[1].price > last2Lows[0].price;
   const higherHigh = last2Highs.length === 2 && last2Highs[1].price > last2Highs[0].price;
   const lowerHigh = last2Highs.length === 2 && last2Highs[1].price < last2Highs[0].price;
@@ -385,6 +583,7 @@ export function analyzeSingleTimeframe(candles, tfKey) {
     ema200,
     osc,
     swings,
+    structurePivots,
     sr,
     wicks,
     lastEma21,

@@ -30,16 +30,16 @@ function getApiBase() {
   }
 }
 
-async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], refresh = false) {
+async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], refresh = false, limit = 800) {
   const base = getApiBase();
   const q = new URLSearchParams({
     symbol: String(symbol || 'ETH').toUpperCase(),
     intervals: intervals.join(','),
-    limit: '420',
+    limit: String(limit),
   });
   if (refresh) q.set('refresh', '1');
   const res = await fetch(`${base}/api/crypto-klines?${q.toString()}`, {
-    signal: AbortSignal.timeout(18000),
+    signal: AbortSignal.timeout(20000),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.timeframes) {
@@ -61,6 +61,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   // 图表叠加层开关（简洁模式）
   const [showEma, setShowEma] = useState(true);
   const [showPivots, setShowPivots] = useState(true);
+  const [showStructure, setShowStructure] = useState(true);
   const [showOsc, setShowOsc] = useState(true);
   const [autoFitY, setAutoFitY] = useState(true);
   const [buffTab, setBuffTab] = useState('AUTO'); // AUTO | LONG | SHORT
@@ -71,6 +72,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const chartHostRef = useRef(null);
   const chartApiRef = useRef(null);
   const candleSeriesRef = useRef(null);
+  const displayCountRef = useRef(0);
   const autoFitYRef = useRef(true);
   const autoLoadedRef = useRef(false);
 
@@ -92,8 +94,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     setError('');
     setLoadingSym(clean);
     try {
-      const payload = await fetchCryptoKlines(clean, ['4h', '1h', '15m', '5m'], refresh);
-      setDataMap((prev) => ({ ...prev, [clean]: payload }));
+      const payload = await fetchCryptoKlines(clean, ['4h', '1h', '15m', '5m'], refresh, 800);
+      setDataMap((prev) => ({ ...prev, [clean]: { ...payload, _deepLoaded: true } }));
     } catch (e) {
       setError(`${clean} K 线加载失败：${e.message}`);
     } finally {
@@ -108,7 +110,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     loadSymbol('ETH', false);
   }, [active, loadSymbol]);
 
-  // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 雷达）
+  // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 雷达；非当前主商标的用 300 根加速扫描）
   const scanAllWatchlist = async () => {
     if (scanLoading) return;
     setScanLoading(true);
@@ -119,15 +121,24 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     for (let i = 0; i < syms.length; i += batchSize) {
       const batch = syms.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
-        batch.map((s) => fetchCryptoKlines(s, s === symbol ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m'], false))
+        batch.map((s) => {
+          const isCur = s === symbol;
+          return fetchCryptoKlines(s, isCur ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m'], false, isCur ? 800 : 300);
+        })
       );
       settled.forEach((res, idx) => {
         if (res.status === 'fulfilled') {
           const s = batch[idx];
           const prevTf = next[s]?.timeframes || {};
+          const mergedTf = { ...prevTf };
+          Object.entries(res.value.timeframes || {}).forEach(([k, arr]) => {
+            if (!mergedTf[k]?.length || (arr?.length || 0) >= mergedTf[k].length) {
+              mergedTf[k] = arr;
+            }
+          });
           next[s] = {
             ...res.value,
-            timeframes: { ...prevTf, ...res.value.timeframes },
+            timeframes: mergedTf,
           };
         }
       });
@@ -162,11 +173,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const activeAnalysis = analysisMap[symbol] || null;
   const activeTfObj = activeAnalysis?.tf?.[timeframe] || null;
 
-  // 若切换到 5m 时还没拉过 5m（例如从扫描列表点进来），自动补拉
+  // 若切换到 5m 时还没拉过 5m，或从扫描列表切进来只有 300 根浅历史，自动补拉完整 800 根（确保 EMA200 长回溯贯通）
   useEffect(() => {
     if (!active || !symbol) return;
-    const hasTf = Boolean(dataMap[symbol]?.timeframes?.[timeframe]?.length);
-    if (!hasTf && !loadingSym && dataMap[symbol]) {
+    const payload = dataMap[symbol];
+    if (!payload || loadingSym) return;
+    const hasTf = Boolean(payload.timeframes?.[timeframe]?.length);
+    if (!hasTf || !payload._deepLoaded) {
       loadSymbol(symbol, false);
     }
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
@@ -222,24 +235,33 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         fixLeftEdge: true,
       },
       handleScroll: {
-        mouseWheel: true,
+        mouseWheel: false, // 禁用滚轮防误触，上下滑页面更顺手
         pressedMouseMove: true,
         horzTouchDrag: true,
         vertTouchDrag: false,
       },
       handleScale: {
-        axisPressedMouseMove: { time: true, price: true },
+        axisPressedMouseMove: { time: true, price: true }, // 仅支持右侧价格轴/底部时间轴按住拖动缩放
         axisDoubleClickReset: { time: true, price: true },
-        mouseWheel: true,
+        mouseWheel: false, // 禁用滚轮缩放防误触
         pinch: true,
       },
     });
     chartApiRef.current = chart;
 
-    const candles = activeTfObj.candles;
+    const rawCandles = activeTfObj.candles;
+    // 前 200 根仅用于预热 EMA200；当总根数充足时从 EMA200 起点开始展示，确保往前拖到底 EMA200 始终连续不断档（满 600 根历史）
+    const canTrimWarmup = rawCandles.length >= 360 && activeTfObj.ema200?.length >= 160;
+    const displayStartTime = canTrimWarmup ? activeTfObj.ema200[0].time : rawCandles[0].time;
+    const candles = canTrimWarmup ? rawCandles.filter((c) => c.time >= displayStartTime) : rawCandles;
     const total = candles.length;
+    displayCountRef.current = total;
     const latestCandle = candles[total - 1];
     const pivotWindow = candles.slice(-PIVOT_WINDOW_BARS);
+
+    const displayEma21 = canTrimWarmup ? activeTfObj.ema21.filter((x) => x.time >= displayStartTime) : activeTfObj.ema21;
+    const displayEma200 = canTrimWarmup ? activeTfObj.ema200.filter((x) => x.time >= displayStartTime) : activeTfObj.ema200;
+    const displayOsc = canTrimWarmup ? (activeTfObj.osc || []).filter((x) => x.time >= displayStartTime) : (activeTfObj.osc || []);
 
     const pf = pricePrecision(activeTfObj.spot);
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -254,13 +276,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
     candleSeries.setData(candles);
 
-    const ema21Map = new Map(activeTfObj.ema21.map((x) => [x.time, x.value]));
-    const ema200Map = new Map(activeTfObj.ema200.map((x) => [x.time, x.value]));
-    const oscMap = new Map(activeTfObj.osc.map((x) => [x.time, x]));
+    const ema21Map = new Map(displayEma21.map((x) => [x.time, x.value]));
+    const ema200Map = new Map(displayEma200.map((x) => [x.time, x.value]));
+    const oscMap = new Map(displayOsc.map((x) => [x.time, x]));
 
     // 仅保留 EMA21（浅绿）与 EMA200（浅红）；均不参与纵轴自适应缩放（等价 TradingView「仅缩放价格图表」），彻底避免 K 线上下被挤压！
     if (showEma) {
-      if (activeTfObj.ema21.length) {
+      if (displayEma21.length) {
         const s21 = chart.addSeries(LineSeries, {
           color: ema21Color,
           lineWidth: 2,
@@ -269,9 +291,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           crosshairMarkerVisible: false,
           autoscaleInfoProvider: () => null,
         }, 0);
-        s21.setData(activeTfObj.ema21);
+        s21.setData(displayEma21);
       }
-      if (activeTfObj.ema200.length) {
+      if (displayEma200.length) {
         const s200 = chart.addSeries(LineSeries, {
           color: ema200Color,
           lineWidth: 2,
@@ -280,15 +302,183 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           crosshairMarkerVisible: false,
           autoscaleInfoProvider: () => null,
         }, 0);
-        s200.setData(activeTfObj.ema200);
+        s200.setData(displayEma200);
       }
     }
 
-    // 仅在近期结构窗口内标注「前高」「前低」射线（从极值 K 线向右画水平虚线射线，不占用右侧价格轴）
+    // 收集所有主图标注（按时间去重合并，防止文字重叠）
+    const markers = [];
+    const markerByKey = new Map(); // key = `${time}:${position}`
+    const upsertMarker = (m) => {
+      if (!m?.time || m.time < displayStartTime) return;
+      const key = `${m.time}:${m.position}`;
+      const existing = markerByKey.get(key);
+      if (existing) {
+        if (!existing.text.includes(m.text)) {
+          existing.text = `${m.text} · ${existing.text}`;
+        }
+        if (m.priority && (!existing.priority || m.priority > existing.priority)) {
+          existing.color = m.color;
+          existing.shape = m.shape;
+          existing.priority = m.priority;
+        }
+      } else {
+        const copy = { ...m };
+        markerByKey.set(key, copy);
+        markers.push(copy);
+      }
+    };
+
+    // 1) 结构高低点（HH / HL / LH / LL）折线段 + 15m 双底/双顶 W/M 形态线段与颈线
+    if (showStructure) {
+      const structPts = (activeTfObj.structurePivots || []).filter((p) => p.time >= displayStartTime);
+      if (structPts.length >= 2) {
+        const dedupStruct = [];
+        for (const p of structPts) {
+          if (!dedupStruct.length || p.time > dedupStruct[dedupStruct.length - 1].time) {
+            dedupStruct.push(p);
+          }
+        }
+        if (dedupStruct.length >= 2) {
+          const structLine = chart.addSeries(LineSeries, {
+            color: 'rgba(148, 163, 184, 0.52)',
+            lineWidth: 1.5,
+            lineStyle: LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+            autoscaleInfoProvider: () => null,
+          }, 0);
+          structLine.setData(
+            dedupStruct.map((p, idx) => {
+              const prev = idx > 0 ? dedupStruct[idx - 1] : null;
+              const rising = prev ? p.price >= prev.price : p.bullBias !== false;
+              return {
+                time: p.time,
+                value: p.price,
+                color: rising
+                  ? (isLight ? 'rgba(16, 185, 129, 0.62)' : 'rgba(61, 214, 140, 0.58)')
+                  : (isLight ? 'rgba(239, 68, 68, 0.62)' : 'rgba(248, 113, 113, 0.58)'),
+              };
+            })
+          );
+
+          dedupStruct.forEach((p) => {
+            if (p.tag !== 'HH' && p.tag !== 'LH' && p.tag !== 'HL' && p.tag !== 'LL') return;
+            const isHigh = p.type === 'H';
+            const isBull = p.tag === 'HH' || p.tag === 'HL';
+            upsertMarker({
+              time: p.time,
+              position: isHigh ? 'aboveBar' : 'belowBar',
+              color: isBull ? '#3dd68c' : '#f87171',
+              shape: 'circle',
+              text: p.tag,
+              priority: 1,
+            });
+          });
+        }
+      }
+
+      // 15m 双底（W 底）& 双顶（M 顶）精确折线线段 + 水平颈线
+      if (timeframe === '15m' && activeTfObj.pattern15m?.visualPatterns?.length) {
+        const toStrictSeriesPoints = (rawPts) => {
+          const out = [];
+          for (const pt of rawPts) {
+            if (!pt || !Number.isFinite(pt.time) || !Number.isFinite(pt.price) || pt.time < displayStartTime) continue;
+            if (!out.length || pt.time > out[out.length - 1].time) {
+              out.push({ time: pt.time, value: pt.price });
+            }
+          }
+          return out;
+        };
+
+        activeTfObj.pattern15m.visualPatterns.forEach((pat) => {
+          const isBottom = pat.type === 'DOUBLE_BOTTOM';
+          const mainColor = isBottom
+            ? (pat.active ? '#2dd4bf' : 'rgba(45, 212, 191, 0.68)')
+            : (pat.active ? '#fb923c' : 'rgba(251, 146, 60, 0.68)');
+          const neckColor = isBottom ? 'rgba(45, 212, 191, 0.58)' : 'rgba(251, 146, 60, 0.58)';
+
+          const pts = isBottom
+            ? toStrictSeriesPoints([pat.leftAnchor, pat.l1, pat.peak, pat.l2, pat.endPoint])
+            : toStrictSeriesPoints([pat.leftAnchor, pat.h1, pat.trough, pat.h2, pat.endPoint]);
+
+          if (pts.length >= 3) {
+            const patSeries = chart.addSeries(LineSeries, {
+              color: mainColor,
+              lineWidth: pat.active ? 2.5 : 2,
+              lineStyle: pat.active ? LineStyle.Solid : LineStyle.Dashed,
+              priceLineVisible: false,
+              lastValueVisible: false,
+              crosshairMarkerVisible: false,
+              autoscaleInfoProvider: () => null,
+            }, 0);
+            patSeries.setData(pts);
+          }
+
+          // 颈线水平虚线（从中间波峰/波谷向右延伸至形态终点）
+          const midPt = isBottom ? pat.peak : pat.trough;
+          const endTime = pat.endPoint?.time || latestCandle.time;
+          if (midPt && midPt.time >= displayStartTime && endTime > midPt.time) {
+            const neckSeries = chart.addSeries(LineSeries, {
+              color: neckColor,
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              priceLineVisible: false,
+              lastValueVisible: false,
+              crosshairMarkerVisible: false,
+              autoscaleInfoProvider: () => null,
+            }, 0);
+            neckSeries.setData([
+              { time: midPt.time, value: midPt.price },
+              { time: endTime, value: midPt.price },
+            ]);
+          }
+
+          if (isBottom) {
+            upsertMarker({
+              time: pat.l1.time,
+              position: 'belowBar',
+              color: '#2dd4bf',
+              shape: 'arrowUp',
+              text: '双底①',
+              priority: 3,
+            });
+            upsertMarker({
+              time: pat.l2.time,
+              position: 'belowBar',
+              color: '#2dd4bf',
+              shape: 'arrowUp',
+              text: pat.active ? (pat.aboveEma21 ? '双底②·上21多' : '双底②不破') : 'W底②',
+              priority: 4,
+            });
+          } else {
+            upsertMarker({
+              time: pat.h1.time,
+              position: 'aboveBar',
+              color: '#fb923c',
+              shape: 'arrowDown',
+              text: '双顶①',
+              priority: 3,
+            });
+            upsertMarker({
+              time: pat.h2.time,
+              position: 'aboveBar',
+              color: '#fb923c',
+              shape: 'arrowDown',
+              text: pat.active ? (pat.belowEma21 ? '双顶②·破21空' : '双顶②不过') : 'M顶②',
+              priority: 4,
+            });
+          }
+        });
+      }
+    }
+
+    // 2) 仅在近期结构窗口内标注「前高」「前低」射线（从极值 K 线向右画水平虚线射线，不占用右侧价格轴）
     if (showPivots && pivotWindow.length >= 10) {
-      const winStartIdx = Math.max(0, total - PIVOT_WINDOW_BARS);
-      const winHighSwings = (activeTfObj.swings?.highs || []).filter((h) => h.index >= winStartIdx);
-      const winLowSwings = (activeTfObj.swings?.lows || []).filter((l) => l.index >= winStartIdx);
+      const winStartTime = pivotWindow[0].time;
+      const winHighSwings = (activeTfObj.swings?.highs || []).filter((h) => h.time >= winStartTime);
+      const winLowSwings = (activeTfObj.swings?.lows || []).filter((l) => l.time >= winStartTime);
 
       // 当前近期结构最高前高 & 最低前低（无摆动点时回退窗口极值 K 线）
       let pivotHigh = winHighSwings.length
@@ -327,60 +517,56 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       drawRay(pivotHigh.time, pivotHigh.price, 'rgba(252, 165, 165, 0.72)');
       drawRay(pivotLow.time, pivotLow.price, 'rgba(110, 231, 183, 0.72)');
 
-      // 简洁标注：仅标近期结构前高 / 前低 + 关键形态（15m 双底/双顶或最新一根 4H/1H 长影线）
-      const markers = [
-        {
-          time: pivotHigh.time,
-          position: 'aboveBar',
-          color: ema200Color,
-          shape: 'arrowDown',
-          text: `前高 ${formatCryptoPrice(pivotHigh.price, symbol)}`,
-        },
-        {
-          time: pivotLow.time,
-          position: 'belowBar',
-          color: ema21Color,
-          shape: 'arrowUp',
-          text: `前低 ${formatCryptoPrice(pivotLow.price, symbol)}`,
-        },
-      ];
+      upsertMarker({
+        time: pivotHigh.time,
+        position: 'aboveBar',
+        color: ema200Color,
+        shape: 'arrowDown',
+        text: `前高 ${formatCryptoPrice(pivotHigh.price, symbol)}`,
+        priority: 2,
+      });
+      upsertMarker({
+        time: pivotLow.time,
+        position: 'belowBar',
+        color: ema21Color,
+        shape: 'arrowUp',
+        text: `前低 ${formatCryptoPrice(pivotLow.price, symbol)}`,
+        priority: 2,
+      });
 
-      // 15m 双底 / 双顶精准标注
-      if (timeframe === '15m' && activeTfObj.pattern15m?.doubleBottom) {
-        const db = activeTfObj.pattern15m.doubleBottom;
-        markers.push({ time: db.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'circle', text: db.aboveEma21 ? '双底·上21多' : '双底二测' });
-      }
-      if (timeframe === '15m' && activeTfObj.pattern15m?.doubleTop) {
-        const dt = activeTfObj.pattern15m.doubleTop;
-        markers.push({ time: dt.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'circle', text: dt.belowEma21 ? '双顶·破21空' : '双顶二测' });
-      }
       // 4H / 1H 仅标最新 1 根显著长影线（距今 6 根内），保持画面清爽
       if (timeframe === '4h' || timeframe === '1h') {
         const recentWick = (activeTfObj.wicks || []).filter((w) => w.barsAgo <= 6).slice(-1)[0];
         if (recentWick && recentWick.time !== pivotHigh.time && recentWick.time !== pivotLow.time) {
-          markers.push({
+          upsertMarker({
             time: recentWick.time,
             position: recentWick.side === 'BULL' ? 'belowBar' : 'aboveBar',
             color: recentWick.side === 'BULL' ? '#2dd4bf' : '#fb923c',
             shape: 'circle',
             text: recentWick.side === 'BULL' ? `下影${recentWick.wickRatio}%` : `上影${recentWick.wickRatio}%`,
+            priority: 2,
           });
         }
       }
+    }
 
+    if (markers.length) {
       markers.sort((a, b) => a.time - b.time);
-      createSeriesMarkers(candleSeries, markers);
+      createSeriesMarkers(
+        candleSeries,
+        markers.map(({ priority: _p, ...m }) => m)
+      );
     }
 
     // 副图超买/超卖通道（Pane 1，与主图严格共享时间轴，主图占 80% 高度确保 K 线高低起伏清晰）
-    if (showOsc && activeTfObj.osc?.length) {
+    if (showOsc && displayOsc.length) {
       const oscHist = chart.addSeries(HistogramSeries, {
         priceLineVisible: false,
         lastValueVisible: false,
         priceFormat: { type: 'price', precision: 0, minMove: 1 },
       }, 1);
       oscHist.setData(
-        activeTfObj.osc.map((pt) => ({
+        displayOsc.map((pt) => ({
           time: pt.time,
           value: pt.oversold || pt.overbought ? pt.value : 0,
           color: pt.oversold ? 'rgba(110, 231, 183, 0.72)' : pt.overbought ? 'rgba(252, 165, 165, 0.72)' : 'rgba(0,0,0,0)',
@@ -393,7 +579,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         priceLineVisible: false,
         lastValueVisible: true,
       }, 1);
-      oscLine.setData(activeTfObj.osc.map((pt) => ({ time: pt.time, value: pt.value })));
+      oscLine.setData(displayOsc.map((pt) => ({ time: pt.time, value: pt.value })));
 
       oscLine.createPriceLine({ price: 35, color: 'rgba(252,165,165,0.4)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' });
       oscLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.18)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
@@ -486,7 +672,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       chartApiRef.current = null;
       chart.remove();
     };
-  }, [active, symbol, timeframe, activeTfObj, theme, showEma, showPivots, showOsc, ema21Color, ema200Color]);
+  }, [active, symbol, timeframe, activeTfObj, theme, showEma, showPivots, showStructure, showOsc, ema21Color, ema200Color]);
 
   const zoomChart = (factor) => {
     const chart = chartApiRef.current;
@@ -494,7 +680,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const range = chart.timeScale().getVisibleLogicalRange();
     if (!range) return;
     const span = range.to - range.from;
-    const nextSpan = Math.max(25, Math.min(380, span * factor));
+    const maxSpan = Math.max(240, displayCountRef.current || 560);
+    const nextSpan = Math.max(25, Math.min(maxSpan, span * factor));
     const right = range.to;
     if (autoFitYRef.current) {
       candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
@@ -504,7 +691,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
   const resetChartView = () => {
     const chart = chartApiRef.current;
-    const total = activeTfObj?.candles?.length || 0;
+    const total = displayCountRef.current || activeTfObj?.candles?.length || 0;
     if (!chart || !total) return;
     setAutoFitY(true);
     candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
@@ -672,6 +859,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
           <div className="crypto-overlay-toggles">
             {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA21 / 200', 'ema')}
+            {chipBtn(showStructure, () => setShowStructure((v) => !v), timeframe === '15m' ? 'HH/HL · 双底双顶' : 'HH/HL 结构线', 'struct')}
             {chipBtn(showPivots, () => setShowPivots((v) => !v), '前高 / 前低射线', 'piv')}
             {chipBtn(showOsc, () => setShowOsc((v) => !v), '副图超买超卖', 'osc')}
             {chipBtn(autoFitY, () => setAutoFitY((v) => !v), '纵轴自适应', 'autofit')}
@@ -705,7 +893,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             )}
           </div>
           <span style={{ fontSize: 11, color: 'var(--faint)' }}>
-            {activePayload?.source ? `${activePayload.source} · 滚轮缩放 / 拖拽平移` : '拖拽平移 · 滚轮缩放'}
+            {activePayload?.source ? `${activePayload.source} · 拖拽平移 · 右侧/底部坐标轴缩放（已禁滚轮）` : '拖拽平移 · 右侧/底部坐标轴缩放（已禁滚轮）'}
           </span>
         </div>
 

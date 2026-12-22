@@ -3931,7 +3931,7 @@ module.exports = async function handler(req, res) {
     const url = new URL(reqUrl, 'http://localhost');
     const rawSym = String(url.searchParams.get('symbol') || 'ETH').trim().toUpperCase();
     const sym = rawSym.replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '') || 'ETH';
-    const limit = Math.min(480, Math.max(60, Number(url.searchParams.get('limit')) || 420));
+    const limit = Math.min(900, Math.max(60, Number(url.searchParams.get('limit')) || 800));
     const force = url.searchParams.get('refresh') === '1';
     const allowed = new Set(['4h', '1h', '15m', '5m']);
     const rawIntervals = url.searchParams.get('intervals') || url.searchParams.get('interval') || '4h,1h,15m';
@@ -3970,7 +3970,7 @@ module.exports = async function handler(req, res) {
         return { ...hit.val, cached: true };
       }
       const errs = [];
-      // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根自动翻页补齐，确保 EMA200 贯通全图)
+      // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根并发翻页补齐，最高 900 根确保 EMA200 长历史贯通)
       for (const suffix of ['-USDT-SWAP', '-USDT']) {
         try {
           const instId = `${sym}${suffix}`;
@@ -3984,21 +3984,29 @@ module.exports = async function handler(req, res) {
             if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
               let rawRows = j.data;
               if (limit > 300 && j.data.length >= 280) {
-                const oldestMs = j.data[j.data.length - 1]?.[0];
-                const extraLimit = Math.min(200, limit - 300 + 20);
-                if (oldestMs) {
-                  try {
-                    const r2 = await fetch(
-                      `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${encodeURIComponent(oldestMs)}&limit=${extraLimit}`,
-                      { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4000) }
+                const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
+                const barMs = msPerBar[iv] || 3600000;
+                if (Number.isFinite(oldestMs) && oldestMs > 0) {
+                  const extraPages = Math.min(2, Math.ceil((limit - 300) / 300));
+                  const pageTasks = [];
+                  for (let p = 0; p < extraPages; p += 1) {
+                    // 留 5 根重叠容错，parseOkx 按时间戳自动去重，确保页间无缝衔接
+                    const afterCursor = p === 0 ? oldestMs : (oldestMs - p * 295 * barMs);
+                    const pageLimit = Math.min(300, Math.max(60, limit - 300 - p * 295 + 15));
+                    pageTasks.push(
+                      fetch(
+                        `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${encodeURIComponent(String(afterCursor))}&limit=${pageLimit}`,
+                        { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+                      )
+                        .then((resp) => (resp.ok ? resp.json() : null))
+                        .then((json) => (json?.code === '0' && Array.isArray(json.data) ? json.data : []))
+                        .catch(() => [])
                     );
-                    if (r2.ok) {
-                      const j2 = await r2.json();
-                      if (j2?.code === '0' && Array.isArray(j2.data) && j2.data.length) {
-                        rawRows = [...rawRows, ...j2.data];
-                      }
-                    }
-                  } catch {}
+                  }
+                  const extraResults = await Promise.all(pageTasks);
+                  for (const rows of extraResults) {
+                    if (rows.length) rawRows = rawRows.concat(rows);
+                  }
                 }
               }
               const candles = parseOkx(rawRows).slice(-limit);
