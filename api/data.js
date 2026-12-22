@@ -4179,14 +4179,20 @@ module.exports = async function handler(req, res) {
 
     try {
       // 1. 仅需 2 个轻量实时请求：腾讯 qt.gtimg.cn（4大现货指数）+ 东方财富中金所列表（1次返回全部 16 个活跃期指合约）
-      //    同时缓存历史日线 10 分钟，避免频繁请求新浪历史接口触发云端限流
-      if (!globalThis.__cnFuturesHistCache) globalThis.__cnFuturesHistCache = { ts: 0, key: '', spotHistMap: null, futHistMap: null };
+      //    历史日线采用「内存 20 分钟 + Upstash Redis 持久缓存 + 多源降级（腾讯/新浪/东财）」防云端限流空白
+      if (!globalThis.__cnFuturesHistCache) globalThis.__cnFuturesHistCache = { ts: 0, key: '', spotHistMap: null, futHistMap: null, meta: null };
       const histCacheKey = activeMonths.map((m) => m.month).join(',');
+      const isHistComplete = (sMap, fMap) =>
+        (sMap?.get('IM')?.size || 0) >= 20 &&
+        (sMap?.get('IC')?.size || 0) >= 20 &&
+        (fMap?.get('IM:q1')?.rows?.length || 0) >= 20 &&
+        (fMap?.get('IC:q1')?.rows?.length || 0) >= 20;
+
       const histFresh =
-        globalThis.__cnFuturesHistCache.spotHistMap &&
-        globalThis.__cnFuturesHistCache.futHistMap &&
+        !force &&
         globalThis.__cnFuturesHistCache.key === histCacheKey &&
-        Date.now() - globalThis.__cnFuturesHistCache.ts < 10 * 60 * 1000;
+        isHistComplete(globalThis.__cnFuturesHistCache.spotHistMap, globalThis.__cnFuturesHistCache.futHistMap) &&
+        Date.now() - globalThis.__cnFuturesHistCache.ts < 20 * 60 * 1000;
 
       const qtSpotTask = fetch(`https://qt.gtimg.cn/q=${PRODUCTS.map((p) => p.indexCode).join(',')}`, {
         headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT },
@@ -4203,34 +4209,135 @@ module.exports = async function handler(req, res) {
         .then((j) => (Array.isArray(j?.list) ? j.list : []))
         .catch(() => []);
 
+      const fetchSpotHistOne = async (p) => {
+        // 源 1：腾讯 proxy.finance.qq.com 日线（香港云端最稳，无 WAF）
+        try {
+          const j = await fetch(
+            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(p.indexCode)},day,,,125,qfq`,
+            { headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+          ).then((r) => (r.ok ? r.json() : null));
+          const rows = j?.data?.[p.indexCode]?.day || j?.data?.[p.indexCode]?.qfqday || [];
+          const map = new Map();
+          for (const row of rows) {
+            const d = String(row?.[0] || '').slice(0, 10);
+            const c = Number(row?.[2]);
+            if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+          }
+          if (map.size >= 20) return [p.code, map, 'qq'];
+        } catch {}
+
+        // 源 2：新浪 CN_MarketData
+        try {
+          const arr = await fetch(
+            `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
+            { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+          ).then((r) => (r.ok ? r.json() : []));
+          const map = new Map();
+          if (Array.isArray(arr)) {
+            for (const row of arr) {
+              const d = String(row?.day || '').slice(0, 10);
+              const c = Number(row?.close);
+              if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+            }
+          }
+          if (map.size >= 20) return [p.code, map, 'sina'];
+        } catch {}
+
+        // 源 3：东方财富 push2his
+        try {
+          const j = await fetch(
+            `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.${p.indexLabel}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=125`,
+            { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+          ).then((r) => (r.ok ? r.json() : null));
+          const map = new Map();
+          for (const line of j?.data?.klines || []) {
+            const parts = String(line).split(',');
+            const d = String(parts[0] || '').slice(0, 10);
+            const c = Number(parts[2]);
+            if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+          }
+          if (map.size >= 20) return [p.code, map, 'em'];
+        } catch {}
+
+        return [p.code, new Map(), 'none'];
+      };
+
+      const fetchFutHistOne = async (spec) => {
+        // 源 1：新浪股指期货日线（支持 IM/IC/IF/IH 全季月合约）
+        try {
+          const txt = await fetch(
+            `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(spec.contract)}`,
+            { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+          ).then((r) => (r.ok ? r.text() : ''));
+          const m = txt.match(/\[[\s\S]*\]/);
+          const arr = m ? JSON.parse(m[0]) : [];
+          if (Array.isArray(arr) && arr.length >= 5) {
+            return [spec, arr.map((r) => ({ d: String(r.d || '').slice(0, 10), c: Number(r.c), v: Number(r.v) || 0, p: Number(r.p) || 0 })), 'sina'];
+          }
+        } catch {}
+
+        // 源 2：东方财富中金所日线 push2his (secid=220.IM2703)
+        try {
+          const j = await fetch(
+            `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=220.${encodeURIComponent(spec.contract)}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=125`,
+            { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+          ).then((r) => (r.ok ? r.json() : null));
+          const rows = (j?.data?.klines || []).map((line) => {
+            const parts = String(line).split(',');
+            return { d: String(parts[0] || '').slice(0, 10), c: Number(parts[2]), v: 0, p: 0 };
+          }).filter((r) => r.d && Number.isFinite(r.c) && r.c > 0);
+          if (rows.length >= 5) return [spec, rows, 'em'];
+        } catch {}
+
+        return [spec, [], 'none'];
+      };
+
       const histLoadTask = histFresh
         ? Promise.resolve({
             spotHistMap: globalThis.__cnFuturesHistCache.spotHistMap,
             futHistMap: globalThis.__cnFuturesHistCache.futHistMap,
+            histMeta: { ...(globalThis.__cnFuturesHistCache.meta || {}), cacheHit: 'memory' },
           })
         : (async () => {
-            const spotKlineTasks = PRODUCTS.map((p) =>
-              fetch(
-                `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
-                {
-                  headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
-                  signal: AbortSignal.timeout(6000),
-                }
-              )
-                .then((r) => (r.ok ? r.json() : []))
-                .then((arr) => {
-                  const map = new Map();
-                  if (Array.isArray(arr)) {
-                    for (const row of arr) {
-                      const d = String(row?.day || '').slice(0, 10);
-                      const c = Number(row?.close);
-                      if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+            const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
+            const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+            const REDIS_HIST_KEY = 'cn_futures_hist_v1';
+            let redisFallback = null;
+
+            // 先尝试从 Upstash Redis 读取已持久化历史日线（跨冷启动秒开）
+            if (redisUrl && redisToken) {
+              try {
+                const raw = await Promise.race([
+                  redisGet(redisUrl, redisToken, REDIS_HIST_KEY),
+                  new Promise((resolve) => setTimeout(() => resolve(null), 2200)),
+                ]);
+                if (raw) {
+                  const parsed = JSON.parse(raw);
+                  if (parsed?.key === histCacheKey && parsed?.spot && parsed?.fut) {
+                    const rSpot = new Map(Object.entries(parsed.spot).map(([k, pairs]) => [k, new Map(pairs)]));
+                    const rFut = new Map(
+                      Object.entries(parsed.fut).map(([k, entry]) => [
+                        k,
+                        {
+                          spec: entry.spec,
+                          rows: (entry.rows || []).map(([d, c]) => ({ d, c, v: 0, p: 0 })),
+                        },
+                      ])
+                    );
+                    if (isHistComplete(rSpot, rFut)) {
+                      redisFallback = { spotHistMap: rSpot, futHistMap: rFut, savedDate: parsed.savedDate, ts: parsed.ts || 0 };
+                      const ageMs = Date.now() - (parsed.ts || 0);
+                      // 非强制刷新且当天的缓存（或 6 小时内）直接命中返回
+                      if (!force && parsed.savedDate === today && ageMs < 6 * 60 * 60 * 1000) {
+                        const meta = { cacheHit: 'redis', savedDate: parsed.savedDate };
+                        globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: rSpot, futHistMap: rFut, meta };
+                        return { spotHistMap: rSpot, futHistMap: rFut, histMeta: meta };
+                      }
                     }
                   }
-                  return [p.code, map];
-                })
-                .catch(() => [p.code, new Map()])
-            );
+                }
+              } catch {}
+            }
 
             const futHistSpecs = PRODUCTS.flatMap((p) =>
               activeMonths.filter((am) => am.roleKey === 'q1' || am.roleKey === 'q2').map((am) => ({
@@ -4240,38 +4347,73 @@ module.exports = async function handler(req, res) {
                 expiry: thirdFriday(am.month),
               }))
             );
-            const futHistTasks = futHistSpecs.map((spec) =>
-              fetch(
-                `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(spec.contract)}`,
-                { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(6000) }
-              )
-                .then((r) => (r.ok ? r.text() : ''))
-                .then((txt) => {
-                  const m = txt.match(/\[[\s\S]*\]/);
-                  const arr = m ? JSON.parse(m[0]) : [];
-                  return [spec, Array.isArray(arr) ? arr : []];
-                })
-                .catch(() => [spec, []])
-            );
+            // 分两波（主力 IM/IC 先拉，IF/IH 后拉）降低对新浪单源的瞬时并发冲击
+            const primarySpecs = futHistSpecs.filter((s) => s.product === 'IM' || s.product === 'IC');
+            const secondarySpecs = futHistSpecs.filter((s) => s.product !== 'IM' && s.product !== 'IC');
 
-            const [spotEntries, futEntries] = await Promise.all([
-              Promise.all(spotKlineTasks),
-              Promise.all(futHistTasks),
+            const [spotEntries, futWave1] = await Promise.all([
+              Promise.all(PRODUCTS.map((p) => fetchSpotHistOne(p))),
+              Promise.all(primarySpecs.map((spec) => fetchFutHistOne(spec))),
             ]);
-            const sMap = new Map(spotEntries);
+            const futWave2 = await Promise.all(secondarySpecs.map((spec) => fetchFutHistOne(spec)));
+            const futEntries = [...futWave1, ...futWave2];
+
+            const sMap = new Map();
+            const spotSources = {};
+            for (const [code, map, src] of spotEntries) {
+              if (map.size >= 15) {
+                sMap.set(code, map);
+                spotSources[code] = `${src}:${map.size}`;
+              } else if (redisFallback?.spotHistMap?.get(code)?.size >= 15) {
+                const fb = redisFallback.spotHistMap.get(code);
+                sMap.set(code, fb);
+                spotSources[code] = `redis-fb:${fb.size}`;
+              } else {
+                sMap.set(code, map);
+                spotSources[code] = `${src}:${map.size}`;
+              }
+            }
+
             const fMap = new Map();
-            for (const [spec, rows] of futEntries) {
-              fMap.set(`${spec.product}:${spec.roleKey}`, { spec, rows });
+            const futSources = {};
+            for (const [spec, rows, src] of futEntries) {
+              const key = `${spec.product}:${spec.roleKey}`;
+              if (rows.length >= 10) {
+                fMap.set(key, { spec, rows });
+                futSources[key] = `${src}:${rows.length}`;
+              } else if (redisFallback?.futHistMap?.get(key)?.rows?.length >= 10) {
+                const fb = redisFallback.futHistMap.get(key);
+                fMap.set(key, fb);
+                futSources[key] = `redis-fb:${fb.rows.length}`;
+              } else {
+                fMap.set(key, { spec, rows });
+                futSources[key] = `${src}:${rows.length}`;
+              }
             }
-            const hasAnySpot = [...sMap.values()].some((m) => m.size >= 20);
-            const hasAnyFut = [...fMap.values()].some((x) => x.rows.length >= 20);
-            if (hasAnySpot && hasAnyFut) {
-              globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: sMap, futHistMap: fMap };
+
+            const meta = { cacheHit: 'live', spotSources, futSources };
+            if (isHistComplete(sMap, fMap)) {
+              globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: sMap, futHistMap: fMap, meta };
+              if (redisUrl && redisToken) {
+                const serialized = JSON.stringify({
+                  key: histCacheKey,
+                  savedDate: today,
+                  ts: Date.now(),
+                  spot: Object.fromEntries([...sMap.entries()].map(([k, m]) => [k, [...m.entries()]])),
+                  fut: Object.fromEntries(
+                    [...fMap.entries()].map(([k, v]) => [k, { spec: v.spec, rows: v.rows.map((r) => [r.d, r.c]) }])
+                  ),
+                });
+                await Promise.race([
+                  redisSet(redisUrl, redisToken, REDIS_HIST_KEY, serialized).catch(() => false),
+                  new Promise((resolve) => setTimeout(resolve, 1200)),
+                ]);
+              }
             }
-            return { spotHistMap: sMap, futHistMap: fMap };
+            return { spotHistMap: sMap, futHistMap: fMap, histMeta: meta };
           })();
 
-      const [qtRaw, emList, { spotHistMap, futHistMap }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
+      const [qtRaw, emList, { spotHistMap, futHistMap, histMeta }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
 
       const qtMap = new Map();
       for (const line of String(qtRaw || '').split('\n')) {
@@ -4507,15 +4649,21 @@ module.exports = async function handler(req, res) {
         };
       }
 
+      const hasFullHist =
+        (productsOut.IM?.history?.q1?.length || 0) >= 20 &&
+        (productsOut.IC?.history?.q1?.length || 0) >= 20;
       const payload = {
         asOfDate: today,
         activeMonths,
         products: productsOut,
-        source: '新浪中金所实时行情 + 指数日线',
+        histMeta,
+        source: '东财/腾讯实时行情 + 多源历史日线',
         fetchedAt: new Date().toISOString(),
       };
-      globalThis.__cnFuturesCache = { ts: Date.now(), payload };
-      res.setHeader('Cache-Control', force ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=45');
+      if (hasFullHist) {
+        globalThis.__cnFuturesCache = { ts: Date.now(), payload };
+      }
+      res.setHeader('Cache-Control', force || !hasFullHist ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=45');
       return res.status(200).json({ ...payload, cached: false });
     } catch (e) {
       return res.status(502).json({ error: '股指期货贴水数据拉取失败', detail: e.message });
