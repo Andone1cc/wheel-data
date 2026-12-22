@@ -35,11 +35,11 @@ async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], 
   const q = new URLSearchParams({
     symbol: String(symbol || 'ETH').toUpperCase(),
     intervals: intervals.join(','),
-    limit: '260',
+    limit: '420',
   });
   if (refresh) q.set('refresh', '1');
   const res = await fetch(`${base}/api/crypto-klines?${q.toString()}`, {
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(18000),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.timeframes) {
@@ -62,6 +62,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [showEma, setShowEma] = useState(true);
   const [showPivots, setShowPivots] = useState(true);
   const [showOsc, setShowOsc] = useState(true);
+  const [autoFitY, setAutoFitY] = useState(true);
   const [buffTab, setBuffTab] = useState('AUTO'); // AUTO | LONG | SHORT
 
   // 十字线悬浮读数
@@ -69,7 +70,20 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
   const chartHostRef = useRef(null);
   const chartApiRef = useRef(null);
+  const candleSeriesRef = useRef(null);
+  const autoFitYRef = useRef(true);
   const autoLoadedRef = useRef(false);
+
+  useEffect(() => {
+    autoFitYRef.current = autoFitY;
+    if (autoFitY) {
+      try {
+        candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
+      } catch {
+        // ignore
+      }
+    }
+  }, [autoFitY]);
 
   const loadSymbol = useCallback(async (sym, refresh = false) => {
     const clean = String(sym || 'ETH').trim().toUpperCase().replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '');
@@ -157,11 +171,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
 
-  const DEFAULT_BARS = 65;
+  const DEFAULT_VISIBLE_BARS = 170;
+  const RIGHT_OFFSET = 16;
+  const PIVOT_WINDOW_BARS = 70;
   const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
   const ema200Color = theme === 'light' ? '#f87171' : '#fca5a5'; // 浅红色
 
-  // ── 渲染 TradingView Lightweight Charts (v5 多窗格原生联动 · 极简清晰版) ──
+  // ── 渲染 TradingView Lightweight Charts (v5 多窗格原生联动 · 极简清晰全景版) ──
   useEffect(() => {
     const host = chartHostRef.current;
     if (!host || !active || !activeTfObj?.candles?.length) return undefined;
@@ -194,15 +210,16 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       rightPriceScale: {
         borderColor,
         autoScale: true,
-        scaleMargins: { top: 0.06, bottom: 0.06 },
+        scaleMargins: { top: 0.11, bottom: 0.11 },
       },
       timeScale: {
         borderColor,
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 4,
-        barSpacing: 12,
-        minBarSpacing: 5,
+        rightOffset: RIGHT_OFFSET,
+        barSpacing: 6.5,
+        minBarSpacing: 2.5,
+        fixLeftEdge: true,
       },
       handleScroll: {
         mouseWheel: true,
@@ -212,6 +229,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       },
       handleScale: {
         axisPressedMouseMove: { time: true, price: true },
+        axisDoubleClickReset: { time: true, price: true },
         mouseWheel: true,
         pinch: true,
       },
@@ -221,7 +239,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const candles = activeTfObj.candles;
     const total = candles.length;
     const latestCandle = candles[total - 1];
-    const visWindow = candles.slice(-DEFAULT_BARS);
+    const pivotWindow = candles.slice(-PIVOT_WINDOW_BARS);
 
     const pf = pricePrecision(activeTfObj.spot);
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -232,6 +250,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       wickDownColor: '#ef5350',
       priceFormat: { type: 'price', precision: pf.precision, minMove: pf.minMove },
     }, 0);
+    candleSeriesRef.current = candleSeries;
 
     candleSeries.setData(candles);
 
@@ -265,18 +284,18 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       }
     }
 
-    // 仅在当前窗口内标注「前高」「前低」射线（从极值 K 线向右画水平虚线射线，不占用右侧价格轴）
-    if (showPivots && visWindow.length >= 10) {
-      const winStartIdx = Math.max(0, total - DEFAULT_BARS);
+    // 仅在近期结构窗口内标注「前高」「前低」射线（从极值 K 线向右画水平虚线射线，不占用右侧价格轴）
+    if (showPivots && pivotWindow.length >= 10) {
+      const winStartIdx = Math.max(0, total - PIVOT_WINDOW_BARS);
       const winHighSwings = (activeTfObj.swings?.highs || []).filter((h) => h.index >= winStartIdx);
       const winLowSwings = (activeTfObj.swings?.lows || []).filter((l) => l.index >= winStartIdx);
 
-      // 当前窗口最高前高 & 最低前低（无摆动点时回退窗口极值 K 线）
+      // 当前近期结构最高前高 & 最低前低（无摆动点时回退窗口极值 K 线）
       let pivotHigh = winHighSwings.length
         ? winHighSwings.reduce((best, cur) => (cur.price > best.price ? cur : best), winHighSwings[0])
         : null;
       if (!pivotHigh) {
-        const bar = visWindow.reduce((best, cur) => (cur.high > best.high ? cur : best), visWindow[0]);
+        const bar = pivotWindow.reduce((best, cur) => (cur.high > best.high ? cur : best), pivotWindow[0]);
         pivotHigh = { time: bar.time, price: bar.high };
       }
 
@@ -284,7 +303,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         ? winLowSwings.reduce((best, cur) => (cur.price < best.price ? cur : best), winLowSwings[0])
         : null;
       if (!pivotLow) {
-        const bar = visWindow.reduce((best, cur) => (cur.low < best.low ? cur : best), visWindow[0]);
+        const bar = pivotWindow.reduce((best, cur) => (cur.low < best.low ? cur : best), pivotWindow[0]);
         pivotLow = { time: bar.time, price: bar.low };
       }
 
@@ -308,7 +327,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       drawRay(pivotHigh.time, pivotHigh.price, 'rgba(252, 165, 165, 0.72)');
       drawRay(pivotLow.time, pivotLow.price, 'rgba(110, 231, 183, 0.72)');
 
-      // 简洁标注：仅标当前窗口前高 / 前低 + 关键形态（15m 双底/双顶或最新一根 4H 长影线）
+      // 简洁标注：仅标近期结构前高 / 前低 + 关键形态（15m 双底/双顶或最新一根 4H/1H 长影线）
       const markers = [
         {
           time: pivotHigh.time,
@@ -384,16 +403,39 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       if (panes && panes[0] && panes[1]) {
         panes[0].setStretchFactor?.(0.8);
         panes[1].setStretchFactor?.(0.2);
-        panes[0].priceScale?.('right')?.applyOptions({ autoScale: true, scaleMargins: { top: 0.06, bottom: 0.06 } });
+        panes[0].priceScale?.('right')?.applyOptions({ autoScale: true, scaleMargins: { top: 0.11, bottom: 0.11 } });
       }
     }
 
-    // 默认展示最近 65 根 K 线（不压缩），用户可自由拖拽/缩放查看更多历史
-    if (total > DEFAULT_BARS) {
-      chart.timeScale().setVisibleLogicalRange({ from: total - DEFAULT_BARS, to: total + 3 });
-    } else {
-      chart.timeScale().fitContent();
-    }
+    // 每次进入/切换币种/切换周期自动定位为舒适全景视野（170 根 K 线 + 右侧留白 16 根，且强制纵轴自适应）
+    const applyDefaultViewport = () => {
+      try {
+        candleSeries.priceScale().setAutoScale(true);
+        const fromIdx = total > DEFAULT_VISIBLE_BARS ? total - DEFAULT_VISIBLE_BARS : 0;
+        chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: total + RIGHT_OFFSET });
+      } catch {
+        chart.timeScale().fitContent();
+      }
+    };
+    applyDefaultViewport();
+
+    // 往前拖拽/缩放历史 K 线时自动保持纵轴贴合可见 K 线的高低点，杜绝 K 线跑到框外被裁切
+    let fitRaf = 0;
+    const onVisibleLogicalRangeChange = () => {
+      if (!autoFitYRef.current || fitRaf) return;
+      fitRaf = requestAnimationFrame(() => {
+        fitRaf = 0;
+        try {
+          const ps = candleSeries.priceScale();
+          if (!ps.options().autoScale) {
+            ps.setAutoScale(true);
+          }
+        } catch {
+          // chart may already be disposed
+        }
+      });
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
 
     // 十字线悬浮回调
     const buildLegend = (bar) => {
@@ -437,7 +479,10 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
 
     return () => {
+      if (fitRaf) cancelAnimationFrame(fitRaf);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       if (ro) ro.disconnect();
+      candleSeriesRef.current = null;
       chartApiRef.current = null;
       chart.remove();
     };
@@ -449,17 +494,22 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const range = chart.timeScale().getVisibleLogicalRange();
     if (!range) return;
     const span = range.to - range.from;
-    const nextSpan = Math.max(20, Math.min(240, span * factor));
+    const nextSpan = Math.max(25, Math.min(380, span * factor));
     const right = range.to;
-    chart.timeScale().setVisibleLogicalRange({ from: right - nextSpan, to: right });
+    if (autoFitYRef.current) {
+      candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
+    }
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, right - nextSpan), to: right });
   };
 
   const resetChartView = () => {
     const chart = chartApiRef.current;
     const total = activeTfObj?.candles?.length || 0;
     if (!chart || !total) return;
-    if (total > DEFAULT_BARS) chart.timeScale().setVisibleLogicalRange({ from: total - DEFAULT_BARS, to: total + 4 });
-    else chart.timeScale().fitContent();
+    setAutoFitY(true);
+    candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
+    const fromIdx = total > DEFAULT_VISIBLE_BARS ? total - DEFAULT_VISIBLE_BARS : 0;
+    chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: total + RIGHT_OFFSET });
   };
 
   const displayBuffSide = buffTab === 'AUTO'
@@ -624,10 +674,11 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA21 / 200', 'ema')}
             {chipBtn(showPivots, () => setShowPivots((v) => !v), '前高 / 前低射线', 'piv')}
             {chipBtn(showOsc, () => setShowOsc((v) => !v), '副图超买超卖', 'osc')}
+            {chipBtn(autoFitY, () => setAutoFitY((v) => !v), '纵轴自适应', 'autofit')}
             <div className="crypto-zoom-group">
               <button type="button" onClick={() => zoomChart(0.72)} title="放大 K 线">＋</button>
               <button type="button" onClick={() => zoomChart(1.38)} title="缩小 K 线">－</button>
-              <button type="button" onClick={resetChartView} title="重置视野（65根）">⟲</button>
+              <button type="button" onClick={resetChartView} title="重置视野（170根）">⟲</button>
             </div>
           </div>
         </div>

@@ -237,7 +237,7 @@ async function cnOptionFetch(symbol,month='',opts={}){
       const response=await fetch(`${proxyBase}/api/cn-options?${params.toString()}`,{
         ...fetchOpts,
         cache:refresh?'no-store':'default',
-        signal:fetchOpts.signal||AbortSignal.timeout(10000),
+        signal:fetchOpts.signal||AbortSignal.timeout(18000),
       });
       if(response.ok)return response;
       lastResponse=response;
@@ -3262,8 +3262,8 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
         iv,
         stockPrice:spot,
         indexPrice:Number(payload?.indexPrice)||spot,
-        vol:Number(c.volume)||0,
-        oi:Number(c.openInterest)||0,
+        vol:c.volume!=null&&Number.isFinite(Number(c.volume))?Number(c.volume):null,
+        oi:c.openInterest!=null&&Number.isFinite(Number(c.openInterest))?Number(c.openInterest):null,
         annualPct,
         annualBidPct,
         profitProb:absDelta!=null?(1-absDelta)*100:null,
@@ -3280,21 +3280,39 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
       ?overrideTargets
       :(selectedSymbols.length?selectedSymbols:['510500','588000','MO']);
     setScanLoading(true);setScanErrors([]);
-    const all=[];const errs=[];
+    const all=[];const errs=[];const failedSyms=[];
     setScanStatus(`正在并发拉取 ${targets.map(s=>targetMeta(s).short).join(' / ')} 近月与次月期权链…`);
     const firstPass=await Promise.allSettled(targets.map(sym=>fetchCnOptionSnapshot(sym,'',false,true)));
     const nextTasks=[];
+    const collectFirst=(sym,payload)=>{
+      const norm=normalizeCnContracts(payload);
+      all.push(...norm);
+      const nearDte=norm[0]?.dte??30;
+      const months=(payload.months||[]).filter(m=>m!==payload.selectedMonth);
+      // 临近到期周（DTE < 10天）多拉一个后续月份，保证 15~75 天卖方合约充足
+      const forwardMonths=nearDte<10?months.slice(0,2):months.slice(0,1);
+      forwardMonths.forEach(m=>nextTasks.push({sym,month:m}));
+    };
     firstPass.forEach((res,idx)=>{
       const sym=targets[idx];
       if(res.status==='fulfilled'&&res.value?.contracts?.length){
-        all.push(...normalizeCnContracts(res.value));
-        const months=res.value.months||[];
-        const nextMonth=months.find(m=>m!==res.value.selectedMonth);
-        if(nextMonth)nextTasks.push({sym,month:nextMonth});
+        collectFirst(sym,res.value);
       }else{
-        errs.push(`${targetMeta(sym).short}(${sym}): ${res.reason?.message||'拉取失败'}`);
+        failedSyms.push({sym,reason:res.reason?.message||'拉取失败'});
       }
     });
+    // 对首轮偶发超时/抖动标的自动重试一次
+    if(failedSyms.length){
+      const retryPass=await Promise.allSettled(failedSyms.map(item=>fetchCnOptionSnapshot(item.sym,'',false,true)));
+      retryPass.forEach((res,idx)=>{
+        const {sym,reason}=failedSyms[idx];
+        if(res.status==='fulfilled'&&res.value?.contracts?.length){
+          collectFirst(sym,res.value);
+        }else{
+          errs.push(`${targetMeta(sym).short}(${sym}): ${res.reason?.message||reason}`);
+        }
+      });
+    }
     if(nextTasks.length){
       const secondPass=await Promise.allSettled(nextTasks.map(t=>fetchCnOptionSnapshot(t.sym,t.month,false,true)));
       secondPass.forEach((res)=>{
@@ -3362,7 +3380,7 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
       if(r.absDelta==null||r.absDelta<nMinD||r.absDelta>nMaxD){rej.delta++;continue;}
       if((nMinIv>0&&(r.iv==null||r.iv<nMinIv))||(nMaxIv<9999&&r.iv!=null&&r.iv>nMaxIv)){rej.iv++;continue;}
       if(r.annualPct==null||r.annualPct<nMinAnn){rej.annual++;continue;}
-      if(r.oi<nMinOi){rej.oi++;continue;}
+      if(r.oi!=null&&r.oi<nMinOi){rej.oi++;continue;}
       rows.push(r);
     }
     const dir=sortDir==='asc'?1:-1;
@@ -3685,7 +3703,7 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
                       <td style={{padding:'9px 6px'}}>{r.delta!=null?r.delta.toFixed(4):'—'}<div style={{fontSize:10,color:V('faint')}}>{r.profitProb!=null?`胜率 ${r.profitProb.toFixed(1)}%`:''}</div></td>
                       <td style={{padding:'9px 6px'}}>{r.iv!=null?`${r.iv.toFixed(1)}%`:'—'}</td>
                       <td style={{padding:'9px 6px',color:(r.cushionPct||0)>=8?ACC.profit:V('dim')}}>{r.cushionPct!=null?`${r.cushionPct.toFixed(1)}%`:'—'}</td>
-                      <td style={{padding:'9px 6px',color:V('dim')}}>{fmt(r.oi,0)}</td>
+                      <td style={{padding:'9px 6px',color:V('dim')}}>{r.oi!=null?fmt(r.oi,0):'—'}</td>
                       {onQuickAddOption&&(
                         <td style={{padding:'9px 6px',textAlign:'right'}} onClick={e=>e.stopPropagation()}>
                           <button type="button" className="opt-quick-add" onClick={()=>quickAddCnRow(r,'SELL')}>＋ 记仓</button>
@@ -3776,7 +3794,7 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
                           <td style={{padding:'8px 6px'}}>{r.delta!=null?r.delta.toFixed(4):'—'}</td>
                           <td style={{padding:'8px 6px'}}>{r.iv!=null?`${r.iv.toFixed(1)}%`:'—'}</td>
                           <td style={{padding:'8px 6px',color:(r.cushionPct||0)>=8?ACC.profit:V('dim')}}>{r.cushionPct!=null?`${r.cushionPct.toFixed(1)}%`:'—'}</td>
-                          <td style={{padding:'8px 6px',color:V('dim')}}>{fmt(r.oi,0)}</td>
+                          <td style={{padding:'8px 6px',color:V('dim')}}>{r.oi!=null?fmt(r.oi,0):'—'}</td>
                           {onQuickAddOption&&(
                             <td style={{padding:'8px 6px',textAlign:'right'}}>
                               <button type="button" className="opt-quick-add" onClick={()=>quickAddCnRow(r,'SELL')}>＋ 记仓</button>

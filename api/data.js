@@ -2774,8 +2774,8 @@ async function fetchCffexSinaMoChain(config, month, months) {
       `https://stock.finance.sina.com.cn/futures/api/openapi.php/OptionService.getOptionData?type=futures&product=mo&exchange=cffex&pinzhong=${encodeURIComponent(pinzhong)}`,
       {
         headers: { Accept: 'application/json,*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://stock.finance.sina.com.cn/' },
-        timeoutMs: 4500,
-        attempts: 1,
+        timeoutMs: 5500,
+        attempts: 2,
       },
     ).catch((err) => { throw new Error(`新浪MO期权链: ${err.message}`); }),
     fetchCnBenchmarkIndex(config.indexCode || '000852').catch(() => null),
@@ -2847,83 +2847,87 @@ async function fetchCffexOfficialMoChain(config, month, months) {
   const yymm = month.slice(2, 6);
   const prefix = `MO${yymm}-`;
   const expiry = thirdFriday(month);
-  const indexQuote = await fetchCnBenchmarkIndex(config.indexCode || '000852').catch(() => null);
-  let lastError = null;
-  for (let offset = 0; offset >= -7; offset -= 1) {
-    const dateStr = shanghaiDate(offset);
-    const ym = dateStr.slice(0, 7).replace('-', '');
-    const dd = dateStr.slice(8, 10);
-    const ymd = dateStr.replace(/-/g, '');
-    try {
+  const offsets = [0, -1, -2, -3];
+  const [indexQuote, csvResults] = await Promise.all([
+    fetchCnBenchmarkIndex(config.indexCode || '000852').catch(() => null),
+    Promise.allSettled(offsets.map(async (offset) => {
+      const dateStr = shanghaiDate(offset);
+      const ym = dateStr.slice(0, 7).replace('-', '');
+      const dd = dateStr.slice(8, 10);
+      const ymd = dateStr.replace(/-/g, '');
       const buf = await fetchUpstream(
         `http://www.cffex.com.cn/sj/hqsj/rtj/${ym}/${dd}/${ymd}_1.csv`,
-        { headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'http://www.cffex.com.cn/' }, timeoutMs: 4500, attempts: 1 },
+        { headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'http://www.cffex.com.cn/' }, timeoutMs: 3200, attempts: 1 },
         'arrayBuffer',
       );
       const text = new TextDecoder('gb18030').decode(buf);
       const lines = text.split(/\r?\n/).filter((line) => line.startsWith(prefix));
-      if (!lines.length) continue;
-      const dte = daysUntil(expiry, dateStr);
-      const contracts = lines.map((line) => {
-        const f = line.split(',');
-        const code = String(f[0] || '').trim();
-        const match = /^MO\d{4}-([CP])-(\d+(?:\.\d+)?)$/.exec(code);
-        if (!match) return null;
-        const type = match[1];
-        const strike = marketNumber(match[2]);
-        const close = marketNumber(f[8]);
-        const settlement = marketNumber(f[9]);
-        const prevSettlement = marketNumber(f[10]);
-        const delta = marketNumber(f[13]);
-        return {
-          code,
-          name: code,
-          type,
-          strike,
-          multiplier: config.multiplier,
-          expiry,
-          dte,
-          bidSize: null,
-          bid: null,
-          ask: null,
-          askSize: null,
-          last: close > 0 ? close : (settlement > 0 ? settlement : null),
-          settlement: settlement > 0 ? settlement : null,
-          previousSettlement: prevSettlement > 0 ? prevSettlement : null,
-          changePct: prevSettlement > 0 && close > 0 ? Number(((close - prevSettlement) / prevSettlement * 100).toFixed(2)) : null,
-          volume: marketNumber(f[4]),
-          openInterest: marketNumber(f[6]),
-          delta: delta != null ? (type === 'P' ? -Math.abs(delta) : Math.abs(delta)) : null,
-          quoteTime: dateStr,
-          contractStyle: 'M',
-          priceSource: 'cffex-official-close',
-        };
-      }).filter(Boolean);
-      if (!contracts.length) continue;
-      const underlyingPrice = indexQuote?.price || null;
-      return {
-        ...config,
-        assetType: 'option-chain',
-        currency: 'CNY',
-        months,
-        selectedMonth: month,
-        underlyingPrice,
-        underlyingQuoteTime: indexQuote?.quoteTime || dateStr,
-        underlyingSource: indexQuote?.source || 'cffex-official-close',
-        quoteTime: dateStr,
-        contracts: underlyingPrice > 0 ? enrichLocalGreeks(contracts, underlyingPrice) : contracts,
-        delayed: true,
-        source: 'cffex-official-close',
-        freshness: 'official-close',
-        receivedAt: new Date().toISOString(),
-        notice: `中金所中证1000股指期权官方日终行情（${dateStr}，乘数 ¥100/点，含官方 Delta）。`,
-        greekNote: 'IV 按结算/收盘价以 Black-Scholes 反推，仅供研究。',
-      };
-    } catch (err) {
-      lastError = new Error(`中金所官方CSV: ${err.message}`);
-    }
+      if (!lines.length) throw new Error('empty');
+      return { dateStr, lines };
+    })),
+  ]);
+  const hit = csvResults.find((r) => r.status === 'fulfilled' && r.value?.lines?.length);
+  if (!hit) {
+    const firstErr = csvResults.find((r) => r.status === 'rejected')?.reason?.message || '无可用官方 CSV';
+    throw new Error(`中金所官方CSV: ${firstErr}`);
   }
-  throw lastError || new Error(`${config.symbol} ${month} 中金所官方行情为空`);
+  const { dateStr, lines } = hit.value;
+  const dte = daysUntil(expiry, dateStr);
+  const contracts = lines.map((line) => {
+    const f = line.split(',');
+    const code = String(f[0] || '').trim();
+    const match = /^MO\d{4}-([CP])-(\d+(?:\.\d+)?)$/.exec(code);
+    if (!match) return null;
+    const type = match[1];
+    const strike = marketNumber(match[2]);
+    const close = marketNumber(f[8]);
+    const settlement = marketNumber(f[9]);
+    const prevSettlement = marketNumber(f[10]);
+    const delta = marketNumber(f[13]);
+    return {
+      code,
+      name: code,
+      type,
+      strike,
+      multiplier: config.multiplier,
+      expiry,
+      dte,
+      bidSize: null,
+      bid: null,
+      ask: null,
+      askSize: null,
+      last: close > 0 ? close : (settlement > 0 ? settlement : null),
+      settlement: settlement > 0 ? settlement : null,
+      previousSettlement: prevSettlement > 0 ? prevSettlement : null,
+      changePct: prevSettlement > 0 && close > 0 ? Number(((close - prevSettlement) / prevSettlement * 100).toFixed(2)) : null,
+      volume: marketNumber(f[4]),
+      openInterest: marketNumber(f[6]),
+      delta: delta != null ? (type === 'P' ? -Math.abs(delta) : Math.abs(delta)) : null,
+      quoteTime: dateStr,
+      contractStyle: 'M',
+      priceSource: 'cffex-official-close',
+    };
+  }).filter(Boolean);
+  if (!contracts.length) throw new Error(`${config.symbol} ${month} 中金所官方行情为空`);
+  const underlyingPrice = indexQuote?.price || null;
+  return {
+    ...config,
+    assetType: 'option-chain',
+    currency: 'CNY',
+    months,
+    selectedMonth: month,
+    underlyingPrice,
+    underlyingQuoteTime: indexQuote?.quoteTime || dateStr,
+    underlyingSource: indexQuote?.source || 'cffex-official-close',
+    quoteTime: dateStr,
+    contracts: underlyingPrice > 0 ? enrichLocalGreeks(contracts, underlyingPrice) : contracts,
+    delayed: true,
+    source: 'cffex-official-close',
+    freshness: 'official-close',
+    receivedAt: new Date().toISOString(),
+    notice: `中金所中证1000股指期权官方日终行情（${dateStr}，乘数 ¥100/点，含官方 Delta）。`,
+    greekNote: 'IV 按结算/收盘价以 Black-Scholes 反推，仅供研究。',
+  };
 }
 
 async function fetchCffexChain(config, requestedMonth, realtime = true) {
@@ -3927,7 +3931,7 @@ module.exports = async function handler(req, res) {
     const url = new URL(reqUrl, 'http://localhost');
     const rawSym = String(url.searchParams.get('symbol') || 'ETH').trim().toUpperCase();
     const sym = rawSym.replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '') || 'ETH';
-    const limit = Math.min(300, Math.max(60, Number(url.searchParams.get('limit')) || 260));
+    const limit = Math.min(480, Math.max(60, Number(url.searchParams.get('limit')) || 420));
     const force = url.searchParams.get('refresh') === '1';
     const allowed = new Set(['4h', '1h', '15m', '5m']);
     const rawIntervals = url.searchParams.get('intervals') || url.searchParams.get('interval') || '4h,1h,15m';
@@ -3941,17 +3945,23 @@ module.exports = async function handler(req, res) {
     if (!globalThis.__cryptoKlineCache) globalThis.__cryptoKlineCache = new Map();
     const cache = globalThis.__cryptoKlineCache;
 
-    const parseOkx = (rows) => (rows || [])
-      .map((r) => ({
-        time: Math.floor(Number(r[0]) / 1000),
-        open: Number(r[1]),
-        high: Number(r[2]),
-        low: Number(r[3]),
-        close: Number(r[4]),
-        volume: Number(r[5]) || 0,
-      }))
-      .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
-      .sort((a, b) => a.time - b.time);
+    const parseOkx = (rows) => {
+      const byTime = new Map();
+      for (const r of rows || []) {
+        const time = Math.floor(Number(r[0]) / 1000);
+        const close = Number(r[4]);
+        if (!Number.isFinite(time) || !Number.isFinite(close) || !(close > 0)) continue;
+        byTime.set(time, {
+          time,
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close,
+          volume: Number(r[5]) || 0,
+        });
+      }
+      return [...byTime.values()].sort((a, b) => a.time - b.time);
+    };
 
     const fetchSingleInterval = async (iv) => {
       const ck = `${sym}:${iv}:${limit}`;
@@ -3960,18 +3970,38 @@ module.exports = async function handler(req, res) {
         return { ...hit.val, cached: true };
       }
       const errs = [];
-      // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖)
+      // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根自动翻页补齐，确保 EMA200 贯通全图)
       for (const suffix of ['-USDT-SWAP', '-USDT']) {
         try {
           const instId = `${sym}${suffix}`;
+          const firstLimit = Math.min(300, limit);
           const r = await fetch(
-            `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${limit}`,
+            `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${firstLimit}`,
             { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
           );
           if (r.ok) {
             const j = await r.json();
             if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
-              const candles = parseOkx(j.data);
+              let rawRows = j.data;
+              if (limit > 300 && j.data.length >= 280) {
+                const oldestMs = j.data[j.data.length - 1]?.[0];
+                const extraLimit = Math.min(200, limit - 300 + 20);
+                if (oldestMs) {
+                  try {
+                    const r2 = await fetch(
+                      `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${encodeURIComponent(oldestMs)}&limit=${extraLimit}`,
+                      { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4000) }
+                    );
+                    if (r2.ok) {
+                      const j2 = await r2.json();
+                      if (j2?.code === '0' && Array.isArray(j2.data) && j2.data.length) {
+                        rawRows = [...rawRows, ...j2.data];
+                      }
+                    }
+                  } catch {}
+                }
+              }
+              const candles = parseOkx(rawRows).slice(-limit);
               const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
               cache.set(ck, { ts: Date.now(), val });
               return { ...val, cached: false };
