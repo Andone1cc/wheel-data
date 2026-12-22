@@ -4201,13 +4201,50 @@ module.exports = async function handler(req, res) {
         .then((r) => (r.ok ? r.text() : ''))
         .catch(() => '');
 
-      const emFutTask = fetch('https://futsseapi.eastmoney.com/list/220?orderBy=ccl&sort=desc&pageSize=80&pageIndex=0', {
-        headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT },
-        signal: AbortSignal.timeout(5500),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((j) => (Array.isArray(j?.list) ? j.list : []))
-        .catch(() => []);
+      const fetchLiveEmFutures = async () => {
+        const emHeaders = { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT };
+        const map = new Map();
+        const ingestItem = (item) => {
+          const dm = String(item?.dm || '').toUpperCase();
+          if (/^(IC|IM|IF|IH)\d{4}$/.test(dm) && (Number(item?.p) > 0 || Number(item?.rp) > 0)) {
+            map.set(dm, item);
+          }
+        };
+
+        // 源 1：东财中金所全量列表（最多尝试 2 次，防单次偶发抖动）
+        for (let attempt = 0; attempt < 2 && map.size < 12; attempt += 1) {
+          try {
+            const j = await fetch('https://futsseapi.eastmoney.com/list/220?orderBy=ccl&sort=desc&pageSize=80&pageIndex=0', {
+              headers: emHeaders,
+              signal: AbortSignal.timeout(attempt === 0 ? 4500 : 5000),
+            }).then((r) => (r.ok ? r.json() : null));
+            for (const item of j?.list || []) ingestItem(item);
+          } catch {}
+        }
+        if (map.size >= 12) return { map, source: 'em-list' };
+
+        // 源 2：东财单合约静态快照接口（futsseapi /static/220_<code>_qt），仅补缺失合约
+        const needed = PRODUCTS.flatMap((p) => activeMonths.map((am) => `${p.code}${am.month.slice(2)}`))
+          .filter((code) => !map.has(code));
+        if (needed.length) {
+          const settled = await Promise.all(
+            needed.map((code) =>
+              fetch(`https://futsseapi.eastmoney.com/static/220_${encodeURIComponent(code)}_qt`, {
+                headers: emHeaders,
+                signal: AbortSignal.timeout(4000),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((j) => j?.qt || null)
+                .catch(() => null)
+            )
+          );
+          for (const qt of settled) if (qt) ingestItem(qt);
+        }
+        if (map.size >= 12) return { map, source: 'em-static' };
+
+        return { map, source: map.size > 0 ? 'em-partial' : 'em-empty' };
+      };
+      const emFutTask = fetchLiveEmFutures();
 
       const fetchSpotHistOne = async (p) => {
         // 源 1：腾讯 proxy.finance.qq.com 日线（香港云端最稳，无 WAF；460 日确保 1 年窗口内 EMA200 全程贯通）
@@ -4466,22 +4503,19 @@ module.exports = async function handler(req, res) {
             return { spotHistMap: sMap, spotBarsMap: sBarsMap, futHistMap: fMap, histMeta: meta };
           })();
 
-      const [qtRaw, emList, { spotHistMap, spotBarsMap, futHistMap, histMeta }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
+      const [qtRaw, emFutRes, { spotHistMap, spotBarsMap, futHistMap, histMeta }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
 
       const qtMap = new Map();
       for (const line of String(qtRaw || '').split('\n')) {
         const m = line.match(/v_([^=]+)="([^"]*)"/);
         if (m && m[2]) qtMap.set(m[1], m[2].split('~'));
       }
-      const emMap = new Map();
-      for (const item of emList || []) {
-        const dm = String(item?.dm || '').toUpperCase();
-        if (/^(IC|IM|IF|IH)\d{4}$/.test(dm)) emMap.set(dm, item);
-      }
+      const emMap = emFutRes?.map instanceof Map ? emFutRes.map : new Map();
+      let liveFutSource = emFutRes?.source || 'em-empty';
 
-      // 若东财期指接口偶发为空，回退新浪 hq.sinajs.cn
+      // 源 3：若东财实时接口均未拿齐，回退新浪 hq.sinajs.cn
       const sinaMap = new Map();
-      if (emMap.size < 8) {
+      if (emMap.size < 12) {
         const sinaKeys = [
           ...PRODUCTS.map((p) => p.indexCode),
           ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
@@ -4493,6 +4527,62 @@ module.exports = async function handler(req, res) {
         for (const line of String(sinaRaw || '').split('\n')) {
           const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
           if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
+        }
+        if (sinaMap.size >= 12) liveFutSource = emMap.size > 0 ? `${liveFutSource}+sina` : 'sina-hq';
+      }
+
+      // 源 4：内存 / Redis 当日实时期货快照兜底（防止收盘后或云端瞬时抖动丢数据）
+      const redisUrlLive = process.env.UPSTASH_REDIS_REST_URL;
+      const redisTokenLive = process.env.UPSTASH_REDIS_REST_TOKEN;
+      const REDIS_LIVE_KEY = 'cn_futures_live_v1';
+      if (emMap.size >= 12) {
+        const compactEntries = [...emMap.entries()].map(([dm, item]) => [
+          dm,
+          {
+            dm,
+            p: Number(item.p) || Number(item.rp) || 0,
+            rp: Number(item.rp) || Number(item.p) || 0,
+            o: Number(item.o) || 0,
+            h: Number(item.h) || 0,
+            l: Number(item.l) || 0,
+            qrspj: Number(item.qrspj) || 0,
+            zjsj: Number(item.zjsj) || 0,
+            zdf: item.zdf,
+            vol: Number(item.vol) || 0,
+            ccl: Number(item.ccl) || 0,
+            mrj: Number(item.mrj) || 0,
+            mcj: Number(item.mcj) || 0,
+            jysj: item.jysj || '',
+          },
+        ]);
+        const liveSnap = { savedDate: today, ts: Date.now(), items: compactEntries };
+        globalThis.__cnFuturesLiveSnap = liveSnap;
+        if (redisUrlLive && redisTokenLive && (!globalThis.__cnFuturesLiveSavedTs || Date.now() - globalThis.__cnFuturesLiveSavedTs > 60 * 1000)) {
+          globalThis.__cnFuturesLiveSavedTs = Date.now();
+          await Promise.race([
+            redisSet(redisUrlLive, redisTokenLive, REDIS_LIVE_KEY, JSON.stringify(liveSnap)).catch(() => false),
+            new Promise((resolve) => setTimeout(resolve, 900)),
+          ]);
+        }
+      } else if (sinaMap.size < 12) {
+        let snap = globalThis.__cnFuturesLiveSnap?.savedDate === today ? globalThis.__cnFuturesLiveSnap : null;
+        if (!snap && redisUrlLive && redisTokenLive) {
+          try {
+            const raw = await Promise.race([
+              redisGet(redisUrlLive, redisTokenLive, REDIS_LIVE_KEY),
+              new Promise((resolve) => setTimeout(() => resolve(null), 1800)),
+            ]);
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed?.savedDate === today && Array.isArray(parsed.items)) snap = parsed;
+            }
+          } catch {}
+        }
+        if (snap?.items?.length) {
+          for (const [dm, item] of snap.items) {
+            if (!emMap.has(dm)) emMap.set(dm, item);
+          }
+          liveFutSource = 'live-snap-fb';
         }
       }
 
@@ -4554,25 +4644,30 @@ module.exports = async function handler(req, res) {
           const histEntry = futHistMap.get(`${p.code}:${am.roleKey}`);
           const lastHistBar = histEntry?.rows?.length ? histEntry.rows[histEntry.rows.length - 1] : null;
 
-          const emLast = Number(em?.p) || Number(em?.rp) || Number(em?.qrspj) || null;
+          const emLast = Number(em?.p) || Number(em?.rp) || null;
+          const sinaLast = Number(f[3]) || null;
+          const liveLast = emLast || sinaLast || null;
+          const isLive = Boolean(liveLast && liveLast > 0);
           const emPrevSettle = Number(em?.zjsj) || Number(em?.qrspj) || null;
-          const last = emLast || Number(f[3]) || Number(f[13]) || Number(f[14]) || Number(lastHistBar?.c) || null;
+          // 严禁跨日期混算：实时价缺失时，只用历史同日现货收盘价配对，绝不用今日现货减昨日尾盘期货！
+          const last = isLive ? liveLast : (Number(lastHistBar?.c) || null);
           const prevSettle = emPrevSettle || Number(f[14]) || Number(f[13]) || Number(lastHistBar?.c) || null;
-          const quoteDate = f[36] || spotDate;
-          const quoteTime = fmtJysj(em?.jysj) || f[37] || spotTime;
+          const quoteDate = isLive ? (f[36] || spotDate) : (lastHistBar?.d || spotDate);
+          const quoteTime = isLive ? (fmtJysj(em?.jysj) || f[37] || spotTime) : '收盘';
+          const refSpot = isLive ? spotLast : (idxDayMap.get(quoteDate) || spotLast);
           const expiry = thirdFriday(am.month);
           const dte = Math.max(1, daysUntil(expiry, quoteDate));
-          const basis = last && spotLast ? Number((last - spotLast).toFixed(2)) : null;
-          const basisPct = basis != null && spotLast ? Number(((basis / spotLast) * 100).toFixed(3)) : null;
-          const annualDiscountPct = basis != null && spotLast && dte > 0
-            ? Number(((-(basis / spotLast) * (365 / dte)) * 100).toFixed(2))
+          const basis = last && refSpot ? Number((last - refSpot).toFixed(2)) : null;
+          const basisPct = basis != null && refSpot ? Number(((basis / refSpot) * 100).toFixed(3)) : null;
+          const annualDiscountPct = basis != null && refSpot && dte > 0
+            ? Number(((-(basis / refSpot) * (365 / dte)) * 100).toFixed(2))
             : null;
           const notionalCny = last ? Math.round(last * p.multiplier) : null;
           const marginEstCny = notionalCny ? Math.round(notionalCny * p.marginRate) : null;
           const idleCashCny = notionalCny && marginEstCny ? notionalCny - marginEstCny : null;
-          const chgPct = Number.isFinite(Number(em?.zdf)) && em?.zdf !== '-'
+          const chgPct = isLive && Number.isFinite(Number(em?.zdf)) && em?.zdf !== '-'
             ? Number(Number(em.zdf).toFixed(2))
-            : (last && prevSettle ? Number((((last - prevSettle) / prevSettle) * 100).toFixed(2)) : null);
+            : (isLive && last && prevSettle ? Number((((last - prevSettle) / prevSettle) * 100).toFixed(2)) : null);
           contracts.push({
             code,
             month: am.month,
@@ -4580,6 +4675,7 @@ module.exports = async function handler(req, res) {
             roleKey: am.roleKey,
             expiry,
             dte,
+            isLive,
             open: Number(em?.o) || Number(f[0]) || null,
             high: Number(em?.h) || Number(f[1]) || null,
             low: Number(em?.l) || Number(f[2]) || null,
@@ -4613,7 +4709,7 @@ module.exports = async function handler(req, res) {
         const rollMatrix = rollPairs.map(([rk1, rk2, label]) => {
           const near = byRole[rk1];
           const far = byRole[rk2];
-          if (!near?.last || !far?.last || !spotLast) return null;
+          if (!near?.last || !far?.last || !spotLast || near.quoteDate !== far.quoteDate) return null;
           const extraDays = Math.max(1, far.dte - near.dte);
           const spread = Number((far.last - near.last).toFixed(2));
           const spreadPct = Number(((spread / spotLast) * 100).toFixed(3));
@@ -4652,8 +4748,8 @@ module.exports = async function handler(req, res) {
             const annualDiscountPct = Number(((-(basis / idxClose) * (365 / dte)) * 100).toFixed(2));
             byDate.set(d, { date: d, spot: idxClose, futures: futClose, dte, basis, basisPct, annualDiscountPct });
           }
-          // 补齐当日实时盘中点
-          if (liveC?.last && spotLast && liveC.quoteDate) {
+          // 仅在拿到当日真实实时期货价时才叠加盘中/收盘实时点，杜绝跨日假跳水
+          if (liveC?.isLive && liveC?.last && spotLast && liveC.quoteDate) {
             byDate.set(liveC.quoteDate, {
               date: liveC.quoteDate,
               spot: spotLast,
@@ -4725,18 +4821,22 @@ module.exports = async function handler(req, res) {
       const hasFullHist =
         (productsOut.IM?.history?.q1?.length || 0) >= 20 &&
         (productsOut.IC?.history?.q1?.length || 0) >= 20;
+      const hasLiveFutures =
+        (productsOut.IM?.contracts || []).filter((c) => c.isLive).length >= 4 &&
+        (productsOut.IC?.contracts || []).filter((c) => c.isLive).length >= 4;
       const payload = {
         asOfDate: today,
         activeMonths,
         products: productsOut,
+        liveFutSource,
         histMeta,
         source: '东财/腾讯实时行情 + 多源历史日线',
         fetchedAt: new Date().toISOString(),
       };
-      if (hasFullHist) {
+      if (hasFullHist && hasLiveFutures) {
         globalThis.__cnFuturesCache = { ts: Date.now(), payload };
       }
-      res.setHeader('Cache-Control', force || !hasFullHist ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=45');
+      res.setHeader('Cache-Control', force || !hasFullHist || !hasLiveFutures ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=45');
       return res.status(200).json({ ...payload, cached: false });
     } catch (e) {
       return res.status(502).json({ error: '股指期货贴水数据拉取失败', detail: e.message });
