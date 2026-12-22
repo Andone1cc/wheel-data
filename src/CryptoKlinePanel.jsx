@@ -13,11 +13,13 @@ import {
   CORE_CRYPTO_WATCHLIST,
   CRYPTO_TIMEFRAMES,
   analyzeMultiTimeframe,
+  computePositionSizing,
   formatCryptoPrice,
   pricePrecision,
 } from './cryptoQuant.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
+const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
 
 function getApiBase() {
   if (typeof window === 'undefined') return DEFAULT_CLOUD_URL;
@@ -27,6 +29,16 @@ function getApiBase() {
     return localStorage.getItem('whl-cloud-url') || DEFAULT_CLOUD_URL;
   } catch {
     return DEFAULT_CLOUD_URL;
+  }
+}
+
+function loadSavedEquity() {
+  if (typeof window === 'undefined') return 1000;
+  try {
+    const v = Number(localStorage.getItem(EQUITY_STORAGE_KEY));
+    return Number.isFinite(v) && v >= 50 ? v : 1000;
+  } catch {
+    return 1000;
   }
 }
 
@@ -48,6 +60,14 @@ async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], 
   return data;
 }
 
+function formatQty(qty) {
+  const n = Number(qty);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 100) return n.toFixed(2);
+  if (n >= 1) return n.toFixed(3);
+  return n.toFixed(4);
+}
+
 export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [symbol, setSymbol] = useState('BTC');
   const [customInput, setCustomInput] = useState('');
@@ -58,13 +78,18 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [scanLoading, setScanLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // 图表叠加层开关（简洁模式）
+  // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
-  const [showPivots, setShowPivots] = useState(true);
-  const [showStructure, setShowStructure] = useState(true);
+  const [showKeyLevels, setShowKeyLevels] = useState(true);
+  const [showSignals, setShowSignals] = useState(true);
+  const [showPlanLines, setShowPlanLines] = useState(true);
   const [showOsc, setShowOsc] = useState(true);
   const [autoFitY, setAutoFitY] = useState(true);
+
+  // AI 建议视角 & 实盘资金控仓参数
   const [buffTab, setBuffTab] = useState('AUTO'); // AUTO | LONG | SHORT
+  const [stopTier, setStopTier] = useState('PRIMARY'); // PRIMARY (主档结构SL) | WIDE (宽档防扫SL)
+  const [accountEquity, setAccountEquity] = useState(loadSavedEquity);
 
   // 十字线悬浮读数
   const [hoverInfo, setHoverInfo] = useState(null);
@@ -75,6 +100,16 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const displayCountRef = useRef(0);
   const autoFitYRef = useRef(true);
   const autoLoadedRef = useRef(false);
+
+  const updateEquity = (val) => {
+    const n = Math.max(0, Number(val) || 0);
+    setAccountEquity(n);
+    try {
+      if (n >= 50) localStorage.setItem(EQUITY_STORAGE_KEY, String(n));
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     autoFitYRef.current = autoFitY;
@@ -110,7 +145,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     loadSymbol('BTC', false);
   }, [active, loadSymbol]);
 
-  // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 雷达；非当前主商标的用 300 根加速扫描）
+  // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 与 AI 决策雷达）
   const scanAllWatchlist = async () => {
     if (scanLoading) return;
     setScanLoading(true);
@@ -157,7 +192,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     loadSymbol(clean, false);
   };
 
-  // 计算已加载币种的多周期 Buff 汇总（用于顶部标的卡片亮灯）
+  // 计算已加载币种的多周期 Buff + AI 风控诊断汇总
   const analysisMap = useMemo(() => {
     const out = {};
     Object.entries(dataMap).forEach(([sym, payload]) => {
@@ -173,6 +208,39 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const activeAnalysis = analysisMap[symbol] || null;
   const activeTfObj = activeAnalysis?.tf?.[timeframe] || null;
 
+  // 当前查看的方向（默认跟随 AI 综合推荐，也可手动切换审视做多 / 做空预案）
+  const activeSide = buffTab === 'AUTO'
+    ? (activeAnalysis?.aiAdvice?.side || 'LONG')
+    : buffTab;
+  const activeEval = activeAnalysis?.evalBySide?.[activeSide] || activeAnalysis?.aiAdvice || null;
+  const activePlan = activeEval?.plan || activeAnalysis?.tradePlan || null;
+  const activeBuffList = activeSide === 'SHORT'
+    ? (activeAnalysis?.shortBuffs || [])
+    : (activeAnalysis?.longBuffs || []);
+
+  // 根据选定止损档位（主档 / 宽档）计算实盘以损定仓参数
+  const activeStopPrice = activePlan
+    ? (stopTier === 'WIDE' ? activePlan.wideStopLoss : activePlan.stopLoss)
+    : 0;
+  const activeStopLabel = activePlan
+    ? (stopTier === 'WIDE' ? activePlan.wideStopLabel : activePlan.stopLabel)
+    : '';
+  const effectiveRiskPct = activeEval
+    ? (activeEval.riskPctOfAccount > 0 ? activeEval.riskPctOfAccount : activeEval.plannedRiskPct)
+    : 0;
+  const sizing = useMemo(() => {
+    if (!activePlan) return null;
+    return computePositionSizing(
+      accountEquity,
+      effectiveRiskPct,
+      activePlan.entry,
+      activeStopPrice,
+      activePlan.target1,
+      activePlan.target2,
+      activePlan.side
+    );
+  }, [accountEquity, effectiveRiskPct, activePlan, activeStopPrice]);
+
   // 若切换到 5m 时还没拉过 5m，或从扫描列表切进来只有 300 根浅历史，自动补拉完整 800 根（确保 EMA200 长回溯贯通）
   useEffect(() => {
     if (!active || !symbol) return;
@@ -185,12 +253,12 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
 
   const DEFAULT_VISIBLE_BARS = 170;
-  const RIGHT_OFFSET = 16;
+  const RIGHT_OFFSET = 30;
   const PIVOT_WINDOW_BARS = 70;
   const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
   const ema200Color = theme === 'light' ? '#dc2626' : '#f85e5e'; // 鲜明红色
 
-  // ── 渲染 TradingView Lightweight Charts (v5 多窗格原生联动 · 极简清晰全景版) ──
+  // ── 渲染 TradingView Lightweight Charts（多窗格联动 + 跨周期关键位置 + 关键信号 + 计划 SL/T1/T2 线）──
   useEffect(() => {
     const host = chartHostRef.current;
     if (!host || !active || !activeTfObj?.candles?.length) return undefined;
@@ -235,22 +303,21 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         fixLeftEdge: true,
       },
       handleScroll: {
-        mouseWheel: false, // 禁用滚轮防误触，上下滑页面更顺手
+        mouseWheel: false,
         pressedMouseMove: true,
         horzTouchDrag: true,
         vertTouchDrag: false,
       },
       handleScale: {
-        axisPressedMouseMove: { time: true, price: true }, // 仅支持右侧价格轴/底部时间轴按住拖动缩放
+        axisPressedMouseMove: { time: true, price: true },
         axisDoubleClickReset: { time: true, price: true },
-        mouseWheel: false, // 禁用滚轮缩放防误触
+        mouseWheel: false,
         pinch: true,
       },
     });
     chartApiRef.current = chart;
 
     const rawCandles = activeTfObj.candles;
-    // 前 200 根仅用于预热 EMA200；当总根数充足时从 EMA200 起点开始展示，确保往前拖到底 EMA200 始终连续不断档（满 600 根历史）
     const canTrimWarmup = rawCandles.length >= 360 && activeTfObj.ema200?.length >= 160;
     const displayStartTime = canTrimWarmup ? activeTfObj.ema200[0].time : rawCandles[0].time;
     const candles = canTrimWarmup ? rawCandles.filter((c) => c.time >= displayStartTime) : rawCandles;
@@ -258,6 +325,14 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     displayCountRef.current = total;
     const latestCandle = candles[total - 1];
     const pivotWindow = candles.slice(-PIVOT_WINDOW_BARS);
+
+    // 计算当前默认视野的高低范围，防止远距参考线挤压主图 K 线纵轴
+    const visSlice = candles.slice(-DEFAULT_VISIBLE_BARS);
+    const visHigh = Math.max(...visSlice.map((c) => c.high));
+    const visLow = Math.min(...visSlice.map((c) => c.low));
+    const visSpan = Math.max(visHigh - visLow, latestCandle.close * 0.03);
+    const isNearVisible = (price, padFactor = 0.28) =>
+      Number.isFinite(price) && price >= visLow - visSpan * padFactor && price <= visHigh + visSpan * padFactor;
 
     const displayEma21 = canTrimWarmup ? activeTfObj.ema21.filter((x) => x.time >= displayStartTime) : activeTfObj.ema21;
     const displayEma200 = canTrimWarmup ? activeTfObj.ema200.filter((x) => x.time >= displayStartTime) : activeTfObj.ema200;
@@ -273,14 +348,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       priceFormat: { type: 'price', precision: pf.precision, minMove: pf.minMove },
     }, 0);
     candleSeriesRef.current = candleSeries;
-
     candleSeries.setData(candles);
 
     const ema21Map = new Map(displayEma21.map((x) => [x.time, x.value]));
     const ema200Map = new Map(displayEma200.map((x) => [x.time, x.value]));
     const oscMap = new Map(displayOsc.map((x) => [x.time, x]));
 
-    // 仅保留 EMA21（浅绿）与 EMA200（浅红）；均不参与纵轴自适应缩放（等价 TradingView「仅缩放价格图表」），彻底避免 K 线上下被挤压！
+    // 1) EMA21（浅绿）与 EMA200（鲜红）
     if (showEma) {
       if (displayEma21.length) {
         const s21 = chart.addSeries(LineSeries, {
@@ -306,9 +380,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       }
     }
 
-    // 收集所有主图标注（按时间去重合并，防止文字重叠）
+    // 收集所有主图标注（按时间去重合并，防文字重叠）
     const markers = [];
-    const markerByKey = new Map(); // key = `${time}:${position}`
+    const markerByKey = new Map();
     const upsertMarker = (m) => {
       if (!m?.time || m.time < displayStartTime) return;
       const key = `${m.time}:${m.position}`;
@@ -329,8 +403,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       }
     };
 
-    // 1) 结构高低点（HH / HL / LH / LL）折线段 + 15m 双底/双顶 W/M 形态线段与颈线
-    if (showStructure) {
+    // 2) 关键信号叠加：HH/HL/LH/LL 结构折线 + 15m 双底双顶/次低次高/破立21触发 + 4H 极值超买超卖 + 长影线
+    if (showSignals) {
       const structPts = (activeTfObj.structurePivots || []).filter((p) => p.time >= displayStartTime);
       if (structPts.length >= 2) {
         const dedupStruct = [];
@@ -381,8 +455,37 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         }
       }
 
-      // 15m 双底（W底①→颈线→W底②）或 双顶（M顶①→颈线→M顶②）：整张图仅保留最新 1 组活跃有效形态，杜绝多组重叠加干扰
-      if (timeframe === '15m' && activeTfObj.pattern15m?.visualPatterns?.length) {
+      // 4H 近期超买 / 超卖极值信号标注
+      if (timeframe === '4h' && activeTfObj.extremePoints?.length) {
+        activeTfObj.extremePoints.slice(-3).forEach((ep) => {
+          upsertMarker({
+            time: ep.time,
+            position: ep.side === 'BULL' ? 'belowBar' : 'aboveBar',
+            color: ep.side === 'BULL' ? '#3dd68c' : '#f87171',
+            shape: 'circle',
+            text: ep.side === 'BULL' ? `超卖(${ep.rsi})` : `超买(${ep.rsi})`,
+            priority: 3,
+          });
+        });
+      }
+
+      // 4H / 1H 近期显著长影线信号标注（近 8 根内最新 2 根）
+      if (timeframe === '4h' || timeframe === '1h') {
+        (activeTfObj.wicks || []).filter((w) => w.barsAgo <= 8).slice(-2).forEach((w) => {
+          upsertMarker({
+            time: w.time,
+            position: w.side === 'BULL' ? 'belowBar' : 'aboveBar',
+            color: w.side === 'BULL' ? '#2dd4bf' : '#fb923c',
+            shape: 'circle',
+            text: w.side === 'BULL' ? `下影${w.wickRatio}%` : `上影${w.wickRatio}%`,
+            priority: 3,
+          });
+        });
+      }
+
+      // 15m 活跃双底/双顶折线 + 次低HL/次高LH + EMA21 触发箭头
+      if (timeframe === '15m' && activeTfObj.pattern15m) {
+        const p15 = activeTfObj.pattern15m;
         const toStrictSeriesPoints = (rawPts) => {
           const out = [];
           for (const pt of rawPts) {
@@ -394,7 +497,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           return out;
         };
 
-        const pat = activeTfObj.pattern15m.visualPatterns[0];
+        const pat = p15.visualPatterns?.[0] || null;
         if (pat) {
           const isBottom = pat.type === 'DOUBLE_BOTTOM';
           const mainColor = isBottom ? '#2dd4bf' : '#fb923c';
@@ -420,7 +523,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             patSeries.setData(pts);
           }
 
-          // 颈线水平虚线（从中间波峰/波谷向右延伸至最新 K 线）
           const midPt = isBottom ? pat.peak : pat.trough;
           if (midPt && midPt.time >= displayStartTime && latestCandle.time > midPt.time) {
             const neckSeries = chart.addSeries(LineSeries, {
@@ -439,51 +541,39 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           }
 
           if (isBottom) {
-            upsertMarker({
-              time: pat.l1.time,
-              position: 'belowBar',
-              color: '#2dd4bf',
-              shape: 'arrowUp',
-              text: 'W底①',
-              priority: 3,
-            });
-            upsertMarker({
-              time: pat.l2.time,
-              position: 'belowBar',
-              color: '#2dd4bf',
-              shape: 'arrowUp',
-              text: pat.aboveEma21 ? 'W底②·上21' : 'W底②',
-              priority: 4,
-            });
+            upsertMarker({ time: pat.l1.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: 'W底①', priority: 4 });
+            upsertMarker({ time: pat.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: pat.aboveEma21 ? 'W底②·上21' : 'W底②', priority: 5 });
           } else {
-            upsertMarker({
-              time: pat.h1.time,
-              position: 'aboveBar',
-              color: '#fb923c',
-              shape: 'arrowDown',
-              text: 'M顶①',
-              priority: 3,
-            });
-            upsertMarker({
-              time: pat.h2.time,
-              position: 'aboveBar',
-              color: '#fb923c',
-              shape: 'arrowDown',
-              text: pat.belowEma21 ? 'M顶②·破21' : 'M顶②',
-              priority: 4,
-            });
+            upsertMarker({ time: pat.h1.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: 'M顶①', priority: 4 });
+            upsertMarker({ time: pat.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: pat.belowEma21 ? 'M顶②·破21' : 'M顶②', priority: 5 });
           }
+        } else if (p15.bullRetest) {
+          upsertMarker({ time: p15.bullRetest.l1.time, position: 'belowBar', color: '#3dd68c', shape: 'circle', text: '前低', priority: 3 });
+          upsertMarker({ time: p15.bullRetest.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: p15.bullRetest.aboveEma21 ? '次低HL·上21' : '次低HL', priority: 4 });
+        } else if (p15.bearRetest) {
+          upsertMarker({ time: p15.bearRetest.h1.time, position: 'aboveBar', color: '#f87171', shape: 'circle', text: '前高', priority: 3 });
+          upsertMarker({ time: p15.bearRetest.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: p15.bearRetest.belowEma21 ? '次高LH·破21' : '次高LH', priority: 4 });
+        }
+
+        if (p15.emaCross) {
+          upsertMarker({
+            time: p15.emaCross.time,
+            position: p15.emaCross.side === 'LONG' ? 'belowBar' : 'aboveBar',
+            color: p15.emaCross.side === 'LONG' ? '#3dd68c' : '#f87171',
+            shape: p15.emaCross.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+            text: p15.emaCross.side === 'LONG' ? '上21触发' : '破21触发',
+            priority: 5,
+          });
         }
       }
     }
 
-    // 2) 仅在近期结构窗口内标注「前高」「前低」射线（从极值 K 线向右画水平虚线射线，不占用右侧价格轴）
-    if (showPivots && pivotWindow.length >= 10) {
+    // 3) 关键位置叠加：当前周期前高/前低射线 + 跨周期 4H 关键支撑/压力/EMA200 水平标线
+    if (showKeyLevels && pivotWindow.length >= 10) {
       const winStartTime = pivotWindow[0].time;
       const winHighSwings = (activeTfObj.swings?.highs || []).filter((h) => h.time >= winStartTime);
       const winLowSwings = (activeTfObj.swings?.lows || []).filter((l) => l.time >= winStartTime);
 
-      // 当前近期结构最高前高 & 最低前低（无摆动点时回退窗口极值 K 线）
       let pivotHigh = winHighSwings.length
         ? winHighSwings.reduce((best, cur) => (cur.price > best.price ? cur : best), winHighSwings[0])
         : null;
@@ -517,8 +607,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         ]);
       };
 
-      drawRay(pivotHigh.time, pivotHigh.price, isLight ? 'rgba(239, 68, 68, 0.42)' : 'rgba(252, 165, 165, 0.40)');
-      drawRay(pivotLow.time, pivotLow.price, isLight ? 'rgba(16, 185, 129, 0.42)' : 'rgba(110, 231, 183, 0.40)');
+      drawRay(pivotHigh.time, pivotHigh.price, isLight ? 'rgba(239, 68, 68, 0.36)' : 'rgba(252, 165, 165, 0.34)');
+      drawRay(pivotLow.time, pivotLow.price, isLight ? 'rgba(16, 185, 129, 0.36)' : 'rgba(110, 231, 183, 0.34)');
 
       upsertMarker({
         time: pivotHigh.time,
@@ -537,20 +627,80 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         priority: 2,
       });
 
-      // 4H / 1H 仅标最新 1 根显著长影线（距今 6 根内），保持画面清爽
-      if (timeframe === '4h' || timeframe === '1h') {
-        const recentWick = (activeTfObj.wicks || []).filter((w) => w.barsAgo <= 6).slice(-1)[0];
-        if (recentWick && recentWick.time !== pivotHigh.time && recentWick.time !== pivotLow.time) {
-          upsertMarker({
-            time: recentWick.time,
-            position: recentWick.side === 'BULL' ? 'belowBar' : 'aboveBar',
-            color: recentWick.side === 'BULL' ? '#2dd4bf' : '#fb923c',
-            shape: 'circle',
-            text: recentWick.side === 'BULL' ? `下影${recentWick.wickRatio}%` : `上影${recentWick.wickRatio}%`,
-            priority: 2,
-          });
-        }
-      }
+      // 收集已启用的计划线价位，避免与 4H 关键位在同一价格上重叠出双标签
+      const planPrices = (showPlanLines && activePlan)
+        ? [
+            stopTier === 'WIDE' ? activePlan.wideStopLoss : activePlan.stopLoss,
+            activePlan.target1,
+            activePlan.target2,
+          ].filter((p) => Number.isFinite(p))
+        : [];
+      const isCoveredByPlan = (price) => planPrices.some((pp) => Math.abs(pp - price) / latestCandle.close < 0.0022);
+
+      // 跨周期 4H 关键位水平线（仅绘制在视野邻近范围内且未与计划线重合的关键位，绝不挤压纵轴）
+      const keyOverlay = (activeAnalysis?.overlayLevels || []).filter((lv) => {
+        if (lv.tf !== '4H') return false;
+        if (timeframe === '4h' && (lv.id === '4h-ema21' || lv.id === '4h-ema200')) return false;
+        return lv.id === '4h-res' || lv.id === '4h-sup' || lv.id === '4h-ema200' || (lv.id === '4h-ema21' && timeframe !== '4h');
+      });
+      keyOverlay.forEach((lv) => {
+        if (!isNearVisible(lv.price, 0.25) || isCoveredByPlan(lv.price)) return;
+        candleSeries.createPriceLine({
+          price: lv.price,
+          color: lv.isHit ? lv.color : `${lv.color}aa`,
+          lineWidth: lv.isHit ? 2 : 1,
+          lineStyle: lv.style === 'solid' ? LineStyle.Solid : lv.style === 'dotted' ? LineStyle.Dotted : LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `${lv.label}${lv.isHit ? ' ★' : ''}`,
+        });
+      });
+    }
+
+    // 4) AI 交易计划风控线（主/宽档 SL + T1 减半保本 + T2 全盈，若与 4H 关键位重合则自动合并标题防叠字）
+    if (showPlanLines && activePlan) {
+      const stopLinePrice = stopTier === 'WIDE' ? activePlan.wideStopLoss : activePlan.stopLoss;
+      const stopTag = stopTier === 'WIDE' ? 'SL宽' : 'SL主';
+      const isBlocked = activeEval?.actionCode === 'BLOCKED';
+      const t1Short = activePlan.t1Label ? `·${activePlan.t1Label.replace(/\s+/g, '')}` : '';
+      const t2Short = activePlan.t2Label ? `·${activePlan.t2Label.replace(/\s+/g, '')}` : '';
+      const planLines = [
+        {
+          price: stopLinePrice,
+          color: isBlocked ? 'rgba(248, 113, 113, 0.5)' : '#f87171',
+          lineWidth: isBlocked ? 1 : 2,
+          lineStyle: LineStyle.Dashed,
+          title: `${stopTag} -${(stopTier === 'WIDE' ? activePlan.wideRiskPct : activePlan.riskPct).toFixed(2)}%`,
+          pad: 0.45,
+        },
+        {
+          price: activePlan.target1,
+          color: isBlocked ? 'rgba(45, 212, 191, 0.5)' : '#2dd4bf',
+          lineWidth: isBlocked ? 1 : 2,
+          lineStyle: LineStyle.Dashed,
+          title: `T1${t1Short} (${(stopTier === 'WIDE' ? activePlan.wideRR1 : activePlan.rr1).toFixed(1)}R)`,
+          pad: 0.55,
+        },
+        {
+          price: activePlan.target2,
+          color: isBlocked ? 'rgba(61, 214, 140, 0.45)' : '#3dd68c',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          title: `T2${t2Short} (${(stopTier === 'WIDE' ? activePlan.wideRR2 : activePlan.rr2).toFixed(1)}R)`,
+          pad: 0.75,
+        },
+      ];
+
+      planLines.forEach((pl) => {
+        if (!isNearVisible(pl.price, pl.pad)) return;
+        candleSeries.createPriceLine({
+          price: pl.price,
+          color: pl.color,
+          lineWidth: pl.lineWidth,
+          lineStyle: pl.lineStyle,
+          axisLabelVisible: true,
+          title: pl.title,
+        });
+      });
     }
 
     if (markers.length) {
@@ -561,7 +711,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       );
     }
 
-    // 副图超买/超卖通道（Pane 1，与主图严格共享时间轴，主图占 80% 高度确保 K 线高低起伏清晰）
+    // 副图超买/超卖通道
     if (showOsc && displayOsc.length) {
       const oscHist = chart.addSeries(HistogramSeries, {
         priceLineVisible: false,
@@ -596,7 +746,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       }
     }
 
-    // 每次进入/切换币种/切换周期自动定位为舒适全景视野（170 根 K 线 + 右侧留白 16 根，且强制纵轴自适应）
     const applyDefaultViewport = () => {
       try {
         candleSeries.priceScale().setAutoScale(true);
@@ -608,7 +757,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     };
     applyDefaultViewport();
 
-    // 往前拖拽/缩放历史 K 线时自动保持纵轴贴合可见 K 线的高低点，杜绝 K 线跑到框外被裁切
     let fitRaf = 0;
     const onVisibleLogicalRangeChange = () => {
       if (!autoFitYRef.current || fitRaf) return;
@@ -616,9 +764,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         fitRaf = 0;
         try {
           const ps = candleSeries.priceScale();
-          if (!ps.options().autoScale) {
-            ps.setAutoScale(true);
-          }
+          if (!ps.options().autoScale) ps.setAutoScale(true);
         } catch {
           // chart may already be disposed
         }
@@ -626,7 +772,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
 
-    // 十字线悬浮回调
     const buildLegend = (bar) => {
       if (!bar) return null;
       const t = bar.time;
@@ -657,7 +802,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       }
     });
 
-    // 自适应容器宽度
     let ro = null;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver((entries) => {
@@ -675,7 +819,24 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       chartApiRef.current = null;
       chart.remove();
     };
-  }, [active, symbol, timeframe, activeTfObj, theme, showEma, showPivots, showStructure, showOsc, ema21Color, ema200Color]);
+  }, [
+    active,
+    symbol,
+    timeframe,
+    activeTfObj,
+    activeAnalysis,
+    activePlan,
+    activeEval,
+    stopTier,
+    theme,
+    showEma,
+    showKeyLevels,
+    showSignals,
+    showPlanLines,
+    showOsc,
+    ema21Color,
+    ema200Color,
+  ]);
 
   const zoomChart = (factor) => {
     const chart = chartApiRef.current;
@@ -702,19 +863,20 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: total + RIGHT_OFFSET });
   };
 
-  const displayBuffSide = buffTab === 'AUTO'
-    ? (activeAnalysis?.bias === 'SHORT' ? 'SHORT' : 'LONG')
-    : buffTab;
-  const activeBuffList = displayBuffSide === 'SHORT'
-    ? (activeAnalysis?.shortBuffs || [])
-    : (activeAnalysis?.longBuffs || []);
-
   const toneColor = (tone) => {
     if (tone === 'profit') return '#3dd68c';
     if (tone === 'teal') return '#2dd4bf';
     if (tone === 'loss') return '#f87171';
     if (tone === 'amber') return '#f5b731';
     return 'var(--dim)';
+  };
+
+  const toneBg = (tone) => {
+    if (tone === 'profit') return 'rgba(61, 214, 140, 0.14)';
+    if (tone === 'teal') return 'rgba(45, 212, 191, 0.14)';
+    if (tone === 'loss') return 'rgba(248, 113, 113, 0.14)';
+    if (tone === 'amber') return 'rgba(245, 183, 49, 0.14)';
+    return 'rgba(148, 163, 184, 0.12)';
   };
 
   const chipBtn = (isActive, onClick, label, key) => (
@@ -728,30 +890,62 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     </button>
   );
 
+  const getCoinRadarBadge = (an) => {
+    if (!an?.aiAdvice) return null;
+    const ai = an.aiAdvice;
+    const dirCn = ai.side === 'SHORT' ? '空' : '多';
+    if (ai.actionCode === 'EXECUTE_FULL') {
+      return {
+        text: `✅ 顺势${dirCn} 1%`,
+        bg: ai.side === 'SHORT' ? 'rgba(248,113,113,0.18)' : 'rgba(61,214,140,0.18)',
+        color: ai.side === 'SHORT' ? '#f87171' : '#3dd68c',
+      };
+    }
+    if (ai.actionCode === 'EXECUTE_HALF') {
+      return {
+        text: `⚡ 轻仓${dirCn} 0.5%`,
+        bg: 'rgba(245,183,49,0.18)',
+        color: '#f5b731',
+      };
+    }
+    if (ai.actionCode === 'PREPARE') {
+      return {
+        text: `👀 等15m·${dirCn}`,
+        bg: 'rgba(45,212,191,0.16)',
+        color: '#2dd4bf',
+      };
+    }
+    return {
+      text: `观望 ${an.longCount}多/${an.shortCount}空`,
+      bg: 'rgba(148,163,184,0.12)',
+      color: 'var(--dim)',
+    };
+  };
+
   return (
     <div className="market-account-shell crypto-shell">
       {/* 顶部 Hero */}
       <div className="market-account-hero">
         <div>
-          <div className="cnopt-kicker">CRYPTO · MULTI-TIMEFRAME K-LINE &amp; BUFF RADAR</div>
-          <h2>虚拟币多周期 K 线看板</h2>
-          <p>4H 定位置与极值影线 · 1H 右侧结构看空间 · 15m 双底/双顶上 EMA21 精准入场；主图仅保留 EMA21/200 与当前窗口前高前低射线，画面清爽不压缩。</p>
+          <div className="cnopt-kicker">CRYPTO · MULTI-TIMEFRAME BUFF &amp; AI RISK CONTROL</div>
+          <h2>虚拟币多周期叠 Buff &amp; AI 风控看板</h2>
+          <p>4H 定趋势与关键位 · 1H 验结构与空间 · 15m 双底/次低破立 EMA21 触发；AI 按「顺势 1% / 震荡逆势 0.5% / 红线 0%」自动控制止盈止损与以损定仓。</p>
         </div>
         <div className="market-account-hero-side">
           <div className="market-account-hero-badges">
-            <span>4H · 1H · 15m · 5m</span>
-            <span>EMA21 / EMA200</span>
-            <span>多窗口叠 Buff</span>
+            <span>顺势 1% · 逆势/震荡 0.5%</span>
+            <span>四道硬门禁</span>
+            <span>关键位 + 信号联动</span>
           </div>
         </div>
       </div>
 
-      {/* 顶部操作条 + 核心 7 币种雷达栏 */}
+      {/* 顶部操作条 + 核心 7 币种 AI 雷达栏 */}
       <div className="glass-card crypto-watchlist-card">
         <div className="crypto-watchlist-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>核心 4H 尊重标的池</strong>
-            <span style={{ fontSize: 11, color: 'var(--faint)' }}>点击切换 K 线 · 支持添加任意永续/现货币种</span>
+            <span style={{ fontSize: 11, color: 'var(--faint)' }}>自动标出 AI 下单状态（1% 顺势 / 0.5% 轻仓 / 等 15m / 观望）</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', gap: 5 }}>
@@ -777,7 +971,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                 padding: '6px 13px',
               }}
             >
-              {scanLoading ? '扫描 7 币种中…' : '⚡ 一键扫描叠 Buff'}
+              {scanLoading ? '扫描 7 币种中…' : '⚡ 一键扫描 AI 信号'}
             </button>
             <button
               type="button"
@@ -797,13 +991,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             const an = analysisMap[item.symbol];
             const isSel = symbol === item.symbol;
             const chg = payload?.change24hPct;
-            const buffBadge = an
-              ? (an.bias === 'LONG'
-                ? { text: `多 ${an.longCount}/7${an.longCount >= 5 ? ' 🔥' : ''}`, bg: 'rgba(61,214,140,0.16)', color: '#3dd68c' }
-                : an.bias === 'SHORT'
-                  ? { text: `空 ${an.shortCount}/7${an.shortCount >= 5 ? ' ❄️' : ''}`, bg: 'rgba(248,113,113,0.16)', color: '#f87171' }
-                  : { text: `多${an.longCount} / 空${an.shortCount}`, bg: 'rgba(148,163,184,0.12)', color: 'var(--dim)' })
-              : null;
+            const buffBadge = getCoinRadarBadge(an);
             return (
               <button
                 key={item.symbol}
@@ -843,7 +1031,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         </div>
       )}
 
-      {/* 主图卡片：TradingView 交互式 K 线 + 同步超买超卖副图 */}
+      {/* 主图卡片：TradingView 交互式 K 线 + 关键位置 / 关键信号 / 计划 SL&TP 标注 */}
       <div className="glass-card crypto-chart-card">
         <div className="crypto-chart-toolbar">
           <div className="crypto-tf-tabs">
@@ -862,8 +1050,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
           <div className="crypto-overlay-toggles">
             {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA21 / 200', 'ema')}
-            {chipBtn(showStructure, () => setShowStructure((v) => !v), timeframe === '15m' ? 'HH/HL · 双底双顶' : 'HH/HL 结构线', 'struct')}
-            {chipBtn(showPivots, () => setShowPivots((v) => !v), '前高 / 前低射线', 'piv')}
+            {chipBtn(showKeyLevels, () => setShowKeyLevels((v) => !v), '关键位置 (4H/前高低)', 'klv')}
+            {chipBtn(showSignals, () => setShowSignals((v) => !v), timeframe === '15m' ? '关键信号 · W/M与破21' : '关键信号 · 影线/结构', 'sig')}
+            {chipBtn(showPlanLines, () => setShowPlanLines((v) => !v), '计划线 SL / T1 / T2', 'pln')}
             {chipBtn(showOsc, () => setShowOsc((v) => !v), '副图超买超卖', 'osc')}
             {chipBtn(autoFitY, () => setAutoFitY((v) => !v), '纵轴自适应', 'autofit')}
             <div className="crypto-zoom-group">
@@ -874,7 +1063,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
         </div>
 
-        {/* 悬浮 OHLCV + EMA21(浅绿) + EMA200(浅红) + RSI 实时图例 */}
+        {/* 悬浮 OHLCV + EMA21(浅绿) + EMA200(鲜红) + RSI 实时图例 */}
         <div className="crypto-legend-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 14, color: 'var(--ink)' }}>{symbol} / USDT</strong>
@@ -896,9 +1085,44 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             )}
           </div>
           <span style={{ fontSize: 11, color: 'var(--faint)' }}>
-            {activePayload?.source ? `${activePayload.source} · 拖拽平移 · 右侧/底部坐标轴缩放（已禁滚轮）` : '拖拽平移 · 右侧/底部坐标轴缩放（已禁滚轮）'}
+            {activePayload?.source ? `${activePayload.source} · 拖拽平移 · 右侧/底部坐标轴缩放` : '拖拽平移 · 右侧/底部坐标轴缩放'}
           </span>
         </div>
+
+        {/* 关键位置 + 关键信号实时胶囊条（与图上标注同步） */}
+        {activeAnalysis?.keySignalsSummary?.length > 0 && (
+          <div className="crypto-signal-ribbon">
+            <div className="crypto-signal-pills">
+              <span className="crypto-signal-lead">关键位 &amp; 信号</span>
+              {activeAnalysis.keySignalsSummary.map((sig, idx) => (
+                <span
+                  key={`${sig.kind}-${idx}`}
+                  className="crypto-signal-pill"
+                  style={{
+                    background: toneBg(sig.tone),
+                    color: toneColor(sig.tone),
+                    borderColor: `${toneColor(sig.tone)}40`,
+                  }}
+                  title={sig.detail || sig.label}
+                >
+                  <b>{sig.tf}</b>
+                  <span>{String(sig.label || '').replace(new RegExp(`^${sig.tf}\\s*`, 'i'), '')}</span>
+                </span>
+              ))}
+            </div>
+            {activeEval && (
+              <span
+                className="crypto-signal-verdict"
+                style={{
+                  background: toneBg(activeEval.actionTone),
+                  color: toneColor(activeEval.actionTone),
+                }}
+              >
+                {activeEval.actionBadge}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 630 : 500 }}>
           {!activeTfObj?.candles?.length ? (
@@ -911,121 +1135,305 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         </div>
       </div>
 
-      {/* 下方：多窗口「叠 Buff」分析 + 4H/1H 关键参考位 + 交易计划 */}
-      {activeAnalysis && (
-        <div className="crypto-analysis-grid">
-          {/* 左卡：多周期叠 Buff 清单 */}
-          <div className="glass-card opt-section-card">
-            <div className="opt-section-head">
+      {/* AI 交易建议 & 止盈止损 / 下单控仓中心（双卡） */}
+      {activeAnalysis && activeEval && activePlan && sizing && (
+        <div className="crypto-ai-grid">
+          {/* 左卡：AI 交易决策 + 顺逆势分档 + 四道下单硬门禁 */}
+          <div className="glass-card opt-section-card crypto-ai-card">
+            <div className="opt-section-head" style={{ marginBottom: 10 }}>
               <div>
                 <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: toneColor(activeAnalysis.tone) }} />
-                  <span>{symbol} 多窗口叠 Buff 诊断</span>
-                  <span className="opt-section-tag" style={{ color: toneColor(activeAnalysis.tone), borderColor: `${toneColor(activeAnalysis.tone)}44` }}>
-                    {activeAnalysis.verdict}
+                  <span className="opt-section-bar" style={{ background: toneColor(activeEval.actionTone) }} />
+                  <span>AI 交易建议 &amp; 下单控制（{symbol}）</span>
+                  <span
+                    className="crypto-ai-pill"
+                    style={{ background: toneBg(activeEval.actionTone), color: toneColor(activeEval.actionTone) }}
+                  >
+                    {activeEval.actionBadge}
                   </span>
                 </div>
                 <div className="opt-section-desc">
-                  规则：4H 看超买超卖/前低前高/长影线定方向 → 1H 看右侧结构走高与高低点空间 → 15m 看双底/双顶二测不破上 EMA21 早进优化盈亏比。
+                  4H 大结构：<b>{activeAnalysis.marketRegime.label}</b>（{activeAnalysis.marketRegime.summary}）
                 </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {chipBtn(buffTab === 'AUTO', () => setBuffTab('AUTO'), 'AI 推荐', 'v-auto')}
+                {chipBtn(buffTab === 'LONG', () => setBuffTab('LONG'), `做多 (${activeAnalysis.longCount}/7)`, 'v-long')}
+                {chipBtn(buffTab === 'SHORT', () => setBuffTab('SHORT'), `做空 (${activeAnalysis.shortCount}/7)`, 'v-short')}
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
-              {chipBtn(displayBuffSide === 'LONG', () => setBuffTab('LONG'), `📈 做多 Buff (${activeAnalysis.longCount}/7)`, 'b-long')}
-              {chipBtn(displayBuffSide === 'SHORT', () => setBuffTab('SHORT'), `📉 做空 Buff (${activeAnalysis.shortCount}/7)`, 'b-short')}
+            <div
+              className="crypto-ai-verdict"
+              style={{
+                borderColor: `${toneColor(activeEval.actionTone)}44`,
+                background: `${toneColor(activeEval.actionTone)}0c`,
+              }}
+            >
+              <div className="crypto-ai-headline">{activeEval.headline}</div>
+              <div className="crypto-ai-sub">
+                <span>方向归类：<b>{activeEval.sideCn} · {activeEval.alignmentLabel}</b></span>
+                <span>·</span>
+                <span>仓位依据：{activeEval.riskReason}</span>
+              </div>
             </div>
 
-            <div className="crypto-buff-list">
-              {activeBuffList.map((b) => (
-                <div key={b.id} className={`crypto-buff-item${b.hit ? ' hit' : ''}`}>
-                  <div className="crypto-buff-left">
-                    <span className={`crypto-buff-tf tf-${b.tf.toLowerCase()}`}>{b.tf}</span>
-                    <div>
-                      <div className="crypto-buff-title">
-                        <span>{b.hit ? '✅' : '○'}</span>
-                        <span>{b.title}</span>
-                      </div>
-                      <div className="crypto-buff-detail">{b.detail}</div>
-                    </div>
+            {/* 四道硬门禁检查表 */}
+            <div className="crypto-gates-grid">
+              {activeEval.gates.map((g) => (
+                <div key={g.id} className={`crypto-gate-item${g.pass ? ' pass' : ' fail'}`}>
+                  <div className="crypto-gate-head">
+                    <span>{g.pass ? '✅' : '⛔'}</span>
+                    <strong>{g.label}</strong>
                   </div>
-                  <span className={`crypto-buff-status${b.hit ? ' hit' : ''}`}>
-                    {b.hit ? '已叠加' : '待确认'}
-                  </span>
+                  <div className="crypto-gate-detail">{g.detail}</div>
                 </div>
               ))}
             </div>
           </div>
 
-          {/* 右卡：4H / 1H 关键参考位 + 交易计划盈亏比 */}
-          <div className="crypto-right-col">
-            <div className="glass-card opt-section-card">
-              <div className="opt-section-head" style={{ marginBottom: 14 }}>
-                <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: '#f5b731' }} />
-                  <span>4H &amp; 1H 关键参考位</span>
-                </div>
+          {/* 右卡：以损定仓资金控制 + 双档止损 / 分批止盈执行单 */}
+          <div className="glass-card opt-section-card crypto-ai-card">
+            <div className="opt-section-head" style={{ marginBottom: 10 }}>
+              <div className="opt-section-title">
+                <span className="opt-section-bar" style={{ background: activePlan.side === 'SHORT' ? '#f87171' : '#3dd68c' }} />
+                <span>止盈止损 &amp; 以损定仓控制</span>
+                <span className="crypto-ai-pill" style={{ background: 'rgba(148,163,184,0.12)', color: 'var(--dim)' }}>
+                  {activePlan.side === 'SHORT' ? '空单预案' : '多单预案'}
+                </span>
               </div>
-              <div className="crypto-levels-table">
-                {activeAnalysis.overlayLevels.map((lv) => {
-                  const above = lv.price >= activeAnalysis.spot;
-                  return (
-                    <div key={lv.id} className="crypto-level-row">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span className="crypto-level-swatch" style={{ background: lv.color }} />
-                        <span className={`crypto-buff-tf tf-${lv.tf.toLowerCase()}`}>{lv.tf}</span>
-                        <span style={{ fontSize: 12.5, color: 'var(--ink)', fontWeight: 500 }}>{lv.label}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontFamily: "'IBM Plex Mono', monospace" }}>
-                        <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{formatCryptoPrice(lv.price, symbol)}</strong>
-                        <span style={{ fontSize: 11.5, minWidth: 56, textAlign: 'right', color: above ? '#f87171' : '#3dd68c' }}>
-                          {lv.distPct >= 0 ? '+' : ''}{lv.distPct.toFixed(2)}%
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
+              <div className="crypto-sizer-controls">
+                <label className="crypto-equity-input">
+                  <span>本金</span>
+                  <input
+                    type="number"
+                    min="50"
+                    step="100"
+                    value={accountEquity}
+                    onChange={(e) => updateEquity(e.target.value)}
+                  />
+                  <span>U</span>
+                </label>
+                <div style={{ display: 'inline-flex', gap: 4 }}>
+                  {chipBtn(stopTier === 'PRIMARY', () => setStopTier('PRIMARY'), '主档SL', 'sl-pri')}
+                  {chipBtn(stopTier === 'WIDE', () => setStopTier('WIDE'), '宽档防扫', 'sl-wide')}
+                </div>
               </div>
             </div>
 
-            <div className="glass-card opt-section-card">
-              <div className="opt-section-head" style={{ marginBottom: 12 }}>
-                <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: activeAnalysis.tradePlan.side === 'SHORT' ? '#f87171' : '#3dd68c' }} />
-                  <span>右侧交易空间测算（{activeAnalysis.tradePlan.side === 'SHORT' ? '偏空视角' : '偏多视角'}）</span>
+            {/* 核心风控指标 4 宫格 */}
+            <div className="crypto-sizer-kpis">
+              <div className="crypto-sizer-kpi">
+                <span>单笔风险配比</span>
+                <strong style={{ color: activeEval.riskPctOfAccount > 0 ? toneColor(activeEval.actionTone) : '#f5b731' }}>
+                  {activeEval.riskPctOfAccount > 0
+                    ? `${activeEval.riskPctOfAccount.toFixed(1)}%`
+                    : activeEval.plannedRiskPct > 0
+                      ? `0% (预案 ${activeEval.plannedRiskPct.toFixed(1)}%)`
+                      : '0% (禁单)'}
+                </strong>
+                <small>{activeEval.alignment === 'TREND_ALIGNED' ? '顺势满档 1.0%' : '震荡/逆势上限 0.5%'}</small>
+              </div>
+              <div className="crypto-sizer-kpi">
+                <span>最大止损额</span>
+                <strong style={{ color: '#f87171' }}>
+                  {effectiveRiskPct > 0 ? `${sizing.riskAmountU.toFixed(1)} U` : '0.0 U'}
+                </strong>
+                <small>止损距 {sizing.riskDistPct.toFixed(2)}%</small>
+              </div>
+              <div className="crypto-sizer-kpi">
+                <span>建议开仓仓位</span>
+                <strong style={{ color: 'var(--ink)' }}>
+                  {effectiveRiskPct > 0 ? `${Math.round(sizing.notionalU).toLocaleString('en-US')} U` : '0 U'}
+                </strong>
+                <small>
+                  {effectiveRiskPct > 0 ? `${formatQty(sizing.qty)} ${symbol} · ${sizing.effectiveLeverage.toFixed(2)}x` : '等待门禁通过'}
+                </small>
+              </div>
+              <div className="crypto-sizer-kpi">
+                <span>分批全盈预期</span>
+                <strong style={{ color: '#3dd68c' }}>
+                  {effectiveRiskPct > 0 ? `+${sizing.estProfitFullU.toFixed(1)} U` : `R:R ${sizing.rr1.toFixed(2)} / ${sizing.rr2.toFixed(2)}`}
+                </strong>
+                <small>T1 {sizing.rr1.toFixed(2)}R · T2 {sizing.rr2.toFixed(2)}R</small>
+              </div>
+            </div>
+
+            {/* 止损 / T1 / T2 执行价格清单 */}
+            <div className="crypto-exec-rows">
+              <div className="crypto-exec-row">
+                <span className="crypto-exec-tag sl">止损 SL</span>
+                <div className="crypto-exec-body">
+                  <strong>
+                    {formatCryptoPrice(activeStopPrice, symbol)}
+                    <span className="crypto-exec-sub">（{activeStopLabel} · 距现价 {sizing.riskDistPct.toFixed(2)}%）</span>
+                  </strong>
+                  <small>
+                    {stopTier === 'PRIMARY'
+                      ? `宽档防扫备选：${formatCryptoPrice(activePlan.wideStopLoss, symbol)} (${activePlan.wideStopLabel} · ${activePlan.wideRiskPct.toFixed(2)}%)`
+                      : `主档结构备选：${formatCryptoPrice(activePlan.stopLoss, symbol)} (${activePlan.stopLabel} · ${activePlan.riskPct.toFixed(2)}%)`}
+                  </small>
                 </div>
               </div>
-              <div className="opt-strat-metrics" style={{ marginBottom: 12 }}>
-                <div className="opt-strat-metric">
-                  <span>参考现价</span>
-                  <strong>{formatCryptoPrice(activeAnalysis.tradePlan.entry, symbol)}</strong>
-                </div>
-                <div className="opt-strat-metric">
-                  <span>结构止损位</span>
-                  <strong style={{ color: '#f87171' }}>
-                    {formatCryptoPrice(activeAnalysis.tradePlan.stopLoss, symbol)} (-{activeAnalysis.tradePlan.riskPct.toFixed(2)}%)
+              <div className="crypto-exec-row">
+                <span className="crypto-exec-tag t1">一目标 T1</span>
+                <div className="crypto-exec-body">
+                  <strong>
+                    {formatCryptoPrice(activePlan.target1, symbol)}
+                    <span className="crypto-exec-sub">（{activePlan.t1Label} · R:R {sizing.rr1.toFixed(2)}）</span>
                   </strong>
-                </div>
-                <div className="opt-strat-metric">
-                  <span>第一目标 (T1)</span>
-                  <strong style={{ color: '#2dd4bf' }}>
-                    {formatCryptoPrice(activeAnalysis.tradePlan.target1, symbol)} · R:R {activeAnalysis.tradePlan.rr1.toFixed(2)}
-                  </strong>
-                </div>
-                <div className="opt-strat-metric">
-                  <span>第二目标 (T2)</span>
-                  <strong style={{ color: '#3dd68c' }}>
-                    {formatCryptoPrice(activeAnalysis.tradePlan.target2, symbol)} · R:R {activeAnalysis.tradePlan.rr2.toFixed(2)}
-                  </strong>
+                  <small>{activeEval.tpManagement.t1Action}</small>
                 </div>
               </div>
-              <div className="opt-card-note">
-                💡 执行纪律：优先等待 <strong>4H</strong> 触及关键支撑/压力并伴随极值或长影线，再在 <strong>1H</strong> 右侧结构确认时切 <strong>15m</strong> 寻找双底/双顶二测不破 + 站上/跌破 EMA21 入场，止损紧贴二测结构极值以放大 R:R。
+              <div className="crypto-exec-row">
+                <span className="crypto-exec-tag t2">二目标 T2</span>
+                <div className="crypto-exec-body">
+                  <strong>
+                    {formatCryptoPrice(activePlan.target2, symbol)}
+                    <span className="crypto-exec-sub">（{activePlan.t2Label} · R:R {sizing.rr2.toFixed(2)}）</span>
+                  </strong>
+                  <small>{activeEval.tpManagement.t2Action}</small>
+                </div>
               </div>
+            </div>
+
+            <div className="crypto-redline-foot">
+              <div><b>🔁 持仓遇反向信号：</b>{activeEval.tpManagement.reverseRule}</div>
+              <div><b>🚫 加仓红线：</b>已过 T1 禁中途加仓 · 新单距 T1 盈亏比 &lt; 1.0R 拒单 · 0.5% 逆势/震荡单不补仓。</div>
             </div>
           </div>
         </div>
       )}
+
+      {/* 下方：极简叠 Buff 速览（关键位置 / 关键信号 / 已叠 Buff）+ 4H/1H 关键参考位 */}
+      {activeAnalysis && activeEval && (() => {
+        const hitBuffs = activeBuffList.filter((b) => b.hit);
+        const missBuffs = activeBuffList.filter((b) => !b.hit);
+        const keySignals = (activeAnalysis.keySignalsSummary || []).filter((s) => s.kind !== 'POS');
+        const h4Sup = activeAnalysis.tf?.['4h']?.sr?.support;
+        const h4Res = activeAnalysis.tf?.['4h']?.sr?.resistance;
+        const stripTf = (text, tf) => String(text || '').replace(new RegExp(`^${tf}\\s*`, 'i'), '');
+        return (
+          <div className="crypto-analysis-grid">
+            {/* 左卡：极简叠 Buff 速览 */}
+            <div className="glass-card opt-section-card crypto-buff-compact-card">
+              <div className="opt-section-head" style={{ marginBottom: 12 }}>
+                <div className="opt-section-title">
+                  <span className="opt-section-bar" style={{ background: toneColor(activeEval.actionTone) }} />
+                  <span>{symbol} 叠 Buff（{hitBuffs.length}/7）</span>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {chipBtn(activeSide === 'LONG', () => setBuffTab('LONG'), `做多 ${activeAnalysis.longCount}/7`, 'b-long')}
+                  {chipBtn(activeSide === 'SHORT', () => setBuffTab('SHORT'), `做空 ${activeAnalysis.shortCount}/7`, 'b-short')}
+                </div>
+              </div>
+
+              <div className="crypto-brief-rows">
+                <div className="crypto-brief-row">
+                  <span className="crypto-brief-k">关键位置</span>
+                  <div className="crypto-brief-v">
+                    {activeEval.matchedLevel ? (
+                      <span className="crypto-brief-pos hit">
+                        ★ {activeEval.matchedLevel.label} <b>{formatCryptoPrice(activeEval.matchedLevel.price, symbol)}</b>
+                        <em>（{activeEval.matchedLevel.distPct >= 0 ? '+' : ''}{activeEval.matchedLevel.distPct.toFixed(2)}%）</em>
+                      </span>
+                    ) : (
+                      <span className="crypto-brief-pos">
+                        未到 4H 关键位 · 支撑 <b>{formatCryptoPrice(h4Sup, symbol)}</b> / 压力 <b>{formatCryptoPrice(h4Res, symbol)}</b>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="crypto-brief-row">
+                  <span className="crypto-brief-k">关键信号</span>
+                  <div className="crypto-brief-v crypto-brief-tags">
+                    {keySignals.length > 0 ? keySignals.map((sig, idx) => (
+                      <span
+                        key={`${sig.kind}-${idx}`}
+                        className="crypto-brief-tag"
+                        style={{
+                          background: toneBg(sig.tone),
+                          color: toneColor(sig.tone),
+                          borderColor: `${toneColor(sig.tone)}40`,
+                        }}
+                      >
+                        <b>{sig.tf}</b>{stripTf(sig.label, sig.tf)}
+                      </span>
+                    )) : <span style={{ fontSize: 12, color: 'var(--faint)' }}>暂无明确信号</span>}
+                  </div>
+                </div>
+
+                <div className="crypto-brief-row">
+                  <span className="crypto-brief-k">已叠 ({hitBuffs.length}/7)</span>
+                  <div className="crypto-brief-v crypto-brief-tags">
+                    {hitBuffs.length > 0 ? hitBuffs.map((b) => (
+                      <span key={b.id} className="crypto-brief-buff hit" title={b.detail}>
+                        <i className={`tf-${b.tf.toLowerCase()}`}>{b.tf}</i>
+                        <span>{stripTf(b.short || b.title, b.tf)}</span>
+                      </span>
+                    )) : <span style={{ fontSize: 12, color: 'var(--faint)' }}>0 项命中</span>}
+                  </div>
+                </div>
+
+                {missBuffs.length > 0 && (
+                  <div className="crypto-brief-row">
+                    <span className="crypto-brief-k">缺 ({missBuffs.length}/7)</span>
+                    <div className="crypto-brief-v crypto-brief-tags">
+                      {missBuffs.map((b) => (
+                        <span key={b.id} className="crypto-brief-buff miss" title={b.detail}>
+                          <i className={`tf-${b.tf.toLowerCase()}`}>{b.tf}</i>
+                          <span>{stripTf(b.short || b.title, b.tf)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 极简分仓红线速记条 */}
+              <div className="crypto-tier-inline">
+                <span><b style={{ color: '#3dd68c' }}>1.0%</b> 顺4H主趋势(≥5/7)</span>
+                <span><b style={{ color: '#f5b731' }}>0.5%</b> 震荡 / 逆势双保</span>
+                <span><b style={{ color: '#f87171' }}>0.0%</b> 未到位 / T1&lt;1R / V反</span>
+              </div>
+            </div>
+
+            {/* 右卡：4H & 1H 关键位置列表 */}
+            <div className="crypto-right-col">
+              <div className="glass-card opt-section-card">
+                <div className="opt-section-head" style={{ marginBottom: 10 }}>
+                  <div className="opt-section-title">
+                    <span className="opt-section-bar" style={{ background: '#f5b731' }} />
+                    <span>4H &amp; 1H 关键位置</span>
+                  </div>
+                </div>
+                <div className="crypto-levels-table">
+                  {activeAnalysis.overlayLevels.map((lv) => {
+                    const above = lv.price >= activeAnalysis.spot;
+                    return (
+                      <div key={lv.id} className={`crypto-level-row${lv.isHit ? ' hit' : ''}`}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="crypto-level-swatch" style={{ background: lv.color }} />
+                          <span className={`crypto-buff-tf tf-${lv.tf.toLowerCase()}`}>{lv.tf}</span>
+                          <span style={{ fontSize: 12.5, color: 'var(--ink)', fontWeight: lv.isHit ? 700 : 500 }}>{lv.label}</span>
+                          {lv.isHit && <span className="crypto-level-hit-tag">★ 命中</span>}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontFamily: "'IBM Plex Mono', monospace" }}>
+                          <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{formatCryptoPrice(lv.price, symbol)}</strong>
+                          <span style={{ fontSize: 11.5, minWidth: 56, textAlign: 'right', color: above ? '#f87171' : '#3dd68c' }}>
+                            {lv.distPct >= 0 ? '+' : ''}{lv.distPct.toFixed(2)}%
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

@@ -1958,6 +1958,414 @@ select{-webkit-appearance:none;appearance:none}
   border-radius: 2px;
   flex-shrink: 0;
 }
+.crypto-level-row.hit {
+  border-color: rgba(245, 183, 49, .5);
+  background: rgba(245, 183, 49, .08);
+}
+.crypto-level-hit-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(245, 183, 49, .18);
+  color: #f5b731;
+}
+
+/* ── K 线图顶部「关键位置 + 关键信号」胶囊条 ── */
+.crypto-signal-ribbon {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.crypto-signal-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.crypto-signal-lead {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--dim);
+  letter-spacing: .02em;
+  margin-right: 2px;
+}
+.crypto-signal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.crypto-signal-pill b {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px;
+  opacity: .85;
+}
+.crypto-signal-verdict {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* ── AI 交易决策 & 下单控仓双卡 ── */
+.crypto-ai-grid {
+  display: grid;
+  grid-template-columns: 1.04fr 0.96fr;
+  gap: 20px;
+  align-items: stretch;
+}
+.crypto-ai-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.crypto-ai-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.crypto-ai-verdict {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.crypto-ai-headline {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.55;
+}
+.crypto-ai-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+  line-height: 1.5;
+}
+.crypto-ai-sub b {
+  color: var(--ink);
+}
+
+/* ── 四道下单硬门禁 ── */
+.crypto-gates-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+.crypto-gate-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.crypto-gate-item.pass {
+  border-color: rgba(61, 214, 140, .35);
+  background: rgba(61, 214, 140, .055);
+}
+.crypto-gate-item.fail {
+  border-color: rgba(248, 113, 113, .32);
+  background: rgba(248, 113, 113, .05);
+}
+.crypto-gate-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+}
+.crypto-gate-detail {
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.45;
+  font-family: 'IBM Plex Mono', monospace;
+}
+
+/* ── 止盈止损 & 以损定仓控制 ── */
+.crypto-sizer-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.crypto-equity-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.crypto-equity-input input {
+  width: 66px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: 'IBM Plex Mono', monospace;
+  font-weight: 700;
+  font-size: 12.5px;
+  text-align: right;
+}
+.crypto-sizer-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.crypto-sizer-kpi {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.crypto-sizer-kpi span {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+.crypto-sizer-kpi strong {
+  font-size: 14px;
+  font-family: 'IBM Plex Mono', monospace;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.crypto-sizer-kpi small {
+  font-size: 10.5px;
+  color: var(--dim);
+  font-family: 'IBM Plex Mono', monospace;
+  line-height: 1.35;
+}
+
+.crypto-exec-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.crypto-exec-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(127, 145, 175, .055);
+  border: 1px solid rgba(127, 145, 175, .12);
+}
+.crypto-exec-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: 'IBM Plex Mono', monospace;
+  padding: 2px 7px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  min-width: 56px;
+  text-align: center;
+  margin-top: 1px;
+}
+.crypto-exec-tag.sl {
+  background: rgba(248, 113, 113, .16);
+  color: #f87171;
+}
+.crypto-exec-tag.t1 {
+  background: rgba(45, 212, 191, .16);
+  color: #2dd4bf;
+}
+.crypto-exec-tag.t2 {
+  background: rgba(61, 214, 140, .16);
+  color: #3dd68c;
+}
+.crypto-exec-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.crypto-exec-body strong {
+  font-size: 12.5px;
+  font-family: 'IBM Plex Mono', monospace;
+  color: var(--ink);
+}
+.crypto-exec-sub {
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--dim);
+}
+.crypto-exec-body small {
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.45;
+}
+.crypto-redline-foot {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(245, 183, 49, .07);
+  border: 1px solid rgba(245, 183, 49, .24);
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.crypto-redline-foot b {
+  color: var(--ink);
+}
+
+/* ── 极简叠 Buff 速览卡（关键位置 / 关键信号 / 已叠 Buff）── */
+.crypto-buff-compact-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.crypto-brief-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.crypto-brief-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.crypto-brief-k {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--dim);
+  line-height: 22px;
+  white-space: nowrap;
+}
+.crypto-brief-v {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+}
+.crypto-brief-pos {
+  font-size: 12.5px;
+  color: var(--dim);
+  font-family: 'IBM Plex Mono', monospace;
+  line-height: 1.5;
+}
+.crypto-brief-pos.hit {
+  color: #f5b731;
+  font-weight: 600;
+}
+.crypto-brief-pos b {
+  color: var(--ink);
+  font-weight: 700;
+}
+.crypto-brief-pos em {
+  font-style: normal;
+  font-size: 11.5px;
+  opacity: .85;
+}
+.crypto-brief-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.crypto-brief-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.crypto-brief-tag b {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px;
+  opacity: .85;
+}
+.crypto-brief-buff {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--line);
+}
+.crypto-brief-buff i {
+  font-style: normal;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.crypto-brief-buff i.tf-4h { background: rgba(245, 183, 49, .18); color: #f5b731; }
+.crypto-brief-buff i.tf-1h { background: rgba(79, 163, 224, .18); color: #4fa3e0; }
+.crypto-brief-buff i.tf-15m { background: rgba(167, 139, 250, .18); color: #a78bfa; }
+.crypto-brief-buff.hit {
+  background: rgba(61, 214, 140, .10);
+  border-color: rgba(61, 214, 140, .40);
+  color: var(--ink);
+}
+.crypto-brief-buff.miss {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--faint);
+  font-weight: 500;
+}
+.crypto-tier-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: rgba(127, 145, 175, .055);
+  font-size: 11px;
+  color: var(--dim);
+  font-family: 'IBM Plex Mono', monospace;
+}
+.crypto-tier-inline b {
+  margin-right: 4px;
+}
+
+@media (max-width: 1120px) {
+  .crypto-ai-grid {
+    grid-template-columns: 1fr;
+  }
+  .crypto-sizer-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 @media (max-width: 980px) {
   .crypto-analysis-grid {
     grid-template-columns: 1fr;
@@ -1966,6 +2374,10 @@ select{-webkit-appearance:none;appearance:none}
 @media (max-width: 640px) {
   .crypto-watchlist-grid {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .crypto-gates-grid,
+  .crypto-sizer-kpis {
+    grid-template-columns: 1fr;
   }
   .crypto-chart-card {
     padding: 12px;
