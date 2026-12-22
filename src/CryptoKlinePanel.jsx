@@ -4,22 +4,35 @@ import {
   CandlestickSeries,
   LineSeries,
   HistogramSeries,
+  BaselineSeries,
   createSeriesMarkers,
   ColorType,
   CrosshairMode,
   LineStyle,
+  TickMarkType,
 } from 'lightweight-charts';
 import {
   CORE_CRYPTO_WATCHLIST,
   CRYPTO_TIMEFRAMES,
   analyzeMultiTimeframe,
+  buildSymbolTradeRecords,
   computePositionSizing,
   formatCryptoPrice,
   pricePrecision,
 } from './cryptoQuant.js';
+import CryptoTradeCard, { TRADE_COLORS, TradeStatsBar, formatR, tradeTone } from './CryptoTradeCard.jsx';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v1';
+const LIVE_TRADES_MAX = 300;
+const POLL_INTERVAL_MS = 60000;
+const DEFAULT_VISIBLE_BARS = 170;
+const RIGHT_OFFSET = 30;
+const PIVOT_WINDOW_BARS = 70;
+const EMPTY_TRADES = [];
+// 价格轴只放短标签，完整说明在下方「关键位置」与「止盈止损」卡片里
+const KEY_LEVEL_SHORT = { '4h-res': '压力', '4h-sup': '支撑', '4h-ema200': '4H200', '4h-ema21': '4H21' };
 
 function getApiBase() {
   if (typeof window === 'undefined') return DEFAULT_CLOUD_URL;
@@ -40,6 +53,30 @@ function loadSavedEquity() {
   } catch {
     return 1000;
   }
+}
+
+function loadLiveTrades() {
+  try {
+    const list = JSON.parse(localStorage.getItem(LIVE_TRADES_STORAGE_KEY) || '[]');
+    return Array.isArray(list) ? list.filter((t) => t?.symbol && Number.isFinite(t.ts) && Array.isArray(t.buffs)) : [];
+  } catch {
+    return [];
+  }
+}
+
+// 图表时间轴统一显示 UTC+8，与开单记录的时间口径一致
+const pad2 = (n) => String(n).padStart(2, '0');
+const toUtc8 = (sec) => new Date((Number(sec) + 8 * 3600) * 1000);
+function formatAxisTick(time, type) {
+  const d = toUtc8(time);
+  if (type === TickMarkType.Year) return String(d.getUTCFullYear());
+  if (type === TickMarkType.Month) return `${d.getUTCMonth() + 1}月`;
+  if (type === TickMarkType.DayOfMonth) return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+function formatCrosshairTime(time) {
+  const d = toUtc8(time);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
 async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], refresh = false, limit = 800) {
@@ -72,7 +109,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [symbol, setSymbol] = useState('BTC');
   const [customInput, setCustomInput] = useState('');
   const [watchlist, setWatchlist] = useState(CORE_CRYPTO_WATCHLIST);
-  const [timeframe, setTimeframe] = useState('1h'); // 4h | 1h | 15m | 5m
+  const [timeframe, setTimeframe] = useState('4h'); // 4h | 1h | 15m | 5m
   const [dataMap, setDataMap] = useState({}); // { [sym]: { price, change24hPct, source, timeframes, fetchedAt } }
   const [loadingSym, setLoadingSym] = useState('');
   const [scanLoading, setScanLoading] = useState(false);
@@ -84,6 +121,10 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [showSignals, setShowSignals] = useState(true);
   const [showPlanLines, setShowPlanLines] = useState(true);
   const [showOsc, setShowOsc] = useState(true);
+  const [showTrades, setShowTrades] = useState(true);
+  const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
+  const [selectedTradeId, setSelectedTradeId] = useState(null);
+  const [cardDock, setCardDock] = useState('right');
   const [autoFitY, setAutoFitY] = useState(true);
 
   // AI 建议视角 & 实盘资金控仓参数
@@ -100,6 +141,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const displayCountRef = useRef(0);
   const autoFitYRef = useRef(true);
   const autoLoadedRef = useRef(false);
+  const contextLinesRef = useRef([]); // 关键位 / 计划线：选中某笔开单时临时隐藏
+  const viewportRef = useRef(null); // 重建图表时保留用户当前视野
+  const pointerDownRef = useRef(false);
 
   const updateEquity = (val) => {
     const n = Math.max(0, Number(val) || 0);
@@ -144,6 +188,47 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     autoLoadedRef.current = true;
     loadSymbol('BTC', false);
   }, [active, loadSymbol]);
+
+  // 静默轮询：新 K 线生成后自动续标开单点（页面隐藏或正在拖拽时跳过）
+  const hasDeepData = Boolean(dataMap[symbol]?._deepLoaded);
+  useEffect(() => {
+    if (!active || !hasDeepData) return undefined;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      if (document.hidden || pointerDownRef.current) return;
+      try {
+        const payload = await fetchCryptoKlines(symbol, ['4h', '1h', '15m', '5m'], false, 800);
+        if (cancelled || pointerDownRef.current) return;
+        setDataMap((prev) => ({
+          ...prev,
+          [symbol]: {
+            ...payload,
+            timeframes: { ...prev[symbol]?.timeframes, ...payload.timeframes },
+            _deepLoaded: true,
+          },
+        }));
+      } catch {
+        // 单次失败忽略，下一轮再试
+      }
+    }, POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [active, symbol, hasDeepData]);
+
+  useEffect(() => {
+    const down = () => { pointerDownRef.current = true; };
+    const up = () => { pointerDownRef.current = false; };
+    window.addEventListener('pointerdown', down);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    return () => {
+      window.removeEventListener('pointerdown', down);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+  }, []);
 
   // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 与 AI 决策雷达）
   const scanAllWatchlist = async () => {
@@ -208,6 +293,37 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const activeAnalysis = analysisMap[symbol] || null;
   const activeTfObj = activeAnalysis?.tf?.[timeframe] || null;
 
+  // 4H 开单记录 = 回测归档 + 已保存的实时信号 + 最新 K 线扫描（仅在 800 根完整历史到位后扫描，避免浅历史误标）
+  const tradeRecords = useMemo(() => {
+    if (!activePayload?._deepLoaded || !activePayload.timeframes) return null;
+    return buildSymbolTradeRecords(activePayload.timeframes, symbol, liveTrades);
+  }, [activePayload, symbol, liveTrades]);
+
+  useEffect(() => {
+    const fresh = tradeRecords?.newLiveSignals;
+    if (!fresh?.length) return;
+    setLiveTrades((prev) => {
+      const known = new Set(prev.map((t) => t.dedupKey));
+      const added = fresh.filter((t) => !known.has(t.dedupKey));
+      if (!added.length) return prev;
+      const next = [...prev, ...added].sort((a, b) => a.ts - b.ts).slice(-LIVE_TRADES_MAX);
+      try {
+        localStorage.setItem(LIVE_TRADES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // 存储不可用时仅保留在内存
+      }
+      return next;
+    });
+  }, [tradeRecords]);
+
+  const tradesOn = showTrades && timeframe === '4h';
+  const chartTrades = tradesOn && tradeRecords ? tradeRecords.trades : EMPTY_TRADES;
+  const selectedTrade = chartTrades.find((t) => t.id === selectedTradeId) || null;
+
+  useEffect(() => {
+    setSelectedTradeId(null);
+  }, [symbol, timeframe]);
+
   // 当前查看的方向（默认跟随 AI 综合推荐，也可手动切换审视做多 / 做空预案）
   const activeSide = buffTab === 'AUTO'
     ? (activeAnalysis?.aiAdvice?.side || 'LONG')
@@ -252,11 +368,28 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
 
-  const DEFAULT_VISIBLE_BARS = 170;
-  const RIGHT_OFFSET = 30;
-  const PIVOT_WINDOW_BARS = 70;
   const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
   const ema200Color = theme === 'light' ? '#dc2626' : '#f85e5e'; // 鲜明红色
+
+  const chartDeps = [
+    active,
+    symbol,
+    timeframe,
+    activeTfObj,
+    activeAnalysis,
+    activePlan,
+    activeEval,
+    stopTier,
+    theme,
+    showEma,
+    showKeyLevels,
+    showSignals,
+    showPlanLines,
+    showOsc,
+    ema21Color,
+    ema200Color,
+    chartTrades,
+  ];
 
   // ── 渲染 TradingView Lightweight Charts（多窗格联动 + 跨周期关键位置 + 关键信号 + 计划 SL/T1/T2 线）──
   useEffect(() => {
@@ -279,6 +412,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         fontFamily: "'IBM Plex Mono', ui-monospace, monospace",
         fontSize: 11,
       },
+      localization: { timeFormatter: formatCrosshairTime },
       grid: {
         vertLines: { color: gridColor },
         horzLines: { color: gridColor },
@@ -295,11 +429,12 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       },
       timeScale: {
         borderColor,
+        tickMarkFormatter: formatAxisTick,
         timeVisible: true,
         secondsVisible: false,
         rightOffset: RIGHT_OFFSET,
         barSpacing: 6.5,
-        minBarSpacing: 2.5,
+        minBarSpacing: 0.5, // 允许「全景」一屏放下全部开单
         fixLeftEdge: true,
       },
       handleScroll: {
@@ -316,6 +451,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       },
     });
     chartApiRef.current = chart;
+    contextLinesRef.current = [];
 
     const rawCandles = activeTfObj.candles;
     const canTrimWarmup = rawCandles.length >= 360 && activeTfObj.ema200?.length >= 160;
@@ -383,9 +519,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     // 收集所有主图标注（按时间去重合并，防文字重叠）
     const markers = [];
     const markerByKey = new Map();
+    // 开单点优先：同侧 6 根 K 线内已有开单标注时，不再叠信号文字
+    const nearTrade = (m) => chartTrades.some((t) =>
+      (t.side === 'SHORT' ? 'aboveBar' : 'belowBar') === m.position && Math.abs(t.bar4hTime - m.time) <= 6 * 14400);
     const upsertMarker = (m) => {
       if (!m?.time || m.time < displayStartTime) return;
       const key = `${m.time}:${m.position}`;
+      if (nearTrade(m)) return;
       const existing = markerByKey.get(key);
       if (existing) {
         if (!existing.text.includes(m.text)) {
@@ -437,7 +577,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             })
           );
 
-          dedupStruct.forEach((p) => {
+          // 有开单标注时，结构折线保留，HH/HL 文字只标最近 4 个，避免糊图
+          (tradesOn ? dedupStruct.slice(-4) : dedupStruct).forEach((p) => {
             if (p.tag !== 'HH' && p.tag !== 'LH' && p.tag !== 'HL' && p.tag !== 'LL') return;
             const isHigh = p.type === 'H';
             const isBull = p.tag === 'HH' || p.tag === 'HL';
@@ -457,7 +598,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
       // 4H 近期超买 / 超卖极值信号标注
       if (timeframe === '4h' && activeTfObj.extremePoints?.length) {
-        activeTfObj.extremePoints.slice(-3).forEach((ep) => {
+        activeTfObj.extremePoints.slice(tradesOn ? -1 : -3).forEach((ep) => {
           upsertMarker({
             time: ep.time,
             position: ep.side === 'BULL' ? 'belowBar' : 'aboveBar',
@@ -471,7 +612,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
       // 4H / 1H 近期显著长影线信号标注（近 8 根内最新 2 根）
       if (timeframe === '4h' || timeframe === '1h') {
-        (activeTfObj.wicks || []).filter((w) => w.barsAgo <= 8).slice(-2).forEach((w) => {
+        (activeTfObj.wicks || []).filter((w) => w.barsAgo <= 8).slice(tradesOn ? -1 : -2).forEach((w) => {
           upsertMarker({
             time: w.time,
             position: w.side === 'BULL' ? 'belowBar' : 'aboveBar',
@@ -568,6 +709,10 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       }
     }
 
+    const addContextLine = (options) => {
+      contextLinesRef.current.push(candleSeries.createPriceLine(options));
+    };
+
     // 3) 关键位置叠加：当前周期前高/前低射线 + 跨周期 4H 关键支撑/压力/EMA200 水平标线
     if (showKeyLevels && pivotWindow.length >= 10) {
       const winStartTime = pivotWindow[0].time;
@@ -635,7 +780,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             activePlan.target2,
           ].filter((p) => Number.isFinite(p))
         : [];
-      const isCoveredByPlan = (price) => planPrices.some((pp) => Math.abs(pp - price) / latestCandle.close < 0.0022);
+      const isCoveredByPlan = (price) => planPrices.some((pp) => Math.abs(pp - price) < Math.max(latestCandle.close * 0.0022, visSpan * 0.03));
 
       // 跨周期 4H 关键位水平线（仅绘制在视野邻近范围内且未与计划线重合的关键位，绝不挤压纵轴）
       const keyOverlay = (activeAnalysis?.overlayLevels || []).filter((lv) => {
@@ -645,13 +790,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       });
       keyOverlay.forEach((lv) => {
         if (!isNearVisible(lv.price, 0.25) || isCoveredByPlan(lv.price)) return;
-        candleSeries.createPriceLine({
+        addContextLine({
           price: lv.price,
           color: lv.isHit ? lv.color : `${lv.color}aa`,
           lineWidth: lv.isHit ? 2 : 1,
           lineStyle: lv.style === 'solid' ? LineStyle.Solid : lv.style === 'dotted' ? LineStyle.Dotted : LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `${lv.label}${lv.isHit ? ' ★' : ''}`,
+          title: `${KEY_LEVEL_SHORT[lv.id] || lv.label}${lv.isHit ? '★' : ''}`,
         });
       });
     }
@@ -659,17 +804,14 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     // 4) AI 交易计划风控线（主/宽档 SL + T1 减半保本 + T2 全盈，若与 4H 关键位重合则自动合并标题防叠字）
     if (showPlanLines && activePlan) {
       const stopLinePrice = stopTier === 'WIDE' ? activePlan.wideStopLoss : activePlan.stopLoss;
-      const stopTag = stopTier === 'WIDE' ? 'SL宽' : 'SL主';
       const isBlocked = activeEval?.actionCode === 'BLOCKED';
-      const t1Short = activePlan.t1Label ? `·${activePlan.t1Label.replace(/\s+/g, '')}` : '';
-      const t2Short = activePlan.t2Label ? `·${activePlan.t2Label.replace(/\s+/g, '')}` : '';
       const planLines = [
         {
           price: stopLinePrice,
           color: isBlocked ? 'rgba(248, 113, 113, 0.5)' : '#f87171',
           lineWidth: isBlocked ? 1 : 2,
           lineStyle: LineStyle.Dashed,
-          title: `${stopTag} -${(stopTier === 'WIDE' ? activePlan.wideRiskPct : activePlan.riskPct).toFixed(2)}%`,
+          title: 'SL',
           pad: 0.45,
         },
         {
@@ -677,7 +819,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           color: isBlocked ? 'rgba(45, 212, 191, 0.5)' : '#2dd4bf',
           lineWidth: isBlocked ? 1 : 2,
           lineStyle: LineStyle.Dashed,
-          title: `T1${t1Short} (${(stopTier === 'WIDE' ? activePlan.wideRR1 : activePlan.rr1).toFixed(1)}R)`,
+          title: 'T1',
           pad: 0.55,
         },
         {
@@ -685,14 +827,14 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           color: isBlocked ? 'rgba(61, 214, 140, 0.45)' : '#3dd68c',
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
-          title: `T2${t2Short} (${(stopTier === 'WIDE' ? activePlan.wideRR2 : activePlan.rr2).toFixed(1)}R)`,
+          title: 'T2',
           pad: 0.75,
         },
       ];
 
       planLines.forEach((pl) => {
         if (!isNearVisible(pl.price, pl.pad)) return;
-        candleSeries.createPriceLine({
+        addContextLine({
           price: pl.price,
           color: pl.color,
           lineWidth: pl.lineWidth,
@@ -755,7 +897,16 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         chart.timeScale().fitContent();
       }
     };
-    applyDefaultViewport();
+    const viewKey = `${symbol}:${timeframe}`;
+    const savedView = viewportRef.current?.key === viewKey ? viewportRef.current : null;
+    if (savedView) {
+      // 数据刷新 / 切换图层时保持原视野，不跳回最新
+      const to = total - savedView.fromEnd;
+      chart.timeScale().setVisibleLogicalRange({ from: to - savedView.span, to });
+      if (savedView.priceRange) candleSeries.priceScale().setVisibleRange(savedView.priceRange);
+    } else {
+      applyDefaultViewport();
+    }
 
     let fitRaf = 0;
     const onVisibleLogicalRangeChange = () => {
@@ -813,30 +964,200 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
     return () => {
       if (fitRaf) cancelAnimationFrame(fitRaf);
+      const range = chart.timeScale().getVisibleLogicalRange();
+      viewportRef.current = range
+        ? {
+            key: viewKey,
+            span: range.to - range.from,
+            fromEnd: total - range.to,
+            priceRange: autoFitYRef.current ? null : candleSeries.priceScale().getVisibleRange(),
+          }
+        : null;
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       if (ro) ro.disconnect();
       candleSeriesRef.current = null;
       chartApiRef.current = null;
       chart.remove();
     };
-  }, [
-    active,
-    symbol,
-    timeframe,
-    activeTfObj,
-    activeAnalysis,
-    activePlan,
-    activeEval,
-    stopTier,
-    theme,
-    showEma,
-    showKeyLevels,
-    showSignals,
-    showPlanLines,
-    showOsc,
-    ema21Color,
-    ema200Color,
-  ]);
+  }, chartDeps);
+
+  // ── 4H 开单标注层：独立于主图重建，点选开单时视野不跳动 ──
+  useEffect(() => {
+    const chart = chartApiRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const host = chartHostRef.current;
+    if (!chart || !candleSeries || !host || !chartTrades.length) return undefined;
+
+    const bars = candleSeries.data();
+    const barByTime = new Map(bars.map((b) => [b.time, b]));
+    const trades = chartTrades.filter((t) => barByTime.has(t.bar4hTime));
+    const latestTime = bars[bars.length - 1].time;
+
+    // 标签按间距自动降级：完整「编号 + R」→ 只留编号 → 只留箭头，避免文字叠在一起
+    const LABEL_FULL = 64;
+    const LABEL_ID = 24;
+    const buildMarkers = () => {
+      const spacing = chart.timeScale().options().barSpacing;
+      const lastLabel = {};
+      const list = trades.map((t) => {
+        const isSel = t.id === selectedTrade?.id;
+        const prev = lastLabel[t.side];
+        const gap = prev ? ((t.bar4hTime - prev.time) / 14400) * spacing : Infinity;
+        const fits = (w) => gap >= (prev?.width || 0) / 2 + w / 2 + 4;
+        const width = isSel || fits(LABEL_FULL) ? LABEL_FULL : fits(LABEL_ID) ? LABEL_ID : 0;
+        if (width) lastLabel[t.side] = { time: t.bar4hTime, width };
+        return {
+          time: t.bar4hTime,
+          position: t.side === 'SHORT' ? 'aboveBar' : 'belowBar',
+          shape: t.side === 'SHORT' ? 'arrowDown' : 'arrowUp',
+          color: TRADE_COLORS[tradeTone(t)],
+          size: isSel ? 2 : 1.2,
+          text: width === LABEL_FULL ? `${t.id} ${formatR(t.realizedR)}` : width ? t.id : '',
+        };
+      });
+      if (selectedTrade?.exitTime && barByTime.has(selectedTrade.exitTime)) {
+        list.push({
+          time: selectedTrade.exitTime,
+          position: selectedTrade.side === 'SHORT' ? 'belowBar' : 'aboveBar',
+          shape: 'square',
+          color: TRADE_COLORS[tradeTone(selectedTrade)],
+          size: 0.7,
+          text: `离场 ${selectedTrade.statusShort}`,
+        });
+      }
+      return list.sort((a, b) => a.time - b.time);
+    };
+
+    let labelSpacing = chart.timeScale().options().barSpacing;
+    const markerApi = createSeriesMarkers(candleSeries, buildMarkers());
+    const onRange = () => {
+      const spacing = chart.timeScale().options().barSpacing;
+      if (Math.abs(spacing - labelSpacing) < 0.05) return;
+      labelSpacing = spacing;
+      markerApi.setMarkers(buildMarkers());
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onRange);
+
+    // 选中单：画出进场 → 离场区间内的 盈利区 / 亏损区 与 SL / T1 / T2 / 关键位
+    const overlay = [];
+    if (selectedTrade && barByTime.has(selectedTrade.bar4hTime)) {
+      const t = selectedTrade;
+      contextLinesRef.current.forEach((l) => l.applyOptions({ lineVisible: false, axisLabelVisible: false }));
+      const entryIdx = bars.findIndex((b) => b.time === t.bar4hTime);
+      const minEnd = bars[Math.min(bars.length - 1, entryIdx + 8)].time;
+      const end = Math.min(latestTime, Math.max(t.exitTime || latestTime, minEnd));
+      const start = end > t.bar4hTime ? t.bar4hTime : bars[Math.max(0, entryIdx - 8)].time;
+      const common = { priceLineVisible: false, crosshairMarkerVisible: false };
+      if (end > start) {
+        const zone = (price, rgb) => {
+          const fill = `rgba(${rgb}, 0.13)`;
+          const s = chart.addSeries(BaselineSeries, {
+            ...common,
+            baseValue: { type: 'price', price: t.entry },
+            topLineColor: 'transparent',
+            bottomLineColor: 'transparent',
+            topFillColor1: fill,
+            topFillColor2: fill,
+            bottomFillColor1: fill,
+            bottomFillColor2: fill,
+            lastValueVisible: false,
+          }, 0);
+          s.setData([{ time: start, value: price }, { time: end, value: price }]);
+          overlay.push(s);
+        };
+        zone(t.t2, '45, 212, 191');
+        zone(t.sl, '248, 113, 113');
+
+        const line = (price, color, title, lineStyle, from = start) => {
+          const s = chart.addSeries(LineSeries, {
+            ...common,
+            color,
+            lineWidth: 1,
+            lineStyle,
+            lastValueVisible: Boolean(title),
+            title,
+          }, 0);
+          s.setData([{ time: from, value: price }, { time: end, value: price }]);
+          overlay.push(s);
+        };
+        line(t.keyLevelPrice, '#f5b731', '', LineStyle.Dotted, bars[Math.max(0, entryIdx - 24)].time);
+        line(t.entry, '#94a3b8', '进场', LineStyle.Solid);
+        line(t.sl, '#f87171', 'SL', LineStyle.Dashed);
+        line(t.t1, '#2dd4bf', 'T1', LineStyle.Dashed);
+        line(t.t2, '#3dd68c', 'T2', LineStyle.Dashed);
+      }
+    }
+
+    // 命中判定：横向取最近的开单 K 线，纵向要求落在标注一侧附近（手机上也好点）
+    const hitTest = (point) => {
+      if (!point) return null;
+      const reach = Math.max(14, chart.timeScale().options().barSpacing * 1.5);
+      let best = null;
+      for (const t of trades) {
+        const x = chart.timeScale().timeToCoordinate(t.bar4hTime);
+        if (x == null) continue;
+        const dx = Math.abs(x - point.x);
+        const bar = barByTime.get(t.bar4hTime);
+        const isShort = t.side === 'SHORT';
+        const y = candleSeries.priceToCoordinate(isShort ? bar.high : bar.low);
+        const dy = isShort ? y - point.y : point.y - y;
+        if (dx <= reach && dy >= -12 && dy <= 52 && (!best || dx < best.dx)) best = { t, dx, x };
+      }
+      return best;
+    };
+    const onClick = (param) => {
+      const hit = hitTest(param.point);
+      if (hit) setCardDock(hit.x > host.clientWidth / 2 ? 'left' : 'right');
+      setSelectedTradeId(hit ? hit.t.id : null);
+    };
+    const onMove = (param) => {
+      host.style.cursor = hitTest(param.point) ? 'pointer' : '';
+    };
+    chart.subscribeClick(onClick);
+    chart.subscribeCrosshairMove(onMove);
+
+    return () => {
+      host.style.cursor = '';
+      if (chartApiRef.current !== chart) return; // 主图已销毁，图层随之释放
+      chart.unsubscribeClick(onClick);
+      chart.unsubscribeCrosshairMove(onMove);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRange);
+      overlay.forEach((s) => chart.removeSeries(s));
+      markerApi.detach();
+      contextLinesRef.current.forEach((l) => l.applyOptions({ lineVisible: true, axisLabelVisible: true }));
+    };
+  }, [...chartDeps, selectedTrade]);
+
+  // 上一单 / 下一单：选中并把该单移到视野内
+  const stepTrade = (dir) => {
+    const chart = chartApiRef.current;
+    const bars = candleSeriesRef.current?.data?.() || [];
+    const times = new Set(bars.map((b) => b.time));
+    const list = chartTrades.filter((t) => times.has(t.bar4hTime));
+    if (!chart || !list.length) return;
+    const cur = list.findIndex((t) => t.id === selectedTradeId);
+    const nextIdx = cur < 0 ? list.length - 1 : Math.max(0, Math.min(list.length - 1, cur + dir));
+    const trade = list[nextIdx];
+    const barIdx = bars.findIndex((b) => b.time === trade.bar4hTime);
+    const range = chart.timeScale().getVisibleLogicalRange();
+    const maxSpan = Math.max(50, Math.min(200, (chartHostRef.current?.clientWidth || 1000) / 5.5)); // 小屏少放几根，看得清
+    const span = Math.min(range ? range.to - range.from : maxSpan, maxSpan);
+    // 该单放在左侧约 1/3 处，详情卡停靠右侧，不遮挡进场到离场的走势
+    const from = Math.max(0, barIdx - span * 0.32);
+    chart.timeScale().setVisibleLogicalRange({ from, to: from + span });
+    setCardDock(barIdx - from > span / 2 ? 'left' : 'right');
+    setSelectedTradeId(trade.id);
+  };
+
+  const showAllTrades = () => {
+    const chart = chartApiRef.current;
+    const bars = candleSeriesRef.current?.data?.() || [];
+    const firstTs = chartTrades[0]?.bar4hTime;
+    if (!chart || !bars.length || !firstTs) return;
+    setSelectedTradeId(null);
+    const idx = Math.max(0, bars.findIndex((b) => b.time >= firstTs));
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, idx - 10), to: bars.length + 12 });
+  };
 
   const zoomChart = (factor) => {
     const chart = chartApiRef.current;
@@ -1049,6 +1370,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
 
           <div className="crypto-overlay-toggles">
+            {timeframe === '4h' && chipBtn(showTrades, () => setShowTrades((v) => !v), '开单记录', 'trd')}
             {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA21 / 200', 'ema')}
             {chipBtn(showKeyLevels, () => setShowKeyLevels((v) => !v), '关键位置 (4H/前高低)', 'klv')}
             {chipBtn(showSignals, () => setShowSignals((v) => !v), timeframe === '15m' ? '关键信号 · W/M与破21' : '关键信号 · 影线/结构', 'sig')}
@@ -1124,6 +1446,15 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
         )}
 
+        {tradesOn && tradeRecords?.stats.total > 0 && (
+          <TradeStatsBar
+            stats={tradeRecords.stats}
+            selectedId={selectedTrade?.id}
+            onStep={stepTrade}
+            onOverview={showAllTrades}
+          />
+        )}
+
         <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 630 : 500 }}>
           {!activeTfObj?.candles?.length ? (
             <div className="crypto-chart-empty" style={{ height: showOsc ? 630 : 500 }}>
@@ -1132,6 +1463,12 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           ) : (
             <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 630 : 500 }} />
           )}
+          <CryptoTradeCard
+            trade={selectedTrade}
+            symbol={symbol}
+            dock={cardDock}
+            onClose={() => setSelectedTradeId(null)}
+          />
         </div>
       </div>
 

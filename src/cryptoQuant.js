@@ -1779,9 +1779,50 @@ export function simulateTradeOutcome(trade, candles4h = [], candles15m = []) {
   };
 }
 
+const BAR_15M = 900;
+const SCAN_WINDOW_15M = 260;
+const SAME_SWING_COOLDOWN_SEC = 20 * 3600;
+const SAME_SWING_MAX_BLOCK_SEC = 28 * 3600;
+
+/**
+ * 还原「closeTs 这一刻」真实能看到的高周期 K 线：
+ * 已收盘的整根直接用；当时还没走完的那一根，只用 closeTs 之前的 15m 拼出来。
+ * （若直接取整根 4H/1H，会把开单之后才出现的高低点/收盘价提前泄露给信号判断）
+ */
+function higherTfAsOf(bars, tfSec, closeTs, bars15) {
+  const closed = bars.filter((b) => b.time + tfSec <= closeTs);
+  const openTime = Math.floor((closeTs - 1) / tfSec) * tfSec;
+  if (openTime + tfSec > closeTs) {
+    const parts = bars15.filter((b) => b.time >= openTime && b.time + BAR_15M <= closeTs);
+    if (parts.length) {
+      closed.push({
+        time: openTime,
+        open: parts[0].open,
+        high: Math.max(...parts.map((b) => b.high)),
+        low: Math.min(...parts.map((b) => b.low)),
+        close: parts[parts.length - 1].close,
+        volume: parts.reduce((sum, b) => sum + (b.volume || 0), 0),
+      });
+    }
+  }
+  return closed.slice(-260);
+}
+
+/** 同一波段冷却截止时间。只依赖当时已知信息，保证「一直开着页面」和「事后重新扫描」结果一致 */
+function swingBlockUntil(trade) {
+  return Math.max(
+    trade.ts + SAME_SWING_COOLDOWN_SEC,
+    Math.min(trade.exitTime || Infinity, trade.ts + SAME_SWING_MAX_BLOCK_SEC)
+  );
+}
+
 /**
  * 实时多周期前向自动扫描器（随着新 K 线生成自动识别新的高胜率叠 Buff 开单点）
- * 使用与实盘 AI 决策完全一致的 4H + 1H + 15m 四道硬门禁引擎，零未来函数、不重绘
+ * 使用与实盘 AI 决策一致的 4H + 1H + 15m 四道硬门禁引擎。
+ * 不重绘的三个前提（改动时务必保留，见 scripts/check-trades.mjs）：
+ *   1) 只在整点收盘的 15m 上判断，且只用已收盘的 15m；
+ *   2) 高周期用 higherTfAsOf 还原，不看未来；
+ *   3) 每次判断都用固定长度的 15m 窗口，不随数据起点变化。
  */
 export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}) {
   const c4 = timeframes['4h'] || [];
@@ -1793,18 +1834,20 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
   const existingKeys = new Set(options.existingKeys || []);
   const startIdNum = Number(options.startIdNum || 1);
 
+  const nowSec = Number(options.nowSec) || Math.floor(Date.now() / 1000);
   const c15Win = c15.slice(-800);
   const found = [];
   let blockUntilTs = afterTs;
   let seq = startIdNum;
 
-  for (let idx = 80; idx < c15Win.length; idx += 4) {
+  for (let idx = SCAN_WINDOW_15M - 1; idx < c15Win.length; idx += 1) {
     const curTs = c15Win[idx].time;
-    if (curTs <= blockUntilTs) continue;
+    const closeTs = curTs + BAR_15M;
+    if (closeTs % 3600 !== 0 || closeTs > nowSec || curTs <= blockUntilTs) continue;
 
-    const s15 = c15Win.slice(0, idx + 1);
-    const s1 = c1.filter((x) => x.time <= curTs).slice(-260);
-    const s4 = c4.filter((x) => x.time <= curTs).slice(-260);
+    const s15 = c15Win.slice(idx + 1 - SCAN_WINDOW_15M, idx + 1);
+    const s1 = higherTfAsOf(c1, 3600, closeTs, s15);
+    const s4 = higherTfAsOf(c4, 14400, closeTs, s15);
     if (s4.length < 208 || s1.length < 36) continue;
 
     const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol);
@@ -1820,7 +1863,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     const bar4hTime = Math.floor(curTs / 14400) * 14400;
     const dedupKey = `${symbol}:${bar4hTime}:${ai.side}`;
     if (existingKeys.has(dedupKey)) {
-      blockUntilTs = Math.max(blockUntilTs, curTs + 20 * 3600);
+      blockUntilTs = Math.max(blockUntilTs, curTs + SAME_SWING_COOLDOWN_SEC);
       continue;
     }
 
@@ -1878,8 +1921,8 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     existingKeys.add(dedupKey);
     seq += 1;
 
-    // 同一波段不重复堆单：至少冷却 20 小时或等当前单结束
-    blockUntilTs = Math.max(curTs + 20 * 3600, simulated.exitTime || curTs + 28 * 3600);
+    // 同一波段不重复堆单：至少冷却 20 小时；未结束的单最多挡 28 小时
+    blockUntilTs = swingBlockUntil(simulated);
   }
 
   return found;
@@ -1889,7 +1932,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
  * 合并「已验证历史复盘归档 + 本地持久化实时记录 + 最新 K 线前向扫描」
  * 输出可直接渲染在 4H 主图上的完整开单记录列表及绩效统计
  */
-export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persistedLiveSignals = []) {
+export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persistedLiveSignals = [], options = {}) {
   const c4 = timeframes['4h'] || [];
   const c15 = timeframes['15m'] || [];
   if (!c4.length) {
@@ -1919,14 +1962,16 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
   ]);
 
   const cutoffFromArchive = symbol === 'BTC' ? BTC_ARCHIVE_CUTOFF_TS : 0;
-  const latestPersistedTs = persistedForSym.reduce((m, t) => Math.max(m, t.ts || 0), 0);
-  const scanAfterTs = Math.max(cutoffFromArchive, latestPersistedTs);
+  const persistedBlockTs = persistedForSym.reduce((m, t) => Math.max(m, swingBlockUntil(t)), 0);
+  const scanAfterTs = Math.max(cutoffFromArchive, persistedBlockTs);
+  const maxPersistedNum = persistedForSym.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
 
   // 3) 自动前向扫描最新生成的 K 线
   const newLiveSignals = scanLiveForwardTrades(timeframes, symbol, {
     afterTs: scanAfterTs,
     existingKeys,
-    startIdNum: persistedForSym.length + 1,
+    startIdNum: maxPersistedNum + 1,
+    nowSec: options.nowSec,
   });
 
   const allTrades = [...archive, ...persistedForSym, ...newLiveSignals]
