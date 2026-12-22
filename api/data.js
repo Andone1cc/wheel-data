@@ -4178,11 +4178,20 @@ module.exports = async function handler(req, res) {
     ];
 
     try {
-      // 1. 一次批量拉取 4 个现货指数 + 16 个活跃期指合约实时行情
+      // 1. 并行拉取实时现货指数（腾讯 qt.gtimg.cn，Vercel hkg1 实测畅通）+ 新浪历史日线 + 尝试 hq.sinajs.cn
       const sinaKeys = [
         ...PRODUCTS.map((p) => p.indexCode),
         ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
       ];
+      const allContractCodes = PRODUCTS.flatMap((p) => activeMonths.map((am) => `${p.code}${am.month.slice(2)}`));
+
+      const qtSpotTask = fetch(`https://qt.gtimg.cn/q=${PRODUCTS.map((p) => p.indexCode).join(',')}`, {
+        headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT },
+        signal: AbortSignal.timeout(4500),
+      })
+        .then((r) => (r.ok ? r.text() : ''))
+        .catch(() => '');
+
       const spotKlineTasks = PRODUCTS.map((p) =>
         fetch(
           `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
@@ -4229,20 +4238,80 @@ module.exports = async function handler(req, res) {
           .catch(() => [spec, []])
       );
 
-      const [sinaRaw, spotKlineEntries, futHistEntries] = await Promise.all([
+      const [qtRaw, sinaRaw, spotKlineEntries, futHistEntries] = await Promise.all([
+        qtSpotTask,
         fetch(`https://hq.sinajs.cn/list=${sinaKeys.join(',')}`, {
           headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
-          signal: AbortSignal.timeout(6000),
-        }).then((r) => (r.ok ? r.text() : '')),
+          signal: AbortSignal.timeout(2200),
+        }).then((r) => (r.ok ? r.text() : '')).catch(() => ''),
         Promise.all(spotKlineTasks),
         Promise.all(futHistTasks),
       ]);
 
+      const qtMap = new Map();
+      for (const line of String(qtRaw || '').split('\n')) {
+        const m = line.match(/v_([^=]+)="([^"]*)"/);
+        if (m && m[2]) qtMap.set(m[1], m[2].split('~'));
+      }
       const sinaMap = new Map();
       for (const line of String(sinaRaw || '').split('\n')) {
         const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
         if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
       }
+
+      // 若 hq.sinajs.cn 在云端节点受限，自动通过 stock2.finance.sina.com.cn 并发拉取 16 个合约实时分时快照（每条 ~9KB）
+      const missingContracts = allContractCodes.filter((code) => {
+        const f = sinaMap.get(`CFF_RE_${code}`);
+        return !(Number(f?.[3]) > 0 || Number(f?.[13]) > 0);
+      });
+      const minLineMap = new Map();
+      if (missingContracts.length) {
+        const minResults = await Promise.all(
+          missingContracts.map((code) =>
+            fetch(
+              `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getMinLine?symbol=${encodeURIComponent(code)}`,
+              { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+            )
+              .then((r) => (r.ok ? r.text() : ''))
+              .then((txt) => {
+                const m = txt.match(/\[[\s\S]*\]/);
+                const arr = m ? JSON.parse(m[0]) : [];
+                if (!Array.isArray(arr) || !arr.length) return [code, null];
+                const first = arr[0];
+                const lastRow = arr[arr.length - 1];
+                let high = -Infinity;
+                let low = Infinity;
+                let volSum = 0;
+                for (const row of arr) {
+                  const px = Number(row[1]);
+                  if (Number.isFinite(px) && px > 0) {
+                    if (px > high) high = px;
+                    if (px < low) low = px;
+                  }
+                  volSum += Number(row[3]) || 0;
+                }
+                const lastPx = Number(lastRow[1]) || null;
+                const prevSettle = Number(first[5]) || null;
+                return [code, {
+                  open: Number(first[1]) || lastPx,
+                  high: Number.isFinite(high) ? high : lastPx,
+                  low: Number.isFinite(low) ? low : lastPx,
+                  last: lastPx,
+                  prevSettlement: prevSettle,
+                  volume: Math.round(volSum),
+                  openInterest: Number(lastRow[4]) || Number(first[4]) || 0,
+                  quoteDate: String(first[6] || today).slice(0, 10),
+                  quoteTime: String(lastRow[0] || ''),
+                }];
+              })
+              .catch(() => [code, null])
+          )
+        );
+        for (const [code, snap] of minResults) {
+          if (snap) minLineMap.set(code, snap);
+        }
+      }
+
       const spotHistMap = new Map(spotKlineEntries);
       const futHistMap = new Map();
       for (const [spec, rows] of futHistEntries) {
@@ -4272,24 +4341,42 @@ module.exports = async function handler(req, res) {
 
       const productsOut = {};
       for (const p of PRODUCTS) {
+        const qtF = qtMap.get(p.indexCode) || [];
         const idxFields = sinaMap.get(p.indexCode) || [];
-        const spotOpen = Number(idxFields[1]) || null;
-        const spotPrev = Number(idxFields[2]) || null;
-        const spotLast = Number(idxFields[3]) || null;
-        const spotHigh = Number(idxFields[4]) || null;
-        const spotLow = Number(idxFields[5]) || null;
-        const spotDate = idxFields[30] || today;
-        const spotTime = idxFields[31] || '';
-        const spotChgPct = spotLast && spotPrev ? Number((((spotLast - spotPrev) / spotPrev) * 100).toFixed(2)) : null;
+        const idxDayMap = spotHistMap.get(p.code) || new Map();
+        const histDates = [...idxDayMap.keys()].sort();
+        const histLastDate = histDates[histDates.length - 1] || today;
+        const histLastClose = histDates.length ? idxDayMap.get(histLastDate) : null;
+
+        const qtDateRaw = String(qtF[30] || '');
+        const qtDateFmt = qtDateRaw.length >= 8 ? `${qtDateRaw.slice(0, 4)}-${qtDateRaw.slice(4, 6)}-${qtDateRaw.slice(6, 8)}` : null;
+        const qtTimeFmt = qtDateRaw.length >= 14 ? `${qtDateRaw.slice(8, 10)}:${qtDateRaw.slice(10, 12)}:${qtDateRaw.slice(12, 14)}` : '';
+
+        const spotLast = Number(qtF[3]) || Number(idxFields[3]) || histLastClose || null;
+        const spotPrev = Number(qtF[4]) || Number(idxFields[2]) || histLastClose || null;
+        const spotOpen = Number(qtF[5]) || Number(idxFields[1]) || null;
+        const spotHigh = Number(qtF[33]) || Number(idxFields[4]) || null;
+        const spotLow = Number(qtF[34]) || Number(idxFields[5]) || null;
+        const spotDate = qtDateFmt || idxFields[30] || histLastDate || today;
+        const spotTime = qtTimeFmt || idxFields[31] || '';
+        const spotChgPct = Number.isFinite(Number(qtF[32])) && qtF[32] !== ''
+          ? Number(Number(qtF[32]).toFixed(2))
+          : (spotLast && spotPrev ? Number((((spotLast - spotPrev) / spotPrev) * 100).toFixed(2)) : null);
 
         const contracts = [];
         for (const am of activeMonths) {
           const code = `${p.code}${am.month.slice(2)}`;
           const f = sinaMap.get(`CFF_RE_${code}`) || [];
-          const last = Number(f[3]) || Number(f[13]) || Number(f[14]) || null;
-          const prevSettle = Number(f[14]) || Number(f[13]) || null;
+          const ml = minLineMap.get(code) || null;
+          const histEntry = futHistMap.get(`${p.code}:${am.roleKey}`);
+          const lastHistBar = histEntry?.rows?.length ? histEntry.rows[histEntry.rows.length - 1] : null;
+
+          const last = Number(f[3]) || ml?.last || Number(f[13]) || Number(f[14]) || Number(lastHistBar?.c) || null;
+          const prevSettle = Number(f[14]) || Number(f[13]) || ml?.prevSettlement || Number(lastHistBar?.c) || null;
+          const quoteDate = f[36] || ml?.quoteDate || spotDate;
+          const quoteTime = f[37] || ml?.quoteTime || spotTime;
           const expiry = thirdFriday(am.month);
-          const dte = Math.max(1, daysUntil(expiry, spotDate));
+          const dte = Math.max(1, daysUntil(expiry, quoteDate));
           const basis = last && spotLast ? Number((last - spotLast).toFixed(2)) : null;
           const basisPct = basis != null && spotLast ? Number(((basis / spotLast) * 100).toFixed(3)) : null;
           const annualDiscountPct = basis != null && spotLast && dte > 0
@@ -4306,19 +4393,19 @@ module.exports = async function handler(req, res) {
             roleKey: am.roleKey,
             expiry,
             dte,
-            open: Number(f[0]) || null,
-            high: Number(f[1]) || null,
-            low: Number(f[2]) || null,
+            open: Number(f[0]) || ml?.open || null,
+            high: Number(f[1]) || ml?.high || null,
+            low: Number(f[2]) || ml?.low || null,
             last,
-            prevClose: Number(f[13]) || null,
+            prevClose: Number(f[13]) || ml?.prevSettlement || null,
             prevSettlement: prevSettle,
             changePct: chgPct,
-            volume: Number(f[4]) || 0,
-            openInterest: Number(f[6]) || 0,
+            volume: Number(f[4]) || ml?.volume || Number(lastHistBar?.v) || 0,
+            openInterest: Number(f[6]) || ml?.openInterest || Number(lastHistBar?.p) || 0,
             bid1: Number(f[16]) || null,
             ask1: Number(f[26]) || null,
-            quoteDate: f[36] || spotDate,
-            quoteTime: f[37] || spotTime,
+            quoteDate,
+            quoteTime,
             basis,
             basisPct,
             annualDiscountPct,
@@ -4361,7 +4448,6 @@ module.exports = async function handler(req, res) {
         }).filter(Boolean);
 
         // 拼接 105 日（下季）与 ~50 日（隔季）历史每日基差 & 年化贴水序列
-        const idxDayMap = spotHistMap.get(p.code) || new Map();
         const buildHistory = (roleKey) => {
           const entry = futHistMap.get(`${p.code}:${roleKey}`);
           const liveC = byRole[roleKey];
