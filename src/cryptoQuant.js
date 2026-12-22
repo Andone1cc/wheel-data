@@ -1672,25 +1672,28 @@ function formatUtc8Datetime(unixSec) {
  * 严格因果模拟单笔开单记录在后续 K 线上的实际盈亏状态
  * 规则：保守同棒先触 SL 优先；触及 T1 减仓 50% 并将余仓止损移至开仓成本保本（BE）；未结束则实时跟踪浮盈浮亏
  */
-export function simulateTradeOutcome(trade, candles4h = [], candles15m = []) {
+export function simulateTradeOutcome(trade, candles4h = [], candles15m = [], options = {}) {
   if (!trade || !Array.isArray(candles4h) || !candles4h.length) return trade;
+  if (trade.closed) return trade; // 已止盈/止损并存档的单永久定格，不再重算
   const isLong = trade.side === 'LONG';
   const risk = Math.max(Math.abs(trade.entry - trade.sl), trade.entry * 0.0005);
   const rr1 = Number.isFinite(trade.rr1) ? trade.rr1 : (isLong ? (trade.t1 - trade.entry) / risk : (trade.entry - trade.t1) / risk);
   const rr2 = Number.isFinite(trade.rr2) ? trade.rr2 : (isLong ? (trade.t2 - trade.entry) / risk : (trade.entry - trade.t2) / risk);
 
   // 优先用 15m 精准走查覆盖区间，再无缝衔接 4H K 线（支持跨周/跨月长期追踪）
-  const bars15 = Array.isArray(candles15m) ? candles15m.filter((b) => b.time > trade.ts) : [];
-  const last15Ts = bars15.length ? bars15[bars15.length - 1].time : trade.ts;
+  // 存档过的未平仓单带 simTo：之前的 K 线已算过，从那之后接着走
+  const resumeTs = Math.max(trade.ts, Number(trade.simTo) || 0);
+  const bars15 = Array.isArray(candles15m) ? candles15m.filter((b) => b.time > resumeTs) : [];
+  const last15Ts = bars15.length ? bars15[bars15.length - 1].time : resumeTs;
   const first15Ts = bars15.length ? bars15[0].time : Infinity;
-  const bars4Pre = candles4h.filter((b) => b.time > trade.bar4hTime && b.time < first15Ts);
+  const bars4Pre = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, resumeTs) && b.time < first15Ts);
   const bars4Post = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, last15Ts));
   const simBars = [...bars4Pre, ...bars15, ...bars4Post].sort((a, b) => a.time - b.time);
 
-  let hitT1 = false;
+  let hitT1 = Boolean(trade.simTo && trade.simHitT1);
   let hitT2 = false;
   let hitSL = false;
-  let t1Time = null;
+  let t1Time = hitT1 ? trade.t1Time : null;
   let exitTime = null;
   let exitPrice = null;
 
@@ -1776,6 +1779,10 @@ export function simulateTradeOutcome(trade, candles4h = [], candles15m = []) {
     statusLabel,
     statusShort,
     realizedR,
+    // 仅服务器存档时写入（只喂已收盘 K 线），浏览器里的临时计算不落这些字段
+    ...(options.archive
+      ? { closed: Boolean(exitTime), simTo: Math.max(resumeTs, last15Ts), simHitT1: hitT1 }
+      : {}),
   };
 }
 
@@ -1819,7 +1826,7 @@ function swingBlockUntil(trade) {
 /**
  * 实时多周期前向自动扫描器（随着新 K 线生成自动识别新的高胜率叠 Buff 开单点）
  * 使用与实盘 AI 决策一致的 4H + 1H + 15m 四道硬门禁引擎。
- * 不重绘的三个前提（改动时务必保留，见 scripts/check-trades.mjs）：
+ * 不重绘的三个前提（改动时务必保留，见 check-trades.mjs）：
  *   1) 只在整点收盘的 15m 上判断，且只用已收盘的 15m；
  *   2) 高周期用 higherTfAsOf 还原，不看未来；
  *   3) 每次判断都用固定长度的 15m 窗口，不随数据起点变化。
@@ -1835,7 +1842,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
   const startIdNum = Number(options.startIdNum || 1);
 
   const nowSec = Number(options.nowSec) || Math.floor(Date.now() / 1000);
-  const c15Win = c15.slice(-800);
+  const c15Win = c15.slice(-900);
   const found = [];
   let blockUntilTs = afterTs;
   let seq = startIdNum;
@@ -1916,7 +1923,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       note: `${ai.headline} 止损放 ${ai.plan.stopLabel} (${formatCryptoPrice(ai.plan.stopLoss, symbol)})，T1 看 ${ai.plan.t1Label} 减半推保本，T2 看 ${ai.plan.t2Label}。`,
     };
 
-    const simulated = simulateTradeOutcome(rawTrade, c4, c15);
+    const simulated = simulateTradeOutcome(rawTrade, c4, c15, { archive: options.archive });
     found.push(simulated);
     existingKeys.add(dedupKey);
     seq += 1;
@@ -1929,8 +1936,9 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
 }
 
 /**
- * 合并「已验证历史复盘归档 + 本地持久化实时记录 + 最新 K 线前向扫描」
+ * 合并「已验证历史复盘归档 + 已存档实时记录 + 最新 K 线前向扫描」
  * 输出可直接渲染在 4H 主图上的完整开单记录列表及绩效统计
+ * options.scan=false：只合并不扫描（页面使用服务器存档时）；options.archive：服务器存档模式
  */
 export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persistedLiveSignals = [], options = {}) {
   const c4 = timeframes['4h'] || [];
@@ -1939,22 +1947,18 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
     return {
       trades: [],
       newLiveSignals: [],
+      liveTrades: [],
       stats: { total: 0, closed: 0, open: 0, wins: 0, losses: 0, winRatePct: 0, totalPnlU: 0, profitFactor: 0, archiveCount: 0, liveCount: 0 },
     };
   }
 
-  const minBarTime = c4[0].time;
-  const maxBarTime = c4[c4.length - 1].time;
+  // 1) BTC 2026年10–12月已验证回测归档（统计始终算全部；图上只画得出已加载 K 线范围内的）
+  const archive = symbol === 'BTC' ? BTC_VERIFIED_ARCHIVE_TRADES : [];
 
-  // 1) BTC 2026年10–12月已验证回测归档（过滤到当前已加载 4H 视野内）
-  const archive = symbol === 'BTC'
-    ? BTC_VERIFIED_ARCHIVE_TRADES.filter((t) => t.bar4hTime >= minBarTime && t.bar4hTime <= maxBarTime)
-    : [];
-
-  // 2) 之前浏览器本地已捕获持久化的实时前向信号（按最新 K 线重新实时模拟状态）
+  // 2) 已存档的实时信号：已平仓的原样保留，未平仓的按最新 K 线续算
   const persistedForSym = (Array.isArray(persistedLiveSignals) ? persistedLiveSignals : [])
-    .filter((t) => t && t.symbol === symbol && t.bar4hTime >= minBarTime)
-    .map((t) => simulateTradeOutcome(t, c4, c15));
+    .filter((t) => t && t.symbol === symbol)
+    .map((t) => simulateTradeOutcome(t, c4, c15, { archive: options.archive }));
 
   const existingKeys = new Set([
     ...archive.map((t) => `${symbol}:${t.bar4hTime}:${t.side}`),
@@ -1967,7 +1971,8 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
   const maxPersistedNum = persistedForSym.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
 
   // 3) 自动前向扫描最新生成的 K 线
-  const newLiveSignals = scanLiveForwardTrades(timeframes, symbol, {
+  const newLiveSignals = options.scan === false ? [] : scanLiveForwardTrades(timeframes, symbol, {
+    archive: options.archive,
     afterTs: scanAfterTs,
     existingKeys,
     startIdNum: maxPersistedNum + 1,
@@ -2004,6 +2009,7 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
   return {
     trades: allTrades,
     newLiveSignals,
+    liveTrades: [...persistedForSym, ...newLiveSignals].sort((a, b) => a.ts - b.ts),
     stats: {
       total: allTrades.length,
       closed,

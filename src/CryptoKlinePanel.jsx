@@ -20,21 +20,24 @@ import {
   formatCryptoPrice,
   pricePrecision,
 } from './cryptoQuant.js';
-import CryptoTradeCard, { TRADE_COLORS, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
+import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
 const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v1';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
-const DEFAULT_VISIBLE_BARS = 170;
-const RIGHT_OFFSET = 30;
+const SERVER_TRADES_POLL_MS = 5 * 60000;
+const DEFAULT_VISIBLE_BARS = 130;
+const RIGHT_OFFSET = 12;
+const CHART_HEIGHT = 640;
+const CHART_HEIGHT_NO_OSC = 540;
 const PIVOT_WINDOW_BARS = 70;
 // 初始视野：小屏少放几根，保证每根 K 线看得清
 function defaultView(total, width) {
   const w = width || 1000;
-  const offset = w < 600 ? 8 : RIGHT_OFFSET;
-  const bars = Math.min(total, DEFAULT_VISIBLE_BARS, Math.max(50, Math.floor(w / 5)));
+  const offset = w < 600 ? 5 : RIGHT_OFFSET;
+  const bars = Math.min(total, DEFAULT_VISIBLE_BARS, Math.max(45, Math.floor(w / 8.5)));
   return { from: total - bars, to: total + offset };
 }
 const EMPTY_TRADES = [];
@@ -84,6 +87,19 @@ function formatCrosshairTime(time) {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
+// 服务器开单存档；接口不可用（或币种不在存档范围）时返回 null，页面退回本机记录
+async function fetchServerTrades(symbol) {
+  try {
+    const res = await fetch(`${getApiBase()}/api/crypto-trades?symbol=${encodeURIComponent(symbol)}`, {
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = await res.json();
+    return res.ok && Array.isArray(data?.trades) && data.updatedAt ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], refresh = false, limit = 800) {
   const base = getApiBase();
   const q = new URLSearchParams({
@@ -123,12 +139,17 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
   const [showKeyLevels, setShowKeyLevels] = useState(false); // 默认不画水平线，关键位看下方卡片
-  const [showSignals, setShowSignals] = useState(true);
+  // 4H 以开单标注为主，信号文字默认关；其他周期默认开
+  const [signalsByTf, setSignalsByTf] = useState({ '4h': false });
+  const showSignals = signalsByTf[timeframe] ?? true;
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
   const [showTrades, setShowTrades] = useState(true);
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
+  const [serverTrades, setServerTrades] = useState({}); // { [sym]: 存档 | null(不可用) }，未返回前为 undefined
   const [selectedTradeId, setSelectedTradeId] = useState(null);
+  const [showRecords, setShowRecords] = useState(false);
+  const [layersOpen, setLayersOpen] = useState(false);
   const [cardDock, setCardDock] = useState('right');
   const [viewMoved, setViewMoved] = useState(false); // 视野离开默认位置时显示「回到最新」
   const [autoFitY, setAutoFitY] = useState(true);
@@ -150,6 +171,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const contextLinesRef = useRef([]); // 关键位 / 计划线：选中某笔开单时临时隐藏
   const viewportRef = useRef(null); // 重建图表时保留用户当前视野
   const pointerDownRef = useRef(false);
+  const layersRef = useRef(null);
 
   const updateEquity = (val) => {
     const n = Math.max(0, Number(val) || 0);
@@ -222,6 +244,36 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       clearInterval(timer);
     };
   }, [active, symbol, hasDeepData]);
+
+  // 开单存档以服务器为准：换设备一致，不开网页也不漏
+  useEffect(() => {
+    if (!active || !hasDeepData) return undefined;
+    let cancelled = false;
+    const load = async () => {
+      const data = await fetchServerTrades(symbol);
+      if (cancelled) return;
+      // 已拿到过存档时，偶发失败保留旧的，不切回本机记录
+      setServerTrades((prev) => ({ ...prev, [symbol]: data || prev[symbol] || null }));
+    };
+    load();
+    const timer = setInterval(() => { if (!document.hidden) load(); }, SERVER_TRADES_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [active, symbol, hasDeepData]);
+
+  useEffect(() => {
+    if (!layersOpen) return undefined;
+    const close = (e) => { if (!layersRef.current?.contains(e.target)) setLayersOpen(false); };
+    const esc = (e) => { if (e.key === 'Escape') setLayersOpen(false); };
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', esc);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('keydown', esc);
+    };
+  }, [layersOpen]);
 
   useEffect(() => {
     const down = () => { pointerDownRef.current = true; };
@@ -299,11 +351,18 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const activeAnalysis = analysisMap[symbol] || null;
   const activeTfObj = activeAnalysis?.tf?.[timeframe] || null;
 
-  // 4H 开单记录 = 回测归档 + 已保存的实时信号 + 最新 K 线扫描（仅在 800 根完整历史到位后扫描，避免浅历史误标）
+  // 4H 开单记录 = 回测归档 + 服务器存档；存档不可用时退回「本机记录 + 浏览器扫描」
+  const serverRecord = serverTrades[symbol];
   const tradeRecords = useMemo(() => {
     if (!activePayload?._deepLoaded || !activePayload.timeframes) return null;
-    return buildSymbolTradeRecords(activePayload.timeframes, symbol, liveTrades);
-  }, [activePayload, symbol, liveTrades]);
+    const useLocal = serverRecord === null;
+    return buildSymbolTradeRecords(
+      activePayload.timeframes,
+      symbol,
+      useLocal ? liveTrades : (serverRecord?.trades || []),
+      { scan: useLocal }
+    );
+  }, [activePayload, symbol, liveTrades, serverRecord]);
 
   useEffect(() => {
     const fresh = tradeRecords?.newLiveSignals;
@@ -408,7 +467,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const gridColor = isLight ? 'rgba(148,163,184,0.14)' : 'rgba(148,163,184,0.06)';
     const borderColor = isLight ? '#e2e8f0' : 'rgba(148,163,184,0.16)';
 
-    const chartHeight = showOsc ? 630 : 500;
+    const chartHeight = showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC;
     const chart = createChart(host, {
       width: host.clientWidth || 760,
       height: chartHeight,
@@ -417,10 +476,11 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         textColor,
         fontFamily: "'IBM Plex Mono', ui-monospace, monospace",
         fontSize: 11,
+        panes: { separatorColor: borderColor, separatorHoverColor: borderColor },
       },
       localization: { timeFormatter: formatCrosshairTime },
       grid: {
-        vertLines: { color: gridColor },
+        vertLines: { visible: false },
         horzLines: { color: gridColor },
       },
       crosshair: {
@@ -431,7 +491,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       rightPriceScale: {
         borderColor,
         autoScale: true,
-        scaleMargins: { top: 0.11, bottom: 0.11 },
+        scaleMargins: { top: 0.13, bottom: 0.08 },
       },
       timeScale: {
         borderColor,
@@ -888,9 +948,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
       const panes = chart.panes?.();
       if (panes && panes[0] && panes[1]) {
-        panes[0].setStretchFactor?.(0.8);
-        panes[1].setStretchFactor?.(0.2);
-        panes[0].priceScale?.('right')?.applyOptions({ autoScale: true, scaleMargins: { top: 0.11, bottom: 0.11 } });
+        panes[0].setStretchFactor?.(0.84);
+        panes[1].setStretchFactor?.(0.16);
+        panes[0].priceScale?.('right')?.applyOptions({ autoScale: true, scaleMargins: { top: 0.13, bottom: 0.08 } });
       }
     }
 
@@ -1153,25 +1213,28 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     };
   }, [...chartDeps, selectedTrade]);
 
-  // 上一单 / 下一单：选中并把该单移到视野内
-  const stepTrade = (dir) => {
+  // 选中某单并移到视野内；太早的单不在已加载 K 线里，只弹详情
+  const jumpToTrade = (trade) => {
     const chart = chartApiRef.current;
     const bars = candleSeriesRef.current?.data?.() || [];
-    const times = new Set(bars.map((b) => b.time));
-    const list = chartTrades.filter((t) => times.has(t.bar4hTime));
-    if (!chart || !list.length) return;
-    const cur = list.findIndex((t) => t.id === selectedTradeId);
-    const nextIdx = cur < 0 ? list.length - 1 : Math.max(0, Math.min(list.length - 1, cur + dir));
-    const trade = list[nextIdx];
+    if (!chart || !trade) return;
+    setSelectedTradeId(trade.id);
     const barIdx = bars.findIndex((b) => b.time === trade.bar4hTime);
+    if (barIdx < 0) return;
     const range = chart.timeScale().getVisibleLogicalRange();
-    const maxSpan = Math.max(50, Math.min(200, (chartHostRef.current?.clientWidth || 1000) / 5.5)); // 小屏少放几根，看得清
+    const maxSpan = Math.max(45, Math.min(DEFAULT_VISIBLE_BARS, (chartHostRef.current?.clientWidth || 1000) / 8.5)); // 小屏少放几根，看得清
     const span = Math.min(range ? range.to - range.from : maxSpan, maxSpan);
     // 该单放在左侧约 1/3 处，详情卡停靠右侧，不遮挡进场到离场的走势
     const from = Math.max(0, barIdx - span * 0.32);
     chart.timeScale().setVisibleLogicalRange({ from, to: from + span });
     setCardDock(barIdx - from > span / 2 ? 'left' : 'right');
-    setSelectedTradeId(trade.id);
+  };
+
+  const stepTrade = (dir) => {
+    if (!chartTrades.length) return;
+    const cur = chartTrades.findIndex((t) => t.id === selectedTradeId);
+    const next = cur < 0 ? chartTrades.length - 1 : Math.max(0, Math.min(chartTrades.length - 1, cur + dir));
+    jumpToTrade(chartTrades[next]);
   };
 
   const zoomChart = (factor) => {
@@ -1370,115 +1433,82 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       {/* 主图卡片：TradingView 交互式 K 线 + 关键位置 / 关键信号 / 计划 SL&TP 标注 */}
       <div className="glass-card crypto-chart-card">
         <div className="crypto-chart-toolbar">
-          <div className="crypto-tf-tabs">
-            {CRYPTO_TIMEFRAMES.map((tf) => (
-              <button
-                key={tf.key}
-                type="button"
-                className={`crypto-tf-btn${timeframe === tf.key ? ' active' : ''}`}
-                onClick={() => setTimeframe(tf.key)}
-              >
-                <strong>{tf.short}</strong>
-                <span>{tf.role}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="crypto-overlay-toggles">
-            {timeframe === '4h' && chipBtn(showTrades, () => setShowTrades((v) => !v), '开单记录', 'trd')}
-            {chipBtn(showEma, () => setShowEma((v) => !v), 'EMA21 / 200', 'ema')}
-            {chipBtn(showKeyLevels, () => setShowKeyLevels((v) => !v), '关键位置 (4H/前高低)', 'klv')}
-            {chipBtn(showSignals, () => setShowSignals((v) => !v), timeframe === '15m' ? '关键信号 · W/M与破21' : '关键信号 · 影线/结构', 'sig')}
-            {chipBtn(showPlanLines, () => setShowPlanLines((v) => !v), '计划线 SL / T1 / T2', 'pln')}
-            {chipBtn(showOsc, () => setShowOsc((v) => !v), '副图超买超卖', 'osc')}
-            {chipBtn(autoFitY, () => setAutoFitY((v) => !v), '纵轴自适应', 'autofit')}
-            <div className="crypto-zoom-group">
-              <button type="button" onClick={() => zoomChart(0.72)} title="放大 K 线">＋</button>
-              <button type="button" onClick={() => zoomChart(1.38)} title="缩小 K 线">－</button>
-              <button type="button" onClick={resetChartView} title="恢复初始视野">⟲</button>
-            </div>
-          </div>
-        </div>
-
-        {/* 悬浮 OHLCV + EMA21(浅绿) + EMA200(鲜红) + RSI 实时图例 */}
-        <div className="crypto-legend-bar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: 14, color: 'var(--ink)' }}>{symbol} / USDT</strong>
-            <span className="crypto-tf-pill">{timeframe.toUpperCase()}</span>
-            {hoverInfo && (
-              <span className="crypto-ohlc-row">
-                <span>开 <b>{formatCryptoPrice(hoverInfo.open, symbol)}</b></span>
-                <span>高 <b>{formatCryptoPrice(hoverInfo.high, symbol)}</b></span>
-                <span>低 <b>{formatCryptoPrice(hoverInfo.low, symbol)}</b></span>
-                <span>收 <b style={{ color: hoverInfo.chg >= 0 ? '#3dd68c' : '#f87171' }}>{formatCryptoPrice(hoverInfo.close, symbol)} ({hoverInfo.chg >= 0 ? '+' : ''}{hoverInfo.chg.toFixed(2)}%)</b></span>
-                {hoverInfo.ema21 != null && <span style={{ color: ema21Color }}>EMA21 {formatCryptoPrice(hoverInfo.ema21, symbol)}</span>}
-                {hoverInfo.ema200 != null && <span style={{ color: ema200Color }}>EMA200 {formatCryptoPrice(hoverInfo.ema200, symbol)}</span>}
-                {hoverInfo.rsi != null && (
-                  <span style={{ color: hoverInfo.rsi <= 35 ? ema21Color : hoverInfo.rsi >= 65 ? ema200Color : 'var(--dim)' }}>
-                    RSI(14) {hoverInfo.rsi}
-                  </span>
-                )}
-              </span>
-            )}
-          </div>
-          <span style={{ fontSize: 11, color: 'var(--faint)' }}>
-            {activePayload?.source ? `${activePayload.source} · 左右拖动看历史` : '左右拖动看历史'}
-          </span>
-        </div>
-
-        {/* 关键位置 + 关键信号实时胶囊条（与图上标注同步） */}
-        {activeAnalysis?.keySignalsSummary?.length > 0 && (
-          <div className="crypto-signal-ribbon">
-            <div className="crypto-signal-pills">
-              <span className="crypto-signal-lead">关键位 &amp; 信号</span>
-              {activeAnalysis.keySignalsSummary.map((sig, idx) => (
-                <span
-                  key={`${sig.kind}-${idx}`}
-                  className="crypto-signal-pill"
-                  style={{
-                    background: toneBg(sig.tone),
-                    color: toneColor(sig.tone),
-                    borderColor: `${toneColor(sig.tone)}40`,
-                  }}
-                  title={sig.detail || sig.label}
+          <div className="crypto-chart-lead">
+            <strong>{symbol}</strong>
+            <div className="crypto-tf-seg" role="tablist" aria-label="K 线周期">
+              {CRYPTO_TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={timeframe === tf.key}
+                  title={tf.role}
+                  onClick={() => setTimeframe(tf.key)}
                 >
-                  <b>{sig.tf}</b>
-                  <span>{String(sig.label || '').replace(new RegExp(`^${sig.tf}\\s*`, 'i'), '')}</span>
-                </span>
+                  {tf.short}
+                </button>
               ))}
             </div>
             {activeEval && (
               <span
                 className="crypto-signal-verdict"
-                style={{
-                  background: toneBg(activeEval.actionTone),
-                  color: toneColor(activeEval.actionTone),
-                }}
+                style={{ background: toneBg(activeEval.actionTone), color: toneColor(activeEval.actionTone) }}
               >
                 {activeEval.actionBadge}
               </span>
             )}
           </div>
-        )}
 
-        {tradesOn && tradeRecords?.stats.total > 0 && (
-          <TradeStatsBar
-            stats={tradeRecords.stats}
-            selectedId={selectedTrade?.id}
-            onStep={stepTrade}
-          />
-        )}
+          <div className="crypto-chart-tools">
+            <div className="crypto-layers" ref={layersRef}>
+              <button type="button" aria-expanded={layersOpen} onClick={() => setLayersOpen((v) => !v)}>图层</button>
+              {layersOpen && (
+                <div className="crypto-layers-menu">
+                  {[
+                    timeframe === '4h' && ['开单记录', showTrades, () => setShowTrades((v) => !v)],
+                    ['EMA21 / EMA200', showEma, () => setShowEma((v) => !v)],
+                    [timeframe === '15m' ? '信号：W/M 与破 21' : '信号：影线与结构', showSignals, () => setSignalsByTf((m) => ({ ...m, [timeframe]: !showSignals }))],
+                    ['关键位水平线', showKeyLevels, () => setShowKeyLevels((v) => !v)],
+                    ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
+                    ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
+                    ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
+                  ].filter(Boolean).map(([label, on, toggle]) => (
+                    <label key={label}>
+                      <input type="checkbox" checked={on} onChange={toggle} />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="crypto-zoom-group">
+              <button type="button" onClick={() => zoomChart(0.72)} title="放大 K 线" aria-label="放大 K 线">＋</button>
+              <button type="button" onClick={() => zoomChart(1.38)} title="缩小 K 线" aria-label="缩小 K 线">－</button>
+            </div>
+          </div>
+        </div>
 
-        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? 630 : 500 }}>
+        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC }}>
           {!activeTfObj?.candles?.length ? (
-            <div className="crypto-chart-empty" style={{ height: showOsc ? 630 : 500 }}>
+            <div className="crypto-chart-empty" style={{ height: showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC }}>
               {loadingSym === symbol ? `正在拉取 ${symbol} 多周期实时 K 线（4H / 1H / 15m / 5m）…` : `点击上方币种加载 ${symbol} 交互式 K 线`}
             </div>
           ) : (
-            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 630 : 500 }} />
+            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC }} />
+          )}
+          {hoverInfo && activeTfObj?.candles?.length > 0 && (
+            <div className="crypto-chart-legend">
+              <span className="ohl">开 {formatCryptoPrice(hoverInfo.open, symbol)}</span>
+              <span className="ohl">高 {formatCryptoPrice(hoverInfo.high, symbol)}</span>
+              <span className="ohl">低 {formatCryptoPrice(hoverInfo.low, symbol)}</span>
+              <span>收 <b style={{ color: hoverInfo.chg >= 0 ? '#3dd68c' : '#f87171' }}>{formatCryptoPrice(hoverInfo.close, symbol)} ({hoverInfo.chg >= 0 ? '+' : ''}{hoverInfo.chg.toFixed(2)}%)</b></span>
+              {showEma && hoverInfo.ema21 != null && <span style={{ color: ema21Color }}>EMA21 {formatCryptoPrice(hoverInfo.ema21, symbol)}</span>}
+              {showEma && hoverInfo.ema200 != null && <span style={{ color: ema200Color }}>EMA200 {formatCryptoPrice(hoverInfo.ema200, symbol)}</span>}
+              {hoverInfo.rsi != null && <span>RSI {hoverInfo.rsi}</span>}
+            </div>
           )}
           {viewMoved && activeTfObj?.candles?.length > 0 && (
-            <button type="button" className="crypto-back-latest" style={{ top: (showOsc ? 630 : 500) - 72 }} onClick={resetChartView}>回到最新</button>
+            <button type="button" className="crypto-back-latest" style={{ top: (showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC) - 72 }} onClick={resetChartView}>回到最新</button>
           )}
           <CryptoTradeCard
             trade={selectedTrade}
@@ -1487,6 +1517,21 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             onClose={() => setSelectedTradeId(null)}
           />
         </div>
+
+        {tradesOn && tradeRecords?.stats.total > 0 && (
+          <TradeStatsBar
+            stats={tradeRecords.stats}
+            selectedId={selectedTrade?.id}
+            onStep={stepTrade}
+            saved={serverRecord === undefined ? '' : serverRecord ? `已存档 ${formatCrosshairTime(Date.parse(serverRecord.updatedAt) / 1000).slice(5)}` : '仅存本机'}
+            savedTitle={serverRecord?.error || (serverRecord ? '新单与止盈止损结果由服务器记录，换设备也一致' : '服务器存档暂不可用')}
+            recordsOpen={showRecords}
+            onToggleRecords={() => setShowRecords((v) => !v)}
+          />
+        )}
+        {tradesOn && showRecords && tradeRecords && (
+          <TradeRecordList trades={tradeRecords.trades} symbol={symbol} selectedId={selectedTrade?.id} onPick={jumpToTrade} />
+        )}
       </div>
 
       {/* AI 交易建议 & 止盈止损 / 下单控仓中心（双卡） */}

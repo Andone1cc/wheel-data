@@ -13,30 +13,61 @@ export function formatR(r) {
   return `${n > 0 ? '+' : ''}${n.toFixed(1)}R`;
 }
 
-/** 4H 开单统计条：绩效 + 图例 + 上一单 / 下一单 */
-export function TradeStatsBar({ stats, selectedId, onStep }) {
+const tradePnlU = (trade) => trade.realizedR * (trade.riskAcctPct >= 1 ? 10 : 5);
+const signed = (n) => `${n > 0 ? '+' : ''}${n.toFixed(1)}`;
+
+/** 图表下方一行：绩效、上一单 / 下一单、全部记录 */
+export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, recordsOpen, onToggleRecords }) {
   return (
     <div className="crypto-trade-bar">
       <div className="crypto-trade-stats">
-        <b>4H 开单 {stats.total} 笔</b>
-        <span>盈 {stats.wins} / 损 {stats.losses}{stats.open ? ` / 持仓 ${stats.open}` : ''}</span>
-        <span>胜率 {stats.winRatePct}%</span>
-        <span title="按 1,000U 本金：1.0% 风险 = 10U，0.5% 风险 = 5U；未计手续费与滑点">
-          累计 {stats.totalPnlU > 0 ? '+' : ''}{stats.totalPnlU}U <em>/ 本金 1,000U</em>
+        <b>开单 {stats.total}</b>
+        <span>
+          <i style={{ color: TRADE_COLORS.win }}>盈 {stats.wins}</i>{' '}
+          <i style={{ color: TRADE_COLORS.loss }}>损 {stats.losses}</i>{' '}
+          {stats.open > 0 && <i style={{ color: TRADE_COLORS.open }}>持仓 {stats.open}</i>}
         </span>
-        <span className="crypto-trade-src">回测 {stats.archiveCount} · 实时 {stats.liveCount}</span>
+        <span>胜率 {stats.winRatePct}%</span>
+        <span title="按 1,000U 本金：1.0% 风险 = 10U，0.5% 风险 = 5U；未计手续费与滑点">累计 {signed(stats.totalPnlU)}U</span>
+        {saved && <span className="crypto-trade-src" title={savedTitle}>{saved}</span>}
       </div>
       <div className="crypto-trade-nav">
-        <span className="crypto-trade-key">
-          ▲多 ▼空
-          <i style={{ color: TRADE_COLORS.win }}>●盈</i>
-          <i style={{ color: TRADE_COLORS.loss }}>●损</i>
-          <i style={{ color: TRADE_COLORS.open }}>●持仓</i>
-        </span>
         <button type="button" onClick={() => onStep(-1)} aria-label="上一单">‹</button>
-        <span className="crypto-trade-cur">{selectedId || '点击进场点看详情'}</span>
+        <span className="crypto-trade-cur">{selectedId || '选单'}</span>
         <button type="button" onClick={() => onStep(1)} aria-label="下一单">›</button>
+        <button type="button" aria-expanded={recordsOpen} onClick={onToggleRecords}>{recordsOpen ? '收起记录' : '全部记录'}</button>
       </div>
+    </div>
+  );
+}
+
+/** 全部开单记录，最新在上；点一行跳到图上对应位置 */
+export function TradeRecordList({ trades, symbol, selectedId, onPick }) {
+  return (
+    <div className="crypto-trade-records">
+      <table>
+        <thead>
+          <tr><th>编号</th><th>方向</th><th>结果</th><th className="num">盈亏</th><th>进场</th><th className="num">进场价</th><th>离场</th><th className="num">离场价</th></tr>
+        </thead>
+        <tbody>
+          {[...trades].reverse().map((t) => {
+            const tone = tradeTone(t);
+            const color = TRADE_COLORS[tone];
+            return (
+              <tr key={t.id} className={t.id === selectedId ? 'active' : ''} onClick={() => onPick(t)}>
+                <td><button type="button">{t.id}</button></td>
+                <td style={{ color: t.side === 'SHORT' ? '#f87171' : '#3dd68c' }}>{t.side === 'SHORT' ? '空' : '多'}</td>
+                <td style={{ color }}>{t.statusShort}</td>
+                <td className="num" style={{ color }}>{signed(tradePnlU(t))}U</td>
+                <td>{t.dt.slice(5)}</td>
+                <td className="num">{formatCryptoPrice(t.entry, symbol)}</td>
+                <td>{tone === 'open' ? '—' : t.exitDt?.slice(5)}</td>
+                <td className="num">{tone === 'open' ? '—' : formatCryptoPrice(t.exitPrice, symbol)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -48,7 +79,7 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', onClose
   const isShort = trade.side === 'SHORT';
   const color = TRADE_COLORS[tradeTone(trade)];
   const px = (v) => formatCryptoPrice(v, symbol);
-  const pnlU = trade.realizedR * (trade.riskAcctPct >= 1 ? 10 : 5);
+  const pnlU = tradePnlU(trade);
   const signals = (trade.signals || []).filter((x) => !x.includes(trade.regime));
   const levels = [
     { k: '进场', v: trade.entry, note: trade.sizingTag },
@@ -61,7 +92,7 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', onClose
     <aside className={`crypto-trade-card dock-${dock}`} aria-label={`开单详情 ${trade.id}`}>
       <header>
         <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '做空' : '做多'}</strong>
-        <span style={{ color }}>{trade.statusShort} {formatR(trade.realizedR)} ({pnlU > 0 ? '+' : ''}{pnlU.toFixed(1)}U)</span>
+        <span style={{ color }}>{trade.statusShort} {formatR(trade.realizedR)} ({signed(pnlU)}U)</span>
         <button type="button" onClick={onClose} aria-label="关闭详情">×</button>
       </header>
       <div className="crypto-trade-meta">{trade.dt} · {trade.regime}</div>
