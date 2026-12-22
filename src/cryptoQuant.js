@@ -300,33 +300,26 @@ export function detectMarketStructure(candles, tfKey = '1h') {
 }
 
 /**
- * 15m 双底（二测前低不破 + 上 21 均线）/ 双顶（二测前高不过 + 破 21 均线）识别
- * 同时输出用于主图绘制 W 底 / M 顶 折线线段与颈线的精确顶点坐标
+ * 15m 双底（真正底部区间 + 二测前低不破 + 上 21 均线）/ 双顶（真正顶部区间 + 二测前高不过 + 破 21 均线）识别
+ * 严格过滤震荡噪点，仅输出最新 1 组最清晰的活跃形态（供主图绘制 W底①→颈线→W底② 或 M顶①→颈线→M顶②）
  */
 export function detect15mPattern(candles, ema21Series, oscSeries) {
   const empty = { doubleBottom: null, doubleTop: null, bullDivergence: false, bearDivergence: false, visualPatterns: [] };
-  if (!Array.isArray(candles) || candles.length < 40) return empty;
-  const swings = detectSwings(candles, 2, 2);
+  if (!Array.isArray(candles) || candles.length < 48) return empty;
+  // 用 left=3, right=3 过滤掉 1-2 根微小毛刺，抓真正的波段高低点
+  const swings = detectSwings(candles, 3, 3);
   const oscByTime = new Map((oscSeries || []).map((o) => [o.time, o.value]));
   const latest = candles[candles.length - 1];
   const lastEma21 = ema21Series?.length ? ema21Series[ema21Series.length - 1].value : null;
-  const recentStart = candles.length - 64;
+  const recentStart = candles.length - 72;
 
-  const findLeftAnchor = (pivotIdx, isBottom) => {
-    const from = Math.max(0, pivotIdx - 12);
-    if (from >= pivotIdx) return null;
-    let bestIdx = from;
-    for (let k = from; k < pivotIdx; k++) {
-      if (isBottom ? candles[k].high > candles[bestIdx].high : candles[k].low < candles[bestIdx].low) {
-        bestIdx = k;
-      }
-    }
-    const c = candles[bestIdx];
-    const price = isBottom ? c.high : c.low;
-    const pivotPrice = isBottom ? candles[pivotIdx].low : candles[pivotIdx].high;
-    if (Math.abs(price - pivotPrice) / Math.max(1e-9, pivotPrice) < 0.0025) return null;
-    return { index: bestIdx, time: c.time, price };
-  };
+  // 近 64 根 K 线区间高低点，用于校验「双底必须在偏底部区域 / 双顶必须在偏顶部区域」
+  const rangeBars = candles.slice(-64);
+  const rangeLow = Math.min(...rangeBars.map((c) => c.low));
+  const rangeHigh = Math.max(...rangeBars.map((c) => c.high));
+  const rangeSpan = Math.max(1e-9, rangeHigh - rangeLow);
+  const avgRangePct = rangeBars.reduce((s, c) => s + (c.close > 0 ? (c.high - c.low) / c.close : 0), 0) / Math.max(1, rangeBars.length);
+  const minBouncePct = Math.max(0.006, avgRangePct * 1.6);
 
   const findMidExtreme = (startIdx, endIdx, findHigh) => {
     let bestIdx = startIdx + 1;
@@ -342,24 +335,48 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     return { index: bestIdx, time: candles[bestIdx].time, price: bestVal };
   };
 
-  // 1) 当前活跃双底（最近 64 根 15m 内，二测在最近 24 根内，未跌穿）
+  // 确认该点不是紧邻更深极值旁边的小毛刺（前后 6 根内必须是最深/最高点）
+  const isTrueLocalExtreme = (idx, isLow) => {
+    const from = Math.max(0, idx - 6);
+    const to = Math.min(candles.length - 1, idx + 6);
+    const val = isLow ? candles[idx].low : candles[idx].high;
+    for (let k = from; k <= to; k++) {
+      if (k === idx) continue;
+      if (isLow && candles[k].low < val) return false;
+      if (!isLow && candles[k].high > val) return false;
+    }
+    return true;
+  };
+
+  // 1) 当前活跃双底（W底① → 颈线高点 → W底②）：必须位于近 64 根下半区（≤45%位置），二测收盘不破前低且插针 ≤0.15%
   let doubleBottom = null;
   let bullDivergence = false;
   const lows = swings.lows.filter((l) => l.index >= recentStart);
   for (let b = lows.length - 1; b >= 1; b--) {
     const l2 = lows[b];
-    if (candles.length - 1 - l2.index > 24) break;
+    if (candles.length - 1 - l2.index > 20) break;
+    if (!isTrueLocalExtreme(l2.index, true)) continue;
     for (let a = b - 1; a >= 0; a--) {
       const l1 = lows[a];
+      if (!isTrueLocalExtreme(l1.index, true)) continue;
       const gap = l2.index - l1.index;
-      if (gap < 4 || gap > 44) continue;
+      if (gap < 6 || gap > 48) continue;
+      // 左底必须在近期区间偏底部（不把高位回踩当双底）
+      if ((l1.price - rangeLow) / rangeSpan > 0.45) continue;
+      // 二测必须不破左底（允许极微幅下影插针 ≤0.15%，但二测 K 线收盘价必须稳在左底之上；允许抬高底最多 +1.2%）
       const diffPct = (l2.price - l1.price) / l1.price;
-      if (diffPct < -0.004 || diffPct > 0.014) continue;
+      if (diffPct < -0.0015 || diffPct > 0.012) continue;
+      if (candles[l2.index].close < l1.price) continue;
       const peak = findMidExtreme(l1.index, l2.index, true);
       if (!peak) continue;
       const bouncePct = (peak.price - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
-      if (bouncePct < 0.004) continue;
-      if (latest.close < Math.min(l1.price, l2.price) * 0.998) continue;
+      if (bouncePct < minBouncePct) continue;
+      // 期间及之后未有效跌破左底
+      let broken = false;
+      for (let k = l1.index + 1; k < candles.length; k++) {
+        if (candles[k].close < l1.price * 0.9985) { broken = true; break; }
+      }
+      if (broken) continue;
       const aboveEma21 = lastEma21 != null && latest.close >= lastEma21;
       const o1 = oscByTime.get(l1.time);
       const o2 = oscByTime.get(l2.time);
@@ -370,8 +387,6 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
         l1,
         peak,
         l2,
-        leftAnchor: findLeftAnchor(l1.index, true),
-        endPoint: { index: candles.length - 1, time: latest.time, price: Math.max(latest.close, l2.price) },
         neckline: peak.price,
         aboveEma21,
         higherSecondLow: l2.price >= l1.price,
@@ -382,24 +397,32 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     if (doubleBottom) break;
   }
 
-  // 2) 当前活跃双顶（镜像逻辑）
+  // 2) 当前活跃双顶（M顶① → 颈线低点 → M顶②）：严格镜像逻辑
   let doubleTop = null;
   let bearDivergence = false;
   const highs = swings.highs.filter((h) => h.index >= recentStart);
   for (let b = highs.length - 1; b >= 1; b--) {
     const h2 = highs[b];
-    if (candles.length - 1 - h2.index > 24) break;
+    if (candles.length - 1 - h2.index > 20) break;
+    if (!isTrueLocalExtreme(h2.index, false)) continue;
     for (let a = b - 1; a >= 0; a--) {
       const h1 = highs[a];
+      if (!isTrueLocalExtreme(h1.index, false)) continue;
       const gap = h2.index - h1.index;
-      if (gap < 4 || gap > 44) continue;
+      if (gap < 6 || gap > 48) continue;
+      if ((h1.price - rangeLow) / rangeSpan < 0.55) continue;
       const diffPct = (h2.price - h1.price) / h1.price;
-      if (diffPct > 0.004 || diffPct < -0.014) continue;
+      if (diffPct > 0.0015 || diffPct < -0.012) continue;
+      if (candles[h2.index].close > h1.price) continue;
       const trough = findMidExtreme(h1.index, h2.index, false);
       if (!trough) continue;
       const dropPct = (Math.max(h1.price, h2.price) - trough.price) / Math.max(h1.price, h2.price);
-      if (dropPct < 0.004) continue;
-      if (latest.close > Math.max(h1.price, h2.price) * 1.002) continue;
+      if (dropPct < minBouncePct) continue;
+      let broken = false;
+      for (let k = h1.index + 1; k < candles.length; k++) {
+        if (candles[k].close > h1.price * 1.0015) { broken = true; break; }
+      }
+      if (broken) continue;
       const belowEma21 = lastEma21 != null && latest.close <= lastEma21;
       const o1 = oscByTime.get(h1.time);
       const o2 = oscByTime.get(h2.time);
@@ -410,8 +433,6 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
         h1,
         trough,
         h2,
-        leftAnchor: findLeftAnchor(h1.index, false),
-        endPoint: { index: candles.length - 1, time: latest.time, price: Math.min(latest.close, h2.price) },
         neckline: trough.price,
         belowEma21,
         lowerSecondHigh: h2.price <= h1.price,
@@ -422,118 +443,22 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     if (doubleTop) break;
   }
 
-  // 若同时检测到旧的双底与更新的双顶，仅保留结构更新/更有效的一侧，避免震荡区双边同时亮灯
+  // 若同时检测到旧的双底与更新的双顶，仅保留最新且最有效的一侧，整张图最多展示 1 组活跃 W/M 形态
   if (doubleBottom && doubleTop) {
     if (doubleBottom.l2.index > doubleTop.h2.index && doubleBottom.aboveEma21) {
       doubleTop = null;
     } else if (doubleTop.h2.index > doubleBottom.l2.index && doubleTop.belowEma21) {
       doubleBottom = null;
-    } else if (doubleBottom.aboveEma21 && !doubleTop.belowEma21) {
+    } else if (doubleBottom.l2.index >= doubleTop.h2.index) {
       doubleTop = null;
-    } else if (doubleTop.belowEma21 && !doubleBottom.aboveEma21) {
+    } else {
       doubleBottom = null;
     }
   }
 
-  // 3) 近期历史可视化的 15m 双底/双顶形态（最近 175 根内最多补 2 个不重叠的清晰形态，方便复盘 W/M 线段）
   const visualPatterns = [];
   if (doubleBottom) visualPatterns.push(doubleBottom);
-  if (doubleTop) visualPatterns.push(doubleTop);
-
-  const overlapsExisting = (startIdx, endIdx) =>
-    visualPatterns.some((p) => {
-      const pStart = p.l1?.index ?? p.h1?.index ?? 0;
-      const pEnd = p.l2?.index ?? p.h2?.index ?? 0;
-      return !(endIdx < pStart - 4 || startIdx > pEnd + 4);
-    });
-
-  const histStart = Math.max(0, candles.length - 175);
-  const allLows = swings.lows.filter((l) => l.index >= histStart);
-  const allHighs = swings.highs.filter((h) => h.index >= histStart);
-  const histCandidates = [];
-
-  for (let b = allLows.length - 1; b >= 1; b--) {
-    const l2 = allLows[b];
-    for (let a = b - 1; a >= 0; a--) {
-      const l1 = allLows[a];
-      const gap = l2.index - l1.index;
-      if (gap < 5 || gap > 38) continue;
-      const diffPct = (l2.price - l1.price) / l1.price;
-      if (diffPct < -0.0035 || diffPct > 0.011) continue;
-      const peak = findMidExtreme(l1.index, l2.index, true);
-      if (!peak) continue;
-      const bouncePct = (peak.price - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
-      if (bouncePct < 0.0055) continue;
-      // 找二测后 4~18 根内的反弹高点，作为 W 底右腿终点（需真正走出至少 50% 颈线高度）
-      const endLimit = Math.min(candles.length - 1, l2.index + 18);
-      if (endLimit <= l2.index + 1) continue;
-      let rightHighIdx = l2.index + 1;
-      for (let k = l2.index + 1; k <= endLimit; k++) {
-        if (candles[k].high > candles[rightHighIdx].high) rightHighIdx = k;
-      }
-      const rightRise = candles[rightHighIdx].high - l2.price;
-      if (rightRise < (peak.price - l2.price) * 0.55) continue;
-      histCandidates.push({
-        type: 'DOUBLE_BOTTOM',
-        active: false,
-        l1,
-        peak,
-        l2,
-        leftAnchor: findLeftAnchor(l1.index, true),
-        endPoint: { index: rightHighIdx, time: candles[rightHighIdx].time, price: candles[rightHighIdx].high },
-        neckline: peak.price,
-        higherSecondLow: l2.price >= l1.price,
-        sortIdx: l2.index,
-      });
-      break;
-    }
-  }
-
-  for (let b = allHighs.length - 1; b >= 1; b--) {
-    const h2 = allHighs[b];
-    for (let a = b - 1; a >= 0; a--) {
-      const h1 = allHighs[a];
-      const gap = h2.index - h1.index;
-      if (gap < 5 || gap > 38) continue;
-      const diffPct = (h2.price - h1.price) / h1.price;
-      if (diffPct > 0.0035 || diffPct < -0.011) continue;
-      const trough = findMidExtreme(h1.index, h2.index, false);
-      if (!trough) continue;
-      const dropPct = (Math.max(h1.price, h2.price) - trough.price) / Math.max(h1.price, h2.price);
-      if (dropPct < 0.0055) continue;
-      const endLimit = Math.min(candles.length - 1, h2.index + 18);
-      if (endLimit <= h2.index + 1) continue;
-      let rightLowIdx = h2.index + 1;
-      for (let k = h2.index + 1; k <= endLimit; k++) {
-        if (candles[k].low < candles[rightLowIdx].low) rightLowIdx = k;
-      }
-      const rightDrop = h2.price - candles[rightLowIdx].low;
-      if (rightDrop < (h2.price - trough.price) * 0.55) continue;
-      histCandidates.push({
-        type: 'DOUBLE_TOP',
-        active: false,
-        h1,
-        trough,
-        h2,
-        leftAnchor: findLeftAnchor(h1.index, false),
-        endPoint: { index: rightLowIdx, time: candles[rightLowIdx].time, price: candles[rightLowIdx].low },
-        neckline: trough.price,
-        lowerSecondHigh: h2.price <= h1.price,
-        sortIdx: h2.index,
-      });
-      break;
-    }
-  }
-
-  histCandidates.sort((a, b) => b.sortIdx - a.sortIdx);
-  for (const cand of histCandidates) {
-    if (visualPatterns.length >= 3) break;
-    const sIdx = cand.l1?.index ?? cand.h1?.index ?? 0;
-    const eIdx = cand.l2?.index ?? cand.h2?.index ?? 0;
-    if (!overlapsExisting(sIdx, eIdx)) {
-      visualPatterns.push(cand);
-    }
-  }
+  else if (doubleTop) visualPatterns.push(doubleTop);
 
   return { doubleBottom, doubleTop, bullDivergence, bearDivergence, visualPatterns };
 }

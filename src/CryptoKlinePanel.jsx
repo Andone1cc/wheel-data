@@ -341,8 +341,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         }
         if (dedupStruct.length >= 2) {
           const structLine = chart.addSeries(LineSeries, {
-            color: 'rgba(148, 163, 184, 0.52)',
-            lineWidth: 1.5,
+            color: 'rgba(148, 163, 184, 0.45)',
+            lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             priceLineVisible: false,
             lastValueVisible: false,
@@ -357,8 +357,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                 time: p.time,
                 value: p.price,
                 color: rising
-                  ? (isLight ? 'rgba(16, 185, 129, 0.62)' : 'rgba(61, 214, 140, 0.58)')
-                  : (isLight ? 'rgba(239, 68, 68, 0.62)' : 'rgba(248, 113, 113, 0.58)'),
+                  ? (isLight ? 'rgba(16, 185, 129, 0.52)' : 'rgba(61, 214, 140, 0.48)')
+                  : (isLight ? 'rgba(239, 68, 68, 0.52)' : 'rgba(248, 113, 113, 0.48)'),
               };
             })
           );
@@ -379,7 +379,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         }
       }
 
-      // 15m 双底（W 底）& 双顶（M 顶）精确折线线段 + 水平颈线
+      // 15m 双底（W底①→颈线→W底②）或 双顶（M顶①→颈线→M顶②）：整张图仅保留最新 1 组活跃有效形态，杜绝多组重叠加干扰
       if (timeframe === '15m' && activeTfObj.pattern15m?.visualPatterns?.length) {
         const toStrictSeriesPoints = (rawPts) => {
           const out = [];
@@ -392,22 +392,24 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           return out;
         };
 
-        activeTfObj.pattern15m.visualPatterns.forEach((pat) => {
+        const pat = activeTfObj.pattern15m.visualPatterns[0];
+        if (pat) {
           const isBottom = pat.type === 'DOUBLE_BOTTOM';
-          const mainColor = isBottom
-            ? (pat.active ? '#2dd4bf' : 'rgba(45, 212, 191, 0.68)')
-            : (pat.active ? '#fb923c' : 'rgba(251, 146, 60, 0.68)');
-          const neckColor = isBottom ? 'rgba(45, 212, 191, 0.58)' : 'rgba(251, 146, 60, 0.58)';
+          const mainColor = isBottom ? '#2dd4bf' : '#fb923c';
+          const neckColor = isBottom ? 'rgba(45, 212, 191, 0.65)' : 'rgba(251, 146, 60, 0.65)';
+          const rightTail = isBottom
+            ? (latestCandle.time > pat.l2.time && latestCandle.close > pat.l2.price ? { time: latestCandle.time, price: latestCandle.close } : null)
+            : (latestCandle.time > pat.h2.time && latestCandle.close < pat.h2.price ? { time: latestCandle.time, price: latestCandle.close } : null);
 
           const pts = isBottom
-            ? toStrictSeriesPoints([pat.leftAnchor, pat.l1, pat.peak, pat.l2, pat.endPoint])
-            : toStrictSeriesPoints([pat.leftAnchor, pat.h1, pat.trough, pat.h2, pat.endPoint]);
+            ? toStrictSeriesPoints([pat.l1, pat.peak, pat.l2, rightTail])
+            : toStrictSeriesPoints([pat.h1, pat.trough, pat.h2, rightTail]);
 
           if (pts.length >= 3) {
             const patSeries = chart.addSeries(LineSeries, {
               color: mainColor,
-              lineWidth: pat.active ? 2.5 : 2,
-              lineStyle: pat.active ? LineStyle.Solid : LineStyle.Dashed,
+              lineWidth: 2.5,
+              lineStyle: LineStyle.Solid,
               priceLineVisible: false,
               lastValueVisible: false,
               crosshairMarkerVisible: false,
@@ -416,10 +418,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             patSeries.setData(pts);
           }
 
-          // 颈线水平虚线（从中间波峰/波谷向右延伸至形态终点）
+          // 颈线水平虚线（从中间波峰/波谷向右延伸至最新 K 线）
           const midPt = isBottom ? pat.peak : pat.trough;
-          const endTime = pat.endPoint?.time || latestCandle.time;
-          if (midPt && midPt.time >= displayStartTime && endTime > midPt.time) {
+          if (midPt && midPt.time >= displayStartTime && latestCandle.time > midPt.time) {
             const neckSeries = chart.addSeries(LineSeries, {
               color: neckColor,
               lineWidth: 1,
@@ -431,7 +432,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             }, 0);
             neckSeries.setData([
               { time: midPt.time, value: midPt.price },
-              { time: endTime, value: midPt.price },
+              { time: latestCandle.time, value: midPt.price },
             ]);
           }
 
@@ -441,7 +442,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               position: 'belowBar',
               color: '#2dd4bf',
               shape: 'arrowUp',
-              text: '双底①',
+              text: 'W底①',
               priority: 3,
             });
             upsertMarker({
@@ -449,7 +450,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               position: 'belowBar',
               color: '#2dd4bf',
               shape: 'arrowUp',
-              text: pat.active ? (pat.aboveEma21 ? '双底②·上21多' : '双底②不破') : 'W底②',
+              text: pat.aboveEma21 ? 'W底②·上21' : 'W底②',
               priority: 4,
             });
           } else {
@@ -458,7 +459,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               position: 'aboveBar',
               color: '#fb923c',
               shape: 'arrowDown',
-              text: '双顶①',
+              text: 'M顶①',
               priority: 3,
             });
             upsertMarker({
@@ -466,11 +467,11 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               position: 'aboveBar',
               color: '#fb923c',
               shape: 'arrowDown',
-              text: pat.active ? (pat.belowEma21 ? '双顶②·破21空' : '双顶②不过') : 'M顶②',
+              text: pat.belowEma21 ? 'M顶②·破21' : 'M顶②',
               priority: 4,
             });
           }
-        });
+        }
       }
     }
 
