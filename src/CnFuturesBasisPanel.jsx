@@ -716,7 +716,7 @@ function IndexKlineTrendCard({ prod, rangeBars, onChangeRange, theme }) {
               key={len}
               type="button"
               onClick={() => onChangeRange(len)}
-              className={`opt-chip${rangeBars === len ? ' active' : ''}`}
+              className={`crypto-chip${rangeBars === len ? ' active' : ''}`}
             >
               {txt}
             </button>
@@ -724,14 +724,14 @@ function IndexKlineTrendCard({ prod, rangeBars, onChangeRange, theme }) {
           <button
             type="button"
             onClick={() => setShowKeyLevels((v) => !v)}
-            className={`opt-chip${showKeyLevels ? ' active' : ''}`}
+            className={`crypto-chip${showKeyLevels ? ' active' : ''}`}
           >
             支撑/压力
           </button>
           <button
             type="button"
             onClick={() => setShowStructure((v) => !v)}
-            className={`opt-chip${showStructure ? ' active' : ''}`}
+            className={`crypto-chip${showStructure ? ' active' : ''}`}
           >
             HH/HL
           </button>
