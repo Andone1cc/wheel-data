@@ -1,0 +1,2022 @@
+/* ═══════════════════════════════════════════════════════
+ * 虚拟币 & 贵金属多周期技术分析与「叠 Buff」交易引擎
+ * 核心方法论：4H 定位置/极值/影线 · 1H 右侧结构/空间 · 15m 双底/双顶上21优化盈亏比
+ * ═══════════════════════════════════════════════════════ */
+
+import { BTC_ARCHIVE_CUTOFF_TS, BTC_VERIFIED_ARCHIVE_TRADES } from './cryptoBacktestArchive.js';
+
+export const CORE_CRYPTO_WATCHLIST = [
+  { symbol: 'BTC', name: '比特币', pair: 'BTCUSDT', tag: '4H强尊重', color: '#f7931a' },
+  { symbol: 'ETH', name: '以太坊', pair: 'ETHUSDT', tag: '4H强尊重', color: '#627eea' },
+  { symbol: 'SOL', name: 'Solana', pair: 'SOLUSDT', tag: '高弹性', color: '#14f195' },
+  { symbol: 'HYPE', name: 'Hyperliquid', pair: 'HYPEUSDT', tag: '强趋势', color: '#2dd4bf' },
+  { symbol: 'BNB', name: '币安币', pair: 'BNBUSDT', tag: '结构稳', color: '#f3ba2f' },
+  { symbol: 'XAU', name: '现货黄金', pair: 'XAUUSD', tag: '贵金属', color: '#f5b731' },
+  { symbol: 'XAG', name: '现货白银', pair: 'XAGUSD', tag: '贵金属', color: '#94a3b8' },
+];
+
+export const CRYPTO_TIMEFRAMES = [
+  { key: '4h', label: '4小时', short: '4H', role: '定位置 · 定方向' },
+  { key: '1h', label: '1小时', short: '1H', role: '右侧结构 · 空间' },
+  { key: '15m', label: '15分钟', short: '15m', role: '双底/双顶 · 早进' },
+  { key: '5m', label: '5分钟', short: '5m', role: '精准微调入场' },
+];
+
+export function formatCryptoPrice(price, symbol = '') {
+  const n = Number(price);
+  if (!Number.isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  if (symbol === 'BTC' || abs >= 10000) return n.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  if (abs >= 100) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (abs >= 1) return n.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+  return n.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 5 });
+}
+
+export function pricePrecision(price) {
+  const abs = Math.abs(Number(price) || 0);
+  if (abs >= 10000) return { precision: 1, minMove: 0.1 };
+  if (abs >= 100) return { precision: 2, minMove: 0.01 };
+  if (abs >= 1) return { precision: 3, minMove: 0.001 };
+  return { precision: 4, minMove: 0.0001 };
+}
+
+export function calcEMA(candles, period) {
+  if (!Array.isArray(candles) || candles.length < period) return [];
+  const k = 2 / (period + 1);
+  let sum = 0;
+  for (let i = 0; i < period; i++) sum += candles[i].close;
+  let ema = sum / period;
+  const out = [{ time: candles[period - 1].time, value: ema }];
+  for (let i = period; i < candles.length; i++) {
+    ema = candles[i].close * k + ema * (1 - k);
+    out.push({ time: candles[i].time, value: ema });
+  }
+  return out;
+}
+
+export function calcRSI(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length <= period) return [];
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = candles[i].close - candles[i - 1].close;
+    if (diff >= 0) avgGain += diff;
+    else avgLoss -= diff;
+  }
+  avgGain /= period;
+  avgLoss /= period;
+  const toRsi = (g, l) => (l === 0 ? 100 : 100 - 100 / (1 + g / l));
+  const out = [{ time: candles[period].time, value: toRsi(avgGain, avgLoss) }];
+  for (let i = period + 1; i < candles.length; i++) {
+    const diff = candles[i].close - candles[i - 1].close;
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+    out.push({ time: candles[i].time, value: toRsi(avgGain, avgLoss) });
+  }
+  return out;
+}
+
+/**
+ * 副图超买/超卖震荡指标（映射到 [-50, +50]）：
+ * 融合 Wilder RSI(14) 与 14 根 K 线区间位置，<= -35 亮绿（超卖），>= +35 亮红（超买），
+ * 还原 TradingView 底部超买超卖通道视觉。
+ */
+export function calcOscillator(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length <= period + 2) return [];
+  const rsiSeries = calcRSI(candles, period);
+  const rsiByTime = new Map(rsiSeries.map((r) => [r.time, r.value]));
+  const out = [];
+  for (let i = period; i < candles.length; i++) {
+    const c = candles[i];
+    const rsi = rsiByTime.get(c.time);
+    if (rsi == null) continue;
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let j = i - period + 1; j <= i; j++) {
+      if (candles[j].high > hi) hi = candles[j].high;
+      if (candles[j].low < lo) lo = candles[j].low;
+    }
+    const stoch = hi > lo ? ((c.close - lo) / (hi - lo)) * 100 : 50;
+    const composite = rsi * 0.65 + stoch * 0.35; // 0..100
+    const osc = Math.max(-50, Math.min(50, (composite - 50) * 1.15));
+    out.push({
+      time: c.time,
+      value: Number(osc.toFixed(2)),
+      rsi: Number(rsi.toFixed(1)),
+      oversold: osc <= -32 || rsi <= 33,
+      overbought: osc >= 32 || rsi >= 67,
+    });
+  }
+  return out;
+}
+
+export function detectSwings(candles, left = 3, right = 3) {
+  if (!Array.isArray(candles) || candles.length < left + right + 3) {
+    return { highs: [], lows: [] };
+  }
+  const highs = [];
+  const lows = [];
+  const lastIdx = candles.length - right - 1;
+  for (let i = left; i <= lastIdx; i++) {
+    const cur = candles[i];
+    let isHigh = true;
+    let isLow = true;
+    for (let j = i - left; j <= i + right; j++) {
+      if (j === i) continue;
+      if (candles[j].high >= cur.high) isHigh = false;
+      if (candles[j].low <= cur.low) isLow = false;
+      if (!isHigh && !isLow) break;
+    }
+    if (isHigh) highs.push({ index: i, time: cur.time, price: cur.high });
+    if (isLow) lows.push({ index: i, time: cur.time, price: cur.low });
+  }
+  return { highs, lows };
+}
+
+/**
+ * 识别近期关键支撑/压力位（对摆动高低点做邻近聚类，取触碰次数多且距离现价最近的防线）
+ */
+export function findKeySRZones(candles, swings, spot) {
+  if (!spot || !candles?.length) return { prevHigh: null, prevLow: null, support: null, resistance: null };
+  const recentHighs = swings.highs.slice(-14);
+  const recentLows = swings.lows.slice(-14);
+
+  const prevHigh = recentHighs.length ? recentHighs[recentHighs.length - 1] : null;
+  const prevLow = recentLows.length ? recentLows[recentLows.length - 1] : null;
+
+  const clusterLevels = (points, tolPct = 0.008) => {
+    const clusters = [];
+    for (const pt of points) {
+      const match = clusters.find((cl) => Math.abs(cl.price - pt.price) / pt.price <= tolPct);
+      if (match) {
+        match.count += 1;
+        match.price = (match.price * (match.count - 1) + pt.price) / match.count;
+        match.lastTime = Math.max(match.lastTime, pt.time);
+      } else {
+        clusters.push({ price: pt.price, count: 1, lastTime: pt.time });
+      }
+    }
+    return clusters;
+  };
+
+  const lowClusters = clusterLevels(recentLows);
+  const highClusters = clusterLevels(recentHighs);
+
+  const supportsBelow = lowClusters
+    .filter((c) => c.price <= spot * 1.003)
+    .sort((a, b) => {
+      const distA = (spot - a.price) / spot;
+      const distB = (spot - b.price) / spot;
+      return (distA - a.count * 0.012) - (distB - b.count * 0.012);
+    });
+
+  const resistancesAbove = highClusters
+    .filter((c) => c.price >= spot * 0.997)
+    .sort((a, b) => {
+      const distA = (a.price - spot) / spot;
+      const distB = (b.price - spot) / spot;
+      return (distA - a.count * 0.012) - (distB - b.count * 0.012);
+    });
+
+  // Fallback to window min/max if spot broke out of all pivots
+  const recentWindow = candles.slice(-48);
+  const winLow = Math.min(...recentWindow.map((c) => c.low));
+  const winHigh = Math.max(...recentWindow.map((c) => c.high));
+
+  return {
+    prevHigh: prevHigh ? prevHigh.price : winHigh,
+    prevLow: prevLow ? prevLow.price : winLow,
+    prevHighTime: prevHigh?.time || null,
+    prevLowTime: prevLow?.time || null,
+    support: supportsBelow[0]?.price ?? (prevLow?.price <= spot ? prevLow.price : winLow),
+    supportTouches: supportsBelow[0]?.count ?? 1,
+    resistance: resistancesAbove[0]?.price ?? (prevHigh?.price >= spot ? prevHigh.price : winHigh),
+    resistanceTouches: resistancesAbove[0]?.count ?? 1,
+  };
+}
+
+/**
+ * 识别长影线反转 K 线（Pin Bar / 锤子线 / 流星线）
+ */
+export function detectRejectionWicks(candles, lookback = 24) {
+  if (!Array.isArray(candles) || candles.length < 5) return [];
+  const start = Math.max(2, candles.length - lookback);
+  const out = [];
+  for (let i = start; i < candles.length; i++) {
+    const c = candles[i];
+    const range = c.high - c.low;
+    if (!(range > 0)) continue;
+    const body = Math.abs(c.close - c.open);
+    const upperWick = c.high - Math.max(c.open, c.close);
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const closePos = (c.close - c.low) / range; // 0=低位收盘, 1=高位收盘
+
+    const avgRange = candles.slice(Math.max(0, i - 10), i).reduce((s, x) => s + (x.high - x.low), 0) / Math.min(10, i);
+    const meaningfulSize = range >= avgRange * 0.65;
+    if (!meaningfulSize) continue;
+
+    if (lowerWick / range >= 0.43 && lowerWick >= Math.max(body * 1.35, range * 0.43) && closePos >= 0.52) {
+      out.push({
+        index: i,
+        time: c.time,
+        side: 'BULL',
+        low: c.low,
+        high: c.high,
+        wickRatio: Number(((lowerWick / range) * 100).toFixed(0)),
+        barsAgo: candles.length - 1 - i,
+      });
+    } else if (upperWick / range >= 0.43 && upperWick >= Math.max(body * 1.35, range * 0.43) && closePos <= 0.48) {
+      out.push({
+        index: i,
+        time: c.time,
+        side: 'BEAR',
+        low: c.low,
+        high: c.high,
+        wickRatio: Number(((upperWick / range) * 100).toFixed(0)),
+        barsAgo: candles.length - 1 - i,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * 识别严格高低交替的市场结构转折点（HH / HL / LH / LL），用于绘制结构折线段与高低点抬高/降低标注
+ */
+export function detectMarketStructure(candles, tfKey = '1h') {
+  if (!Array.isArray(candles) || candles.length < 30) return [];
+  const radius = tfKey === '4h' ? 5 : 6;
+  const raw = detectSwings(candles, radius, radius);
+  const combined = [
+    ...raw.highs.map((h) => ({ ...h, type: 'H' })),
+    ...raw.lows.map((l) => ({ ...l, type: 'L' })),
+  ].sort((a, b) => a.index - b.index || (a.type === 'H' ? -1 : 1));
+
+  if (!combined.length) return [];
+
+  // 自适应最小波动幅度（仅保留主波段高低点，过滤中间小碎波，画面更清爽）
+  const sample = candles.slice(-160);
+  const avgRangePct = sample.reduce((s, c) => s + (c.close > 0 ? (c.high - c.low) / c.close : 0), 0) / Math.max(1, sample.length);
+  const minSwingPct = Math.max(0.0042, avgRangePct * 2.5);
+  const minBarGap = tfKey === '4h' ? 6 : 8;
+
+  const zigzag = [];
+  for (const pt of combined) {
+    if (!zigzag.length) {
+      zigzag.push(pt);
+      continue;
+    }
+    const last = zigzag[zigzag.length - 1];
+    if (pt.type === last.type) {
+      if (pt.type === 'H' && pt.price > last.price) zigzag[zigzag.length - 1] = pt;
+      if (pt.type === 'L' && pt.price < last.price) zigzag[zigzag.length - 1] = pt;
+      continue;
+    }
+    const movePct = last.price > 0 ? Math.abs(pt.price - last.price) / last.price : 0;
+    if (movePct < minSwingPct) continue;
+    if (pt.index - last.index < minBarGap) continue;
+    zigzag.push(pt);
+  }
+
+  let prevHigh = null;
+  let prevLow = null;
+  return zigzag.map((pt) => {
+    let tag = pt.type;
+    let bullBias = null;
+    if (pt.type === 'H') {
+      if (prevHigh) {
+        tag = pt.price > prevHigh.price ? 'HH' : 'LH';
+        bullBias = tag === 'HH';
+      }
+      prevHigh = pt;
+    } else {
+      if (prevLow) {
+        tag = pt.price > prevLow.price ? 'HL' : 'LL';
+        bullBias = tag === 'HL';
+      }
+      prevLow = pt;
+    }
+    return { ...pt, tag, bullBias };
+  });
+}
+
+/**
+ * 15m 双底/双顶 + 次低(HL)/次高(LH)二测 + EMA21 右侧触发识别
+ * 严格过滤震荡噪点，仅输出最新 1 组最清晰的活跃形态（供主图绘制 W底①→颈线→W底② 或 M顶①→颈线→M顶②）
+ */
+export function detect15mPattern(candles, ema21Series, oscSeries) {
+  const empty = {
+    doubleBottom: null,
+    doubleTop: null,
+    bullRetest: null,
+    bearRetest: null,
+    emaCross: null,
+    bullDivergence: false,
+    bearDivergence: false,
+    visualPatterns: [],
+  };
+  if (!Array.isArray(candles) || candles.length < 48) return empty;
+  // 用 left=3, right=3 过滤掉 1-2 根微小毛刺，抓真正的波段高低点
+  const swings = detectSwings(candles, 3, 3);
+  const oscByTime = new Map((oscSeries || []).map((o) => [o.time, o.value]));
+  const emaByTime = new Map((ema21Series || []).map((e) => [e.time, e.value]));
+  const latest = candles[candles.length - 1];
+  const lastEma21 = ema21Series?.length ? ema21Series[ema21Series.length - 1].value : null;
+  const recentStart = candles.length - 72;
+
+  // 近 64 根 K 线区间高低点，用于校验「双底必须在偏底部区域 / 双顶必须在偏顶部区域」
+  const rangeBars = candles.slice(-64);
+  const rangeLow = Math.min(...rangeBars.map((c) => c.low));
+  const rangeHigh = Math.max(...rangeBars.map((c) => c.high));
+  const rangeSpan = Math.max(1e-9, rangeHigh - rangeLow);
+  const avgRangePct = rangeBars.reduce((s, c) => s + (c.close > 0 ? (c.high - c.low) / c.close : 0), 0) / Math.max(1, rangeBars.length);
+  const minBouncePct = Math.max(0.006, avgRangePct * 1.6);
+
+  const findMidExtreme = (startIdx, endIdx, findHigh) => {
+    let bestIdx = startIdx + 1;
+    let bestVal = findHigh ? -Infinity : Infinity;
+    for (let k = startIdx + 1; k < endIdx; k++) {
+      const v = findHigh ? candles[k].high : candles[k].low;
+      if (findHigh ? v > bestVal : v < bestVal) {
+        bestVal = v;
+        bestIdx = k;
+      }
+    }
+    if (!Number.isFinite(bestVal) || !candles[bestIdx]) return null;
+    return { index: bestIdx, time: candles[bestIdx].time, price: bestVal };
+  };
+
+  // 确认该点不是紧邻更深极值旁边的小毛刺（前后 6 根内必须是最深/最高点）
+  const isTrueLocalExtreme = (idx, isLow) => {
+    const from = Math.max(0, idx - 6);
+    const to = Math.min(candles.length - 1, idx + 6);
+    const val = isLow ? candles[idx].low : candles[idx].high;
+    for (let k = from; k <= to; k++) {
+      if (k === idx) continue;
+      if (isLow && candles[k].low < val) return false;
+      if (!isLow && candles[k].high > val) return false;
+    }
+    return true;
+  };
+
+  // 1) 当前活跃双底（W底① → 颈线高点 → W底②）：必须位于近 64 根下半区（≤45%位置），二测收盘不破前低且插针 ≤0.15%
+  let doubleBottom = null;
+  let bullDivergence = false;
+  const lows = swings.lows.filter((l) => l.index >= recentStart);
+  for (let b = lows.length - 1; b >= 1; b--) {
+    const l2 = lows[b];
+    if (candles.length - 1 - l2.index > 20) break;
+    if (!isTrueLocalExtreme(l2.index, true)) continue;
+    for (let a = b - 1; a >= 0; a--) {
+      const l1 = lows[a];
+      if (!isTrueLocalExtreme(l1.index, true)) continue;
+      const gap = l2.index - l1.index;
+      if (gap < 6 || gap > 48) continue;
+      if ((l1.price - rangeLow) / rangeSpan > 0.45) continue;
+      const diffPct = (l2.price - l1.price) / l1.price;
+      if (diffPct < -0.0015 || diffPct > 0.012) continue;
+      if (candles[l2.index].close < l1.price) continue;
+      const peak = findMidExtreme(l1.index, l2.index, true);
+      if (!peak) continue;
+      const bouncePct = (peak.price - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
+      if (bouncePct < minBouncePct) continue;
+      let broken = false;
+      for (let k = l1.index + 1; k < candles.length; k++) {
+        if (candles[k].close < l1.price * 0.9985) { broken = true; break; }
+      }
+      if (broken) continue;
+      const aboveEma21 = lastEma21 != null && latest.close >= lastEma21;
+      const o1 = oscByTime.get(l1.time);
+      const o2 = oscByTime.get(l2.time);
+      if (o1 != null && o2 != null && o2 > o1 + 4) bullDivergence = true;
+      doubleBottom = {
+        type: 'DOUBLE_BOTTOM',
+        active: true,
+        l1,
+        peak,
+        l2,
+        neckline: peak.price,
+        aboveEma21,
+        higherSecondLow: l2.price >= l1.price,
+        bullDivergence,
+      };
+      break;
+    }
+    if (doubleBottom) break;
+  }
+
+  // 2) 当前活跃双顶（M顶① → 颈线低点 → M顶②）：严格镜像逻辑
+  let doubleTop = null;
+  let bearDivergence = false;
+  const highs = swings.highs.filter((h) => h.index >= recentStart);
+  for (let b = highs.length - 1; b >= 1; b--) {
+    const h2 = highs[b];
+    if (candles.length - 1 - h2.index > 20) break;
+    if (!isTrueLocalExtreme(h2.index, false)) continue;
+    for (let a = b - 1; a >= 0; a--) {
+      const h1 = highs[a];
+      if (!isTrueLocalExtreme(h1.index, false)) continue;
+      const gap = h2.index - h1.index;
+      if (gap < 6 || gap > 48) continue;
+      if ((h1.price - rangeLow) / rangeSpan < 0.55) continue;
+      const diffPct = (h2.price - h1.price) / h1.price;
+      if (diffPct > 0.0015 || diffPct < -0.012) continue;
+      if (candles[h2.index].close > h1.price) continue;
+      const trough = findMidExtreme(h1.index, h2.index, false);
+      if (!trough) continue;
+      const dropPct = (Math.max(h1.price, h2.price) - trough.price) / Math.max(h1.price, h2.price);
+      if (dropPct < minBouncePct) continue;
+      let broken = false;
+      for (let k = h1.index + 1; k < candles.length; k++) {
+        if (candles[k].close > h1.price * 1.0015) { broken = true; break; }
+      }
+      if (broken) continue;
+      const belowEma21 = lastEma21 != null && latest.close <= lastEma21;
+      const o1 = oscByTime.get(h1.time);
+      const o2 = oscByTime.get(h2.time);
+      if (o1 != null && o2 != null && o2 < o1 - 4) bearDivergence = true;
+      doubleTop = {
+        type: 'DOUBLE_TOP',
+        active: true,
+        h1,
+        trough,
+        h2,
+        neckline: trough.price,
+        belowEma21,
+        lowerSecondHigh: h2.price <= h1.price,
+        bearDivergence,
+      };
+      break;
+    }
+    if (doubleTop) break;
+  }
+
+  // 3) 15m 次低(HL) / 次高(LH) 二测结构（用 left=2,right=2 减少实时延迟，覆盖 T01/T03/T08 类次高次低确认，同时仍过滤无二测的 V 反）
+  const fastSwings = detectSwings(candles, 2, 2);
+  const fastLows = fastSwings.lows.filter((l) => l.index >= recentStart);
+  const fastHighs = fastSwings.highs.filter((h) => h.index >= recentStart);
+
+  let bullRetest = null;
+  if (!doubleBottom && fastLows.length >= 2) {
+    const l2 = fastLows[fastLows.length - 1];
+    // 找 l2 之前 3~40 根内的最低有效前低
+    const prevCandidates = fastLows.filter((l) => l.index <= l2.index - 3 && l2.index - l.index <= 42);
+    const l1 = prevCandidates.length
+      ? prevCandidates.reduce((best, cur) => (cur.price < best.price ? cur : best), prevCandidates[0])
+      : null;
+    if (l1) {
+      const diffPct = (l2.price - l1.price) / l1.price;
+      if (
+        candles.length - 1 - l2.index <= 18 &&
+        (l1.price - rangeLow) / rangeSpan <= 0.5 &&
+        diffPct >= -0.001 && diffPct <= 0.028
+      ) {
+        let broken = false;
+        for (let k = l1.index + 1; k < candles.length; k++) {
+          if (candles[k].close < l1.price * 0.9985) { broken = true; break; }
+        }
+        if (!broken) {
+          const o1 = oscByTime.get(l1.time);
+          const o2 = oscByTime.get(l2.time);
+          bullRetest = {
+            type: 'HL_RETEST',
+            l1,
+            l2,
+            aboveEma21: lastEma21 != null && latest.close >= lastEma21,
+            bullDivergence: o1 != null && o2 != null && o2 > o1 + 4,
+          };
+        }
+      }
+    }
+  }
+
+  let bearRetest = null;
+  if (!doubleTop && fastHighs.length >= 2) {
+    const h2 = fastHighs[fastHighs.length - 1];
+    const prevCandidates = fastHighs.filter((h) => h.index <= h2.index - 3 && h2.index - h.index <= 42);
+    const h1 = prevCandidates.length
+      ? prevCandidates.reduce((best, cur) => (cur.price > best.price ? cur : best), prevCandidates[0])
+      : null;
+    if (h1) {
+      const diffPct = (h2.price - h1.price) / h1.price;
+      if (
+        candles.length - 1 - h2.index <= 18 &&
+        (h1.price - rangeLow) / rangeSpan >= 0.5 &&
+        diffPct <= 0.001 && diffPct >= -0.028
+      ) {
+        let broken = false;
+        for (let k = h1.index + 1; k < candles.length; k++) {
+          if (candles[k].close > h1.price * 1.0015) { broken = true; break; }
+        }
+        if (!broken) {
+          const o1 = oscByTime.get(h1.time);
+          const o2 = oscByTime.get(h2.time);
+          bearRetest = {
+            type: 'LH_RETEST',
+            h1,
+            h2,
+            belowEma21: lastEma21 != null && latest.close <= lastEma21,
+            bearDivergence: o1 != null && o2 != null && o2 < o1 - 4,
+          };
+        }
+      }
+    }
+  }
+
+  // 4) 最近 8 根 15m K 线内站上 / 跌破 EMA21 触发点（用于精准标注触发 K 线）
+  let emaCross = null;
+  for (let i = candles.length - 1; i >= Math.max(2, candles.length - 8); i--) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const eCur = emaByTime.get(cur.time);
+    const ePrev = emaByTime.get(prev.time);
+    if (eCur == null || ePrev == null) continue;
+    if (prev.close < ePrev && cur.close >= eCur) {
+      emaCross = { side: 'LONG', index: i, time: cur.time, price: cur.close, barsAgo: candles.length - 1 - i };
+      break;
+    }
+    if (prev.close > ePrev && cur.close <= eCur) {
+      emaCross = { side: 'SHORT', index: i, time: cur.time, price: cur.close, barsAgo: candles.length - 1 - i };
+      break;
+    }
+  }
+
+  // 若同时检测到旧的双底与更新的双顶，仅保留最新且最有效的一侧，整张图最多展示 1 组活跃 W/M 形态
+  if (doubleBottom && doubleTop) {
+    if (doubleBottom.l2.index > doubleTop.h2.index && doubleBottom.aboveEma21) {
+      doubleTop = null;
+    } else if (doubleTop.h2.index > doubleBottom.l2.index && doubleTop.belowEma21) {
+      doubleBottom = null;
+    } else if (doubleBottom.l2.index >= doubleTop.h2.index) {
+      doubleTop = null;
+    } else {
+      doubleBottom = null;
+    }
+  }
+
+  const visualPatterns = [];
+  if (doubleBottom) visualPatterns.push(doubleBottom);
+  else if (doubleTop) visualPatterns.push(doubleTop);
+
+  return {
+    doubleBottom,
+    doubleTop,
+    bullRetest,
+    bearRetest,
+    emaCross,
+    bullDivergence,
+    bearDivergence,
+    visualPatterns,
+  };
+}
+
+export function analyzeSingleTimeframe(candles, tfKey) {
+  if (!Array.isArray(candles) || candles.length < 30) return null;
+  const ema21 = calcEMA(candles, 21);
+  const ema55 = calcEMA(candles, 55);
+  const ema200 = calcEMA(candles, 200);
+  const osc = calcOscillator(candles, 14);
+  const leftRight = tfKey === '4h' ? 3 : tfKey === '1h' ? 3 : 2;
+  const swings = detectSwings(candles, leftRight, leftRight);
+  const structurePivots = detectMarketStructure(candles, tfKey);
+  const latest = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+  const spot = latest.close;
+  const sr = findKeySRZones(candles, swings, spot);
+  const wicks = detectRejectionWicks(candles, tfKey === '4h' ? 18 : 24);
+  const lastEma21 = ema21.length ? ema21[ema21.length - 1].value : null;
+  const lastEma55 = ema55.length ? ema55[ema55.length - 1].value : null;
+  const lastEma200 = ema200.length ? ema200[ema200.length - 1].value : null;
+  const lastOsc = osc.length ? osc[osc.length - 1] : null;
+  const minOscRecent = osc.slice(-6).reduce((m, x) => Math.min(m, x.value), Infinity);
+  const maxOscRecent = osc.slice(-6).reduce((m, x) => Math.max(m, x.value), -Infinity);
+
+  // 近期 60 根内的极值超买/超卖信号 K 线（用于主图关键信号标注，聚簇去重仅保留每轮极值点）
+  const extremePoints = [];
+  if (osc.length >= 10) {
+    const candleByTime = new Map(candles.map((c) => [c.time, c]));
+    const recentOsc = osc.slice(-60);
+    let idx = 0;
+    while (idx < recentOsc.length) {
+      const pt = recentOsc[idx];
+      if (!pt.oversold && !pt.overbought) {
+        idx += 1;
+        continue;
+      }
+      const isOS = pt.oversold;
+      let best = pt;
+      let j = idx + 1;
+      while (j < recentOsc.length && (isOS ? recentOsc[j].oversold : recentOsc[j].overbought)) {
+        if (isOS ? recentOsc[j].value < best.value : recentOsc[j].value > best.value) {
+          best = recentOsc[j];
+        }
+        j += 1;
+      }
+      const bar = candleByTime.get(best.time);
+      if (bar) {
+        extremePoints.push({
+          time: best.time,
+          side: isOS ? 'BULL' : 'BEAR',
+          osc: best.value,
+          rsi: best.rsi,
+          price: isOS ? bar.low : bar.high,
+        });
+      }
+      idx = j;
+    }
+  }
+
+  // 结构高低点方向（优先采用严格交替的 HH/HL/LH/LL 结构点，无则回退原始摆动点）
+  const structHighs = structurePivots.filter((p) => p.type === 'H');
+  const structLows = structurePivots.filter((p) => p.type === 'L');
+  const last2Lows = (structLows.length >= 2 ? structLows : swings.lows).slice(-2);
+  const last2Highs = (structHighs.length >= 2 ? structHighs : swings.highs).slice(-2);
+  const higherLow = last2Lows.length === 2 && last2Lows[1].price > last2Lows[0].price;
+  const higherHigh = last2Highs.length === 2 && last2Highs[1].price > last2Highs[0].price;
+  const lowerHigh = last2Highs.length === 2 && last2Highs[1].price < last2Highs[0].price;
+  const lowerLow = last2Lows.length === 2 && last2Lows[1].price < last2Lows[0].price;
+
+  const isBullCandle = latest.close > latest.open || (prev && prev.close > prev.open && latest.close >= prev.open);
+  const isBearCandle = latest.close < latest.open || (prev && prev.close < prev.open && latest.close <= prev.open);
+
+  const pattern15m = tfKey === '15m' ? detect15mPattern(candles, ema21, osc) : null;
+
+  return {
+    tfKey,
+    candles,
+    spot,
+    ema21,
+    ema55,
+    ema200,
+    osc,
+    extremePoints,
+    swings,
+    structurePivots,
+    sr,
+    wicks,
+    lastEma21,
+    lastEma55,
+    lastEma200,
+    lastOsc,
+    minOscRecent: Number.isFinite(minOscRecent) ? minOscRecent : null,
+    maxOscRecent: Number.isFinite(maxOscRecent) ? maxOscRecent : null,
+    aboveEma21: lastEma21 != null && spot >= lastEma21,
+    aboveEma200: lastEma200 != null && spot >= lastEma200,
+    higherLow,
+    higherHigh,
+    lowerHigh,
+    lowerLow,
+    isBullCandle,
+    isBearCandle,
+    pattern15m,
+  };
+}
+
+/**
+ * 识别 4H 大周期市场状态（多头趋势 / 空头趋势 / 震荡不确定）
+ * 用于驱动「顺势 1.0% / 震荡与逆势 0.5% / 红线 0%」分档仓位控制
+ */
+export function detect4hMarketRegime(tf4h, spot) {
+  if (!tf4h || !spot) {
+    return {
+      code: 'RANGE_UNCERTAIN',
+      label: '4H 数据不足 · 视为震荡',
+      shortLabel: '震荡未明',
+      macroBias: 'NEUTRAL',
+      color: '#f5b731',
+      ema21SlopePct: 0,
+      ema200GapPct: 0,
+      ema21Crosses: 0,
+      summary: '等待 4H 均线与结构加载完整',
+    };
+  }
+
+  const ema21Arr = tf4h.ema21 || [];
+  const lastEma21 = tf4h.lastEma21;
+  const lastEma200 = tf4h.lastEma200;
+  const lookbackIdx = Math.max(0, ema21Arr.length - 7); // 近 6 根 4H ≈ 24h 斜率
+  const prevEma21 = ema21Arr[lookbackIdx]?.value ?? lastEma21;
+  const ema21SlopePct = prevEma21 && lastEma21 ? ((lastEma21 - prevEma21) / prevEma21) * 100 : 0;
+  const ema200GapPct = lastEma200 ? ((spot - lastEma200) / lastEma200) * 100 : 0;
+  const ema21GapPct = lastEma21 ? ((spot - lastEma21) / lastEma21) * 100 : 0;
+  const emaSpreadPct = lastEma21 && lastEma200 ? ((lastEma21 - lastEma200) / lastEma200) * 100 : 0;
+  const above21 = tf4h.aboveEma21;
+  const above200 = lastEma200 != null ? tf4h.aboveEma200 : above21;
+  const ema21Above200 = lastEma21 != null && lastEma200 != null ? lastEma21 >= lastEma200 : above21;
+
+  // 统计近 18 根 4H K 线（3 天）穿越 4H EMA21 的次数，识别箱体震荡拉锯
+  const emaByTime = new Map(ema21Arr.map((e) => [e.time, e.value]));
+  const recent4h = (tf4h.candles || []).slice(-18);
+  let ema21Crosses = 0;
+  let prevSign = 0;
+  for (const bar of recent4h) {
+    const e = emaByTime.get(bar.time);
+    if (e == null) continue;
+    const sign = bar.close >= e ? 1 : -1;
+    if (prevSign !== 0 && sign !== prevSign) ema21Crosses += 1;
+    prevSign = sign;
+  }
+
+  const macroBias = lastEma200 != null
+    ? (emaSpreadPct >= 1.2 || (above200 && ema21Above200)
+      ? 'BULL'
+      : (emaSpreadPct <= -1.2 || (!above200 && !ema21Above200) ? 'BEAR' : 'NEUTRAL'))
+    : (above21 ? 'BULL' : 'BEAR');
+
+  const isFlatChop = ema21Crosses >= 3 && Math.abs(ema21SlopePct) < 1.0;
+
+  let code = 'RANGE_UNCERTAIN';
+  let label = '4H 震荡 / 方向未明';
+  let shortLabel = '震荡未明';
+  let color = '#f5b731';
+
+  if (!isFlatChop) {
+    // 多头排列且顺结构（允许回踩至 EMA200/EMA21 附近，这正是顺势低多买点）
+    if (
+      macroBias === 'BULL' &&
+      (emaSpreadPct >= 1.2 || (above21 && ema21SlopePct >= 0.35)) &&
+      !(tf4h.lowerHigh && tf4h.lowerLow)
+    ) {
+      code = 'BULL_TREND';
+      label = '4H 多头趋势（顺势做多 1% · 逆势空 0.5%）';
+      shortLabel = '4H 多头趋势';
+      color = '#3dd68c';
+    } else if (
+      macroBias === 'BEAR' &&
+      (emaSpreadPct <= -1.2 || (!above21 && ema21SlopePct <= -0.35)) &&
+      !(tf4h.higherHigh && tf4h.higherLow)
+    ) {
+      code = 'BEAR_TREND';
+      label = '4H 空头趋势（顺势做空 1% · 逆势多 0.5%）';
+      shortLabel = '4H 空头趋势';
+      color = '#f87171';
+    }
+  }
+
+  if (code === 'RANGE_UNCERTAIN') {
+    if (macroBias === 'BEAR') {
+      label = '4H 低位箱体震荡（大周期 EMA200 偏空 · 建议 0.5%）';
+      shortLabel = '偏空震荡';
+    } else if (macroBias === 'BULL') {
+      label = '4H 高位箱体震荡（大周期 EMA200 偏多 · 建议 0.5%）';
+      shortLabel = '偏多震荡';
+    }
+  }
+
+  const parts = [];
+  if (lastEma200 != null) parts.push(`距 4H EMA200 ${ema200GapPct >= 0 ? '+' : ''}${ema200GapPct.toFixed(1)}%`);
+  if (lastEma21 != null) parts.push(`距 EMA21 ${ema21GapPct >= 0 ? '+' : ''}${ema21GapPct.toFixed(1)}% (24h斜率 ${ema21SlopePct >= 0 ? '+' : ''}${ema21SlopePct.toFixed(2)}%)`);
+  if (isFlatChop) parts.push(`近 3 日穿越 EMA21 ${ema21Crosses} 次属拉锯震荡`);
+
+  return {
+    code,
+    label,
+    shortLabel,
+    macroBias,
+    color,
+    ema21SlopePct,
+    ema200GapPct,
+    ema21GapPct,
+    emaSpreadPct,
+    ema21Crosses,
+    isFlatChop,
+    summary: parts.join(' · '),
+  };
+}
+
+/**
+ * 计算按账户本金和风险比例的实盘以损定仓参数
+ */
+export function computePositionSizing(accountEquity, riskPctOfAccount, entry, stopLoss, target1, target2, side) {
+  const equity = Math.max(0, Number(accountEquity) || 0);
+  const riskPct = Math.max(0, Number(riskPctOfAccount) || 0);
+  const riskDistPct = entry > 0 ? (Math.abs(entry - stopLoss) / entry) * 100 : 0;
+  const riskAmountU = equity * (riskPct / 100);
+  const notionalU = riskDistPct > 0 && riskAmountU > 0 ? riskAmountU / (riskDistPct / 100) : 0;
+  const qty = entry > 0 && notionalU > 0 ? notionalU / entry : 0;
+  const effectiveLeverage = equity > 0 && notionalU > 0 ? notionalU / equity : 0;
+  const riskPerUnit = Math.max(Math.abs(entry - stopLoss), entry * 0.0001);
+  const rr1 = side === 'SHORT' ? (entry - target1) / riskPerUnit : (target1 - entry) / riskPerUnit;
+  const rr2 = side === 'SHORT' ? (entry - target2) / riskPerUnit : (target2 - entry) / riskPerUnit;
+  const blendedR = 0.5 * Math.max(0, rr1) + 0.5 * Math.max(0, rr2);
+  const estProfitT1U = riskAmountU * 0.5 * Math.max(0, rr1);
+  const estProfitFullU = riskAmountU * blendedR;
+  return {
+    equity,
+    riskPct,
+    riskDistPct,
+    riskAmountU,
+    notionalU,
+    qty,
+    effectiveLeverage,
+    rr1,
+    rr2,
+    blendedR,
+    estProfitT1U,
+    estProfitFullU,
+  };
+}
+
+/**
+ * 多周期联动分析（「4H + 1H + 15m 叠 Buff + v2.0 AI 交易决策与风控控制」主引擎）
+ */
+export function analyzeMultiTimeframe(timeframes = {}, symbol = '') {
+  const tf4h = analyzeSingleTimeframe(timeframes['4h'], '4h');
+  const tf1h = analyzeSingleTimeframe(timeframes['1h'], '1h');
+  const tf15m = analyzeSingleTimeframe(timeframes['15m'], '15m');
+  const tf5m = analyzeSingleTimeframe(timeframes['5m'], '5m');
+
+  const spot = tf5m?.spot ?? tf15m?.spot ?? tf1h?.spot ?? tf4h?.spot ?? null;
+  if (!spot) return null;
+
+  const pctDist = (target) => (target != null && spot > 0 ? ((target - spot) / spot) * 100 : null);
+  const absDist = (target) => (target != null && spot > 0 ? Math.abs((target - spot) / spot) * 100 : Infinity);
+
+  // ── 0. 4H 市场大结构状态识别（顺势 1% / 震荡与逆势 0.5%）──
+  const marketRegime = detect4hMarketRegime(tf4h, spot);
+
+  // ── 1. 4H 关键位置与信号判定（遵循 v2.0：4H 关键位本身即算 4H 层到位）──
+  const h4Oversold = Boolean(
+    (tf4h?.lastOsc?.rsi != null && tf4h.lastOsc.rsi <= 38) ||
+    (tf4h?.minOscRecent != null && tf4h.minOscRecent <= -28)
+  );
+  const h4Overbought = Boolean(
+    (tf4h?.lastOsc?.rsi != null && tf4h.lastOsc.rsi >= 62) ||
+    (tf4h?.maxOscRecent != null && tf4h.maxOscRecent >= 28)
+  );
+
+  // 精确匹配命中的 4H 关键支撑 / 压力位
+  const pickNearestMatchedLevel = (candidates) => {
+    const hit = candidates
+      .filter((c) => Number.isFinite(c.price) && c.price > 0 && c.cond)
+      .sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct));
+    return hit[0] || null;
+  };
+
+  const matched4hSupport = tf4h ? pickNearestMatchedLevel([
+    {
+      kind: 'SUPPORT',
+      label: '4H 关键支撑',
+      price: tf4h.sr.support,
+      distPct: pctDist(tf4h.sr.support),
+      cond: absDist(tf4h.sr.support) <= 2.8,
+    },
+    {
+      kind: 'PREV_LOW',
+      label: '4H 前低支撑',
+      price: tf4h.sr.prevLow,
+      distPct: pctDist(tf4h.sr.prevLow),
+      cond: tf4h.sr.prevLow <= spot * 1.008 && absDist(tf4h.sr.prevLow) <= 2.8,
+    },
+    {
+      kind: 'EMA200',
+      label: '4H EMA200 支撑',
+      price: tf4h.lastEma200,
+      distPct: pctDist(tf4h.lastEma200),
+      cond: absDist(tf4h.lastEma200) <= 2.2 && spot >= (tf4h.lastEma200 || 0) * 0.99,
+    },
+    {
+      kind: 'EMA21',
+      label: '4H EMA21 顺势回踩',
+      price: tf4h.lastEma21,
+      distPct: pctDist(tf4h.lastEma21),
+      cond: marketRegime.code === 'BULL_TREND' && tf4h.aboveEma21 && absDist(tf4h.lastEma21) <= 1.8,
+    },
+  ]) : null;
+
+  const matched4hResistance = tf4h ? pickNearestMatchedLevel([
+    {
+      kind: 'RESISTANCE',
+      label: '4H 关键压力',
+      price: tf4h.sr.resistance,
+      distPct: pctDist(tf4h.sr.resistance),
+      cond: absDist(tf4h.sr.resistance) <= 2.8,
+    },
+    {
+      kind: 'PREV_HIGH',
+      label: '4H 前高压力',
+      price: tf4h.sr.prevHigh,
+      distPct: pctDist(tf4h.sr.prevHigh),
+      cond: tf4h.sr.prevHigh >= spot * 0.992 && absDist(tf4h.sr.prevHigh) <= 2.8,
+    },
+    {
+      kind: 'EMA200',
+      label: '4H EMA200 压制',
+      price: tf4h.lastEma200,
+      distPct: pctDist(tf4h.lastEma200),
+      cond: absDist(tf4h.lastEma200) <= 2.2 && spot <= (tf4h.lastEma200 || Infinity) * 1.01,
+    },
+    {
+      kind: 'EMA21',
+      label: '4H EMA21 顺势反抽',
+      price: tf4h.lastEma21,
+      distPct: pctDist(tf4h.lastEma21),
+      cond: marketRegime.code === 'BEAR_TREND' && !tf4h.aboveEma21 && absDist(tf4h.lastEma21) <= 2.0,
+    },
+  ]) : null;
+
+  const near4hSupport = Boolean(matched4hSupport);
+  const near4hResistance = Boolean(matched4hResistance);
+
+  const recent4hBullWick = tf4h?.wicks?.slice().reverse().find((w) => w.side === 'BULL' && w.barsAgo <= 4) || null;
+  const recent4hBearWick = tf4h?.wicks?.slice().reverse().find((w) => w.side === 'BEAR' && w.barsAgo <= 4) || null;
+
+  // ── 2. 1H 右侧结构判定 ──
+  const h1BullStruct = Boolean(
+    tf1h && (
+      (tf1h.aboveEma21 && tf1h.isBullCandle) ||
+      (tf1h.higherLow && tf1h.aboveEma21) ||
+      (tf1h.higherLow && tf1h.isBullCandle)
+    )
+  );
+  const h1BearStruct = Boolean(
+    tf1h && (
+      (!tf1h.aboveEma21 && tf1h.isBearCandle) ||
+      (tf1h.lowerHigh && !tf1h.aboveEma21) ||
+      (tf1h.lowerHigh && tf1h.isBearCandle)
+    )
+  );
+
+  // ── 3. 15m 形态与右侧触发判定 ──
+  const db15 = tf15m?.pattern15m?.doubleBottom || null;
+  const dt15 = tf15m?.pattern15m?.doubleTop || null;
+  const bullRetest15 = tf15m?.pattern15m?.bullRetest || null;
+  const bearRetest15 = tf15m?.pattern15m?.bearRetest || null;
+  const emaCross15 = tf15m?.pattern15m?.emaCross || null;
+  const has15mBullStruct = Boolean(db15 || bullRetest15);
+  const has15mBearStruct = Boolean(dt15 || bearRetest15);
+  const m15Above21 = Boolean(tf15m?.aboveEma21);
+  const m15Below21 = Boolean(tf15m && !tf15m.aboveEma21);
+
+  // ── 4. 双档结构止损（主档紧结构 SL / 宽档防扫 SL）+ 真实结构 T1/T2 空间测算 ──
+  const recent15mBars = (tf15m?.candles || []).slice(-18);
+  const recent15mLow = recent15mBars.length ? Math.min(...recent15mBars.map((c) => c.low)) : null;
+  const recent15mHigh = recent15mBars.length ? Math.max(...recent15mBars.map((c) => c.high)) : null;
+  const recent1hBars = (tf1h?.candles || []).slice(-12);
+  const recent1hLow = recent1hBars.length ? Math.min(...recent1hBars.map((c) => c.low)) : null;
+  const recent1hHigh = recent1hBars.length ? Math.max(...recent1hBars.map((c) => c.high)) : null;
+
+  const pickTargetLevels = (side, riskAmt) => {
+    // 区分 4H 强结构边界（isMajor=true，即使较近也要敬畏以防顶脸开单）与 1H/4H EMA21 中继位（需距现价 ≥ 1.15%，避免把形态颈线当 T1）
+    const raw = side === 'LONG'
+      ? [
+          { price: tf1h?.sr?.resistance, label: '1H 压力/前高', prio: 2, isMajor: false },
+          { price: tf4h?.lastEma21, label: '4H EMA21', prio: 3, isMajor: false },
+          { price: tf1h?.sr?.prevHigh, label: '1H 前高', prio: 1, isMajor: false },
+          { price: tf4h?.sr?.resistance, label: '4H 关键压力', prio: 4, isMajor: true },
+          { price: tf4h?.sr?.prevHigh, label: '4H 前高', prio: 3, isMajor: true },
+          { price: tf4h?.lastEma200, label: '4H EMA200', prio: 5, isMajor: true },
+        ]
+      : [
+          { price: tf1h?.sr?.support, label: '1H 支撑/前低', prio: 2, isMajor: false },
+          { price: tf4h?.lastEma21, label: '4H EMA21', prio: 3, isMajor: false },
+          { price: tf1h?.sr?.prevLow, label: '1H 前低', prio: 1, isMajor: false },
+          { price: tf4h?.sr?.support, label: '4H 关键支撑', prio: 4, isMajor: true },
+          { price: tf4h?.sr?.prevLow, label: '4H 前低', prio: 3, isMajor: true },
+          { price: tf4h?.lastEma200, label: '4H EMA200', prio: 5, isMajor: true },
+        ];
+
+    const minMinorDist = Math.max(spot * 0.0115, riskAmt * 1.02);
+    const minMajorDist = spot * 0.0075;
+
+    const filtered = raw
+      .filter((x) => {
+        if (!Number.isFinite(x.price)) return false;
+        const delta = side === 'LONG' ? x.price - spot : spot - x.price;
+        if (delta <= 0) return false;
+        return x.isMajor ? delta >= minMajorDist : delta >= minMinorDist;
+      })
+      .sort((a, b) => (side === 'LONG' ? a.price - b.price : b.price - a.price));
+
+    // 去重相距 < 0.45% 的相邻结构位（优先保留高优先级 4H 标签）
+    const dedup = [];
+    for (const item of filtered) {
+      const prev = dedup[dedup.length - 1];
+      if (prev && Math.abs(item.price - prev.price) / spot < 0.0045) {
+        if (item.prio > prev.prio) dedup[dedup.length - 1] = item;
+      } else {
+        dedup.push(item);
+      }
+    }
+
+    const t1 = dedup[0] || {
+      price: side === 'LONG' ? spot + Math.max(riskAmt * 1.5, spot * 0.02) : spot - Math.max(riskAmt * 1.5, spot * 0.02),
+      label: '1.5R 结构延伸',
+    };
+    const minT2Gap = Math.max(spot * 0.009, riskAmt * 0.8);
+    const t2Candidate = dedup.find((x) => (side === 'LONG' ? x.price >= t1.price + minT2Gap : x.price <= t1.price - minT2Gap));
+    const t2 = t2Candidate || {
+      price: side === 'LONG'
+        ? t1.price + Math.max(riskAmt * 1.6, Math.abs(t1.price - spot) * 0.9)
+        : t1.price - Math.max(riskAmt * 1.6, Math.abs(t1.price - spot) * 0.9),
+      label: '破位等幅延伸',
+    };
+    return { t1, t2 };
+  };
+
+  // 做多双档止损
+  const buildLongPlan = () => {
+    const primaryCandidates = [
+      db15 ? { price: Math.min(db15.l1.price, db15.l2.price) * 0.9975, label: '15m W底极值外侧' } : null,
+      bullRetest15 ? { price: Math.min(bullRetest15.l1.price, bullRetest15.l2.price) * 0.9975, label: '15m 次低结构外侧' } : null,
+      recent15mLow && recent15mLow < spot ? { price: recent15mLow * 0.9975, label: '15m 近期低点外侧' } : null,
+      recent1hLow && recent1hLow < spot ? { price: recent1hLow * 0.997, label: '1H 结构低点外侧' } : null,
+      tf1h?.sr?.support && tf1h.sr.support < spot ? { price: tf1h.sr.support * 0.997, label: '1H 支撑外侧' } : null,
+      tf4h?.sr?.support && tf4h.sr.support < spot ? { price: tf4h.sr.support * 0.9965, label: '4H 支撑外侧' } : null,
+    ].filter(Boolean);
+
+    const pickPrimary = primaryCandidates.find((c) => {
+      const pct = ((spot - c.price) / spot) * 100;
+      return pct >= 0.45 && pct <= 2.8;
+    }) || primaryCandidates.find((c) => c.price < spot * 0.996) || { price: spot * 0.982, label: '默认 1.8% 防守' };
+
+    const wideBaseCandidates = [
+      recent4hBullWick && recent4hBullWick.low < spot ? { price: recent4hBullWick.low * 0.9965, label: '4H 长下影低点外侧' } : null,
+      tf4h?.sr?.support && tf4h.sr.support < spot ? { price: tf4h.sr.support * 0.996, label: '4H 关键支撑外侧' } : null,
+      tf4h?.sr?.prevLow && tf4h.sr.prevLow < spot ? { price: tf4h.sr.prevLow * 0.996, label: '4H 前低外侧' } : null,
+    ].filter((c) => c && c.price < pickPrimary.price && ((spot - c.price) / spot) * 100 <= 5.0);
+
+    const pickWide = wideBaseCandidates.sort((a, b) => b.price - a.price)[0] || {
+      price: Math.min(pickPrimary.price * 0.993, spot * 0.972),
+      label: '宽档防扫止损',
+    };
+
+    const primaryRisk = Math.max(spot - pickPrimary.price, spot * 0.004);
+    const wideRisk = Math.max(spot - pickWide.price, primaryRisk);
+    const { t1, t2 } = pickTargetLevels('LONG', primaryRisk);
+    const rr1 = (t1.price - spot) / primaryRisk;
+    const rr2 = (t2.price - spot) / primaryRisk;
+    const wideRR1 = (t1.price - spot) / wideRisk;
+    const wideRR2 = (t2.price - spot) / wideRisk;
+
+    return {
+      side: 'LONG',
+      entry: spot,
+      stopLoss: pickPrimary.price,
+      stopLabel: pickPrimary.label,
+      riskPct: (primaryRisk / spot) * 100,
+      wideStopLoss: pickWide.price,
+      wideStopLabel: pickWide.label,
+      wideRiskPct: (wideRisk / spot) * 100,
+      target1: t1.price,
+      t1Label: t1.label,
+      target2: t2.price,
+      t2Label: t2.label,
+      rr1,
+      rr2,
+      wideRR1,
+      wideRR2,
+    };
+  };
+
+  // 做空双档止损
+  const buildShortPlan = () => {
+    const primaryCandidates = [
+      dt15 ? { price: Math.max(dt15.h1.price, dt15.h2.price) * 1.0025, label: '15m M顶极值外侧' } : null,
+      bearRetest15 ? { price: Math.max(bearRetest15.h1.price, bearRetest15.h2.price) * 1.0025, label: '15m 次高结构外侧' } : null,
+      recent15mHigh && recent15mHigh > spot ? { price: recent15mHigh * 1.0025, label: '15m 近期高点外侧' } : null,
+      recent1hHigh && recent1hHigh > spot ? { price: recent1hHigh * 1.003, label: '1H 结构高点外侧' } : null,
+      tf1h?.sr?.resistance && tf1h.sr.resistance > spot ? { price: tf1h.sr.resistance * 1.003, label: '1H 压力外侧' } : null,
+      tf4h?.sr?.resistance && tf4h.sr.resistance > spot ? { price: tf4h.sr.resistance * 1.0035, label: '4H 压力外侧' } : null,
+    ].filter(Boolean);
+
+    const pickPrimary = primaryCandidates.find((c) => {
+      const pct = ((c.price - spot) / spot) * 100;
+      return pct >= 0.45 && pct <= 2.8;
+    }) || primaryCandidates.find((c) => c.price > spot * 1.004) || { price: spot * 1.018, label: '默认 1.8% 防守' };
+
+    const wideBaseCandidates = [
+      recent4hBearWick && recent4hBearWick.high > spot ? { price: recent4hBearWick.high * 1.0035, label: '4H 长上影高点外侧' } : null,
+      tf4h?.sr?.resistance && tf4h.sr.resistance > spot ? { price: tf4h.sr.resistance * 1.004, label: '4H 关键压力外侧' } : null,
+      tf4h?.sr?.prevHigh && tf4h.sr.prevHigh > spot ? { price: tf4h.sr.prevHigh * 1.004, label: '4H 前高外侧' } : null,
+    ].filter((c) => c && c.price > pickPrimary.price && ((c.price - spot) / spot) * 100 <= 5.0);
+
+    const pickWide = wideBaseCandidates.sort((a, b) => a.price - b.price)[0] || {
+      price: Math.max(pickPrimary.price * 1.007, spot * 1.028),
+      label: '宽档防扫止损',
+    };
+
+    const primaryRisk = Math.max(pickPrimary.price - spot, spot * 0.004);
+    const wideRisk = Math.max(pickWide.price - spot, primaryRisk);
+    const { t1, t2 } = pickTargetLevels('SHORT', primaryRisk);
+    const rr1 = (spot - t1.price) / primaryRisk;
+    const rr2 = (spot - t2.price) / primaryRisk;
+    const wideRR1 = (spot - t1.price) / wideRisk;
+    const wideRR2 = (spot - t2.price) / wideRisk;
+
+    return {
+      side: 'SHORT',
+      entry: spot,
+      stopLoss: pickPrimary.price,
+      stopLabel: pickPrimary.label,
+      riskPct: (primaryRisk / spot) * 100,
+      wideStopLoss: pickWide.price,
+      wideStopLabel: pickWide.label,
+      wideRiskPct: (wideRisk / spot) * 100,
+      target1: t1.price,
+      t1Label: t1.label,
+      target2: t2.price,
+      t2Label: t2.label,
+      rr1,
+      rr2,
+      wideRR1,
+      wideRR2,
+    };
+  };
+
+  const longPlan = buildLongPlan();
+  const shortPlan = buildShortPlan();
+
+  // ── 5. 叠 Buff 清单（7 项多头 / 7 项空头，含极简短标签 short）──
+  const longBuffs = [
+    {
+      id: 'h4-pos',
+      tf: '4H',
+      short: matched4hSupport ? `${matched4hSupport.label} ${formatCryptoPrice(matched4hSupport.price, symbol)}` : '4H 关键支撑位',
+      title: '4H 关键支撑 / 前低 / EMA200 到位',
+      hit: near4hSupport,
+      detail: matched4hSupport
+        ? `已触及 ${matched4hSupport.label} ${formatCryptoPrice(matched4hSupport.price, symbol)}（距现价 ${matched4hSupport.distPct >= 0 ? '+' : ''}${matched4hSupport.distPct.toFixed(2)}%）`
+        : (tf4h ? `最近 4H 支撑 ${formatCryptoPrice(tf4h.sr.support, symbol)}（距现价 ${pctDist(tf4h.sr.support)?.toFixed(2)}%）` : '加载中'),
+    },
+    {
+      id: 'h4-os',
+      tf: '4H',
+      short: tf4h?.lastOsc ? `超卖 (RSI ${tf4h.lastOsc.rsi})` : '超卖极值',
+      title: '4H 超卖极值区',
+      hit: h4Oversold,
+      detail: tf4h?.lastOsc ? `4H RSI ${tf4h.lastOsc.rsi} · 近期震荡最低 ${tf4h.minOscRecent?.toFixed(0)}（≤ -28 触发超卖）` : '—',
+    },
+    {
+      id: 'h4-wick',
+      tf: '4H',
+      short: recent4hBullWick ? `长下影 ${recent4hBullWick.wickRatio}%` : '长下影止跌',
+      title: '4H 长下影线止跌信号',
+      hit: Boolean(recent4hBullWick),
+      detail: recent4hBullWick ? `${recent4hBullWick.barsAgo === 0 ? '当前' : `${recent4hBullWick.barsAgo}根前`} 4H K线出现 ${recent4hBullWick.wickRatio}% 长下影线（低点 ${formatCryptoPrice(recent4hBullWick.low, symbol)}）` : '近 4 根 4H 暂无明显长下影线',
+    },
+    {
+      id: 'h1-struct',
+      tf: '1H',
+      short: h1BullStruct ? (tf1h?.higherLow ? '结构走高 HL' : '站上 EMA21') : '右侧结构 / EMA21',
+      title: '1H 右侧结构走高 / 站上 EMA21',
+      hit: h1BullStruct,
+      detail: tf1h ? `${tf1h.higherLow ? '低点抬高(HL) · ' : ''}${tf1h.aboveEma21 ? '已站上' : '未站上'} 1H EMA21 (${formatCryptoPrice(tf1h.lastEma21, symbol)})` : '—',
+    },
+    {
+      id: 'h1-rr',
+      tf: '1H',
+      short: `空间 T1 ${longPlan.rr1.toFixed(1)}R / T2 ${longPlan.rr2.toFixed(1)}R`,
+      title: '盈亏比空间合格（T1 ≥ 1.0R · T2 ≥ 1.6R）',
+      hit: longPlan.rr1 >= 1.0 && longPlan.rr2 >= 1.6,
+      detail: `主档止损距 ${longPlan.riskPct.toFixed(2)}% · T1(${longPlan.t1Label}) R:R ${longPlan.rr1.toFixed(2)} / T2(${longPlan.t2Label}) R:R ${longPlan.rr2.toFixed(2)}`,
+    },
+    {
+      id: 'm15-db',
+      tf: '15m',
+      short: db15 ? `W底${db15.bullDivergence ? '·底背离' : ''}` : bullRetest15 ? `次低HL${bullRetest15.bullDivergence ? '·底背离' : ''}` : 'W底 / 次低二测',
+      title: '15m 双底 / 次低二测不破结构',
+      hit: has15mBullStruct,
+      detail: db15
+        ? `W底成立：${formatCryptoPrice(db15.l1.price, symbol)} → ${formatCryptoPrice(db15.l2.price, symbol)}（${db15.higherSecondLow ? '抬高底' : '持平不破'}${db15.bullDivergence ? ' · 底背离' : ''}）`
+        : bullRetest15
+          ? `15m 抬高次低 HL：${formatCryptoPrice(bullRetest15.l1.price, symbol)} → ${formatCryptoPrice(bullRetest15.l2.price, symbol)}${bullRetest15.bullDivergence ? ' · 底背离' : ''}`
+          : '近期 15m 暂无 W底/次低二测结构（V 反不追）',
+    },
+    {
+      id: 'm15-ema21',
+      tf: '15m',
+      short: m15Above21 ? '站上 EMA21' : `待站上 EMA21 (${formatCryptoPrice(tf15m?.lastEma21, symbol)})`,
+      title: '15m 站上 EMA21 右侧触发',
+      hit: m15Above21,
+      detail: tf15m ? `现价 ${formatCryptoPrice(spot, symbol)} ${m15Above21 ? '≥' : '<'} 15m EMA21 (${formatCryptoPrice(tf15m.lastEma21, symbol)})` : '—',
+    },
+  ];
+
+  const shortBuffs = [
+    {
+      id: 'h4-res',
+      tf: '4H',
+      short: matched4hResistance ? `${matched4hResistance.label} ${formatCryptoPrice(matched4hResistance.price, symbol)}` : '4H 关键压力位',
+      title: '4H 关键压力 / 前高 / EMA200 到位',
+      hit: near4hResistance,
+      detail: matched4hResistance
+        ? `已触及 ${matched4hResistance.label} ${formatCryptoPrice(matched4hResistance.price, symbol)}（距现价 ${matched4hResistance.distPct >= 0 ? '+' : ''}${matched4hResistance.distPct.toFixed(2)}%）`
+        : (tf4h ? `最近 4H 压力 ${formatCryptoPrice(tf4h.sr.resistance, symbol)}（距现价 +${pctDist(tf4h.sr.resistance)?.toFixed(2)}%）` : '加载中'),
+    },
+    {
+      id: 'h4-ob',
+      tf: '4H',
+      short: tf4h?.lastOsc ? `超买 (RSI ${tf4h.lastOsc.rsi})` : '超买极值',
+      title: '4H 超买极值区',
+      hit: h4Overbought,
+      detail: tf4h?.lastOsc ? `4H RSI ${tf4h.lastOsc.rsi} · 近期震荡最高 ${tf4h.maxOscRecent?.toFixed(0)}（≥ +28 触发超买）` : '—',
+    },
+    {
+      id: 'h4-uwick',
+      tf: '4H',
+      short: recent4hBearWick ? `长上影 ${recent4hBearWick.wickRatio}%` : '长上影受阻',
+      title: '4H 长上影线受阻信号',
+      hit: Boolean(recent4hBearWick),
+      detail: recent4hBearWick ? `${recent4hBearWick.barsAgo === 0 ? '当前' : `${recent4hBearWick.barsAgo}根前`} 4H K线出现 ${recent4hBearWick.wickRatio}% 长上影线（高点 ${formatCryptoPrice(recent4hBearWick.high, symbol)}）` : '近 4 根 4H 暂无明显长上影线',
+    },
+    {
+      id: 'h1-bstruct',
+      tf: '1H',
+      short: h1BearStruct ? (tf1h?.lowerHigh ? '结构走弱 LH' : '跌破 EMA21') : '右侧走弱 / EMA21',
+      title: '1H 右侧结构走弱 / 跌破 EMA21',
+      hit: h1BearStruct,
+      detail: tf1h ? `${tf1h.lowerHigh ? '高点降低(LH) · ' : ''}${tf1h.aboveEma21 ? '仍在上方' : '已跌破'} 1H EMA21 (${formatCryptoPrice(tf1h.lastEma21, symbol)})` : '—',
+    },
+    {
+      id: 'h1-srr',
+      tf: '1H',
+      short: `空间 T1 ${shortPlan.rr1.toFixed(1)}R / T2 ${shortPlan.rr2.toFixed(1)}R`,
+      title: '下跌空间合格（T1 ≥ 1.0R · T2 ≥ 1.6R）',
+      hit: shortPlan.rr1 >= 1.0 && shortPlan.rr2 >= 1.6,
+      detail: `主档止损距 ${shortPlan.riskPct.toFixed(2)}% · T1(${shortPlan.t1Label}) R:R ${shortPlan.rr1.toFixed(2)} / T2(${shortPlan.t2Label}) R:R ${shortPlan.rr2.toFixed(2)}`,
+    },
+    {
+      id: 'm15-dt',
+      tf: '15m',
+      short: dt15 ? `M顶${dt15.bearDivergence ? '·顶背离' : ''}` : bearRetest15 ? `次高LH${bearRetest15.bearDivergence ? '·顶背离' : ''}` : 'M顶 / 次高二测',
+      title: '15m 双顶 / 次高二测不过结构',
+      hit: has15mBearStruct,
+      detail: dt15
+        ? `M顶成立：${formatCryptoPrice(dt15.h1.price, symbol)} → ${formatCryptoPrice(dt15.h2.price, symbol)}（${dt15.lowerSecondHigh ? '高点降低' : '承压不过'}${dt15.bearDivergence ? ' · 顶背离' : ''}）`
+        : bearRetest15
+          ? `15m 降低次高 LH：${formatCryptoPrice(bearRetest15.h1.price, symbol)} → ${formatCryptoPrice(bearRetest15.h2.price, symbol)}${bearRetest15.bearDivergence ? ' · 顶背离' : ''}`
+          : '近期 15m 暂无 M顶/次高二测结构（急砸不追）',
+    },
+    {
+      id: 'm15-bema21',
+      tf: '15m',
+      short: m15Below21 ? '跌破 EMA21' : `待跌破 EMA21 (${formatCryptoPrice(tf15m?.lastEma21, symbol)})`,
+      title: '15m 跌破 EMA21 右侧触发',
+      hit: m15Below21,
+      detail: tf15m ? `现价 ${formatCryptoPrice(spot, symbol)} ${m15Below21 ? '<' : '≥'} 15m EMA21 (${formatCryptoPrice(tf15m.lastEma21, symbol)})` : '—',
+    },
+  ];
+
+  const longCount = longBuffs.filter((b) => b.hit).length;
+  const shortCount = shortBuffs.filter((b) => b.hit).length;
+
+  // ── 6. v2.0 四道硬门禁 + 分情况风险配比（顺势 1.0% / 震荡与逆势 0.5% / 红线 0%）──
+  const evaluateSideDecision = (side) => {
+    const isLong = side === 'LONG';
+    const plan = isLong ? longPlan : shortPlan;
+    const buffCount = isLong ? longCount : shortCount;
+    const matchedLevel = isLong ? matched4hSupport : matched4hResistance;
+    const h4Pos = isLong ? near4hSupport : near4hResistance;
+    const h4Extreme = isLong ? h4Oversold : h4Overbought;
+    const h4Wick = isLong ? recent4hBullWick : recent4hBearWick;
+    const h1Struct = isLong ? h1BullStruct : h1BearStruct;
+    const m15Struct = isLong ? has15mBullStruct : has15mBearStruct;
+    const m15Trigger = isLong ? m15Above21 : m15Below21;
+
+    // 顺势 / 震荡 / 逆势归类
+    let alignment = 'RANGE_MODE';
+    let alignmentLabel = '震荡 / 方向未明';
+    if (
+      (marketRegime.code === 'BULL_TREND' && isLong) ||
+      (marketRegime.code === 'BEAR_TREND' && !isLong)
+    ) {
+      alignment = 'TREND_ALIGNED';
+      alignmentLabel = '顺 4H 主趋势';
+    } else if (
+      (marketRegime.code === 'BULL_TREND' && !isLong) ||
+      (marketRegime.code === 'BEAR_TREND' && isLong)
+    ) {
+      alignment = 'COUNTER_TREND';
+      alignmentLabel = '逆 4H 主趋势（博反转）';
+    } else if (
+      (marketRegime.macroBias === 'BEAR' && isLong) ||
+      (marketRegime.macroBias === 'BULL' && !isLong)
+    ) {
+      alignment = 'RANGE_COUNTER_MACRO';
+      alignmentLabel = '箱体震荡（逆 EMA200 大方向）';
+    } else {
+      alignment = 'RANGE_MODE';
+      alignmentLabel = '箱体震荡边界';
+    }
+
+    // 合规窗口组合匹配
+    let combo = null;
+    if (h4Pos && (h4Extreme || h4Wick) && m15Struct && m15Trigger) {
+      combo = '4H左侧 + 15m右侧';
+    } else if (h4Pos && h1Struct && m15Struct && m15Trigger) {
+      combo = '4H右侧 + 15m右侧';
+    } else if (h4Pos && h1Struct && m15Trigger && (alignment === 'TREND_ALIGNED' || h4Wick || h4Extreme)) {
+      combo = '4H右侧 + 1H右侧';
+    }
+
+    const vBounceTrap = Boolean(h4Pos && m15Trigger && !m15Struct && !h1Struct);
+
+    // 四道硬门禁
+    const gate4hPos = {
+      id: 'g-pos',
+      label: '4H 关键位到位',
+      pass: h4Pos,
+      detail: matchedLevel
+        ? `${matchedLevel.label} ${formatCryptoPrice(matchedLevel.price, symbol)} (${matchedLevel.distPct >= 0 ? '+' : ''}${matchedLevel.distPct.toFixed(2)}%)`
+        : `未到 4H 关键位（核心红线：不到位不开单）`,
+    };
+    const gateSpace = {
+      id: 'g-rr',
+      label: '盈亏比红线（T1 ≥ 1.0R）',
+      pass: plan.rr1 >= 1.0 && plan.rr2 >= 1.6,
+      detail: plan.rr1 < 1.0
+        ? `T1 仅 ${plan.rr1.toFixed(2)}R < 1.0R（触发红线禁止开仓/加仓）`
+        : plan.rr2 < 1.6
+          ? `T1 ${plan.rr1.toFixed(2)}R 达标，但 T2 ${plan.rr2.toFixed(2)}R < 1.6R`
+          : `T1 ${plan.rr1.toFixed(2)}R / T2 ${plan.rr2.toFixed(2)}R 空间充足`,
+    };
+    const needCounterProtection = alignment === 'COUNTER_TREND' || alignment === 'RANGE_COUNTER_MACRO';
+    const hasCounterProtection = Boolean(h4Pos && (h4Extreme || h4Wick));
+    const gateRegime = {
+      id: 'g-regime',
+      label: '顺逆势风控审核',
+      pass: !needCounterProtection || hasCounterProtection,
+      detail: alignment === 'TREND_ALIGNED'
+        ? `顺 4H 主趋势 · 达标可配 1.0% 标准风险`
+        : needCounterProtection
+          ? (hasCounterProtection
+            ? `${alignmentLabel} · 已具备 4H 极值/长影保护，上限 0.5%`
+            : `${alignmentLabel} · 缺 4H 极值或长影线双保护，禁逆势硬做`)
+          : `4H 震荡期不确定性较高 · 上限 0.5% 轻仓`,
+    };
+    const gateTrigger = {
+      id: 'g-trigger',
+      label: '15m/1H 右侧触发',
+      pass: Boolean(combo),
+      detail: combo
+        ? `命中组合【${combo}】`
+        : vBounceTrap
+          ? `疑似 V 反（缺 15m 双底/双顶或次低次高二测），禁止追单`
+          : (isLong
+            ? `等待 15m W底/次低不破 + 站上 15m EMA21 (${formatCryptoPrice(tf15m?.lastEma21, symbol)})`
+            : `等待 15m M顶/次高不过 + 跌破 15m EMA21 (${formatCryptoPrice(tf15m?.lastEma21, symbol)})`),
+    };
+
+    const gates = [gate4hPos, gateRegime, gateSpace, gateTrigger];
+    const blockers = gates.filter((g) => !g.pass).map((g) => `${g.label}：${g.detail}`);
+
+    // 下单指令与资金风险百分比
+    const targetRiskIfTriggered = alignment === 'TREND_ALIGNED' && buffCount >= 5 ? 1.0 : 0.5;
+    let actionCode = 'BLOCKED';
+    let priority = 1;
+    let riskPctOfAccount = 0;
+    let plannedRiskPct = 0;
+    let actionBadge = '🚫 红线拦截 · 0% 空仓';
+    let actionTone = 'dim';
+    let headline = '';
+    let riskReason = '';
+
+    if (gate4hPos.pass && gateSpace.pass && gateRegime.pass && gateTrigger.pass) {
+      if (alignment === 'TREND_ALIGNED' && buffCount >= 5) {
+        actionCode = 'EXECUTE_FULL';
+        priority = 4;
+        riskPctOfAccount = 1.0;
+        plannedRiskPct = 1.0;
+        actionBadge = isLong ? '✅ 顺势做多 · 1.0% 满档' : '✅ 顺势做空 · 1.0% 满档';
+        actionTone = isLong ? 'profit' : 'loss';
+        headline = `${symbol} 顺 4H 主趋势共振达标（${buffCount}/7 Buff · ${combo}），允许按 1.0% 标准风险以损定仓执行。`;
+        riskReason = '4H 主趋势同向 + 4H 关键位到位 + 右侧触发 + 盈亏比达标 → 标准 1.0% 风险（历史复盘顺势单期望 +2.81R）。';
+      } else {
+        actionCode = 'EXECUTE_HALF';
+        priority = 3;
+        riskPctOfAccount = 0.5;
+        plannedRiskPct = 0.5;
+        actionBadge = alignment === 'COUNTER_TREND'
+          ? (isLong ? '⚡ 逆势博反弹多 · 0.5% 轻仓' : '⚡ 逆势摸顶空 · 0.5% 轻仓')
+          : (isLong ? '⚡ 震荡/轻仓做多 · 0.5%' : '⚡ 震荡/轻仓做空 · 0.5%');
+        actionTone = 'amber';
+        headline = `${symbol} 满足 4 项门禁（${buffCount}/7 Buff · ${combo}），因属「${alignmentLabel}」，降档至 0.5% 半风险轻仓快进快出。`;
+        riskReason = '震荡箱体或逆势反弹行情 T2 打满率偏低（25%–33%），严格减半至 0.5% 风险并优先在 T1 强锁利。';
+      }
+    } else if (gate4hPos.pass && gateSpace.pass && gateRegime.pass && !gateTrigger.pass) {
+      actionCode = 'PREPARE';
+      priority = 2;
+      riskPctOfAccount = 0;
+      plannedRiskPct = targetRiskIfTriggered;
+      actionBadge = isLong ? `👀 备战做多 · 等 15m 触发 (预案 ${targetRiskIfTriggered}%)` : `👀 备战做空 · 等 15m 触发 (预案 ${targetRiskIfTriggered}%)`;
+      actionTone = 'teal';
+      headline = `4H 关键位已到位且空间合格（T1 ${plan.rr1.toFixed(2)}R / T2 ${plan.rr2.toFixed(2)}R），${vBounceTrap ? '谨防 V 反假突破，' : ''}现阶段 0% 观望，待 15m 右侧信号落地后按 ${targetRiskIfTriggered.toFixed(1)}% 执行。`;
+      riskReason = `触发前严格 0% 空仓；一旦 15m 确认，按「${alignmentLabel}」自动匹配 ${targetRiskIfTriggered.toFixed(1)}% 风险仓位。`;
+    } else {
+      actionCode = 'BLOCKED';
+      priority = 1;
+      riskPctOfAccount = 0;
+      plannedRiskPct = 0;
+      actionBadge = '🚫 禁止下单 · 0% 空仓观望';
+      actionTone = 'dim';
+      headline = !gate4hPos.pass
+        ? `${symbol} 当前处于中间地带，尚未触及 4H 关键${isLong ? '支撑' : '压力'}，严格遵守「不到 4H 关键位不交易」。`
+        : !gateSpace.pass
+          ? `${symbol} 虽靠近关键位，但一目标 R:R 仅 ${plan.rr1.toFixed(2)} (< 1.0)，触发空间红线拦截，宁可错过不做烂单。`
+          : `${symbol} 逆大周期方向且缺少 4H 极值/长影线双重保护，禁止主观猜底/摸顶。`;
+      riskReason = '硬红线未通过时强制 0% 风险，避免震荡中轴来回磨损（回测验证无过滤强做 193 笔亏损 -8.39R）。';
+    }
+
+    // 止盈管理与持仓反向信号控制规则
+    const isTrend = alignment === 'TREND_ALIGNED';
+    const tpManagement = {
+      t1Action: isTrend
+        ? `触及 T1 (${formatCryptoPrice(plan.target1, symbol)} · ${plan.t1Label}) 减仓 50%，止损移至开仓成本价（BE）`
+        : `震荡/逆势重锁利：触及 T1 (${formatCryptoPrice(plan.target1, symbol)} · ${plan.t1Label}) 减仓 50%~70%，立即推保本（BE）`,
+      t2Action: isTrend
+        ? `剩余 50% 持仓博弈 T2 (${formatCryptoPrice(plan.target2, symbol)} · ${plan.t2Label})，或沿 4H EMA21 移动跟踪`
+        : `剩余仓位触及 T2 (${formatCryptoPrice(plan.target2, symbol)}) 全平；若 15m 走弱直接提前落袋`,
+      reverseRule: '未到 T1 出现同级反向强信号 → 先减半降险、破结构止损无条件出；已过 T1 出现反向信号 → 余仓直接止盈落袋。',
+      addOnRedLines: [
+        '原单已到达 T1 后，中途反抽严禁加仓（防高成本拉高保本线）',
+        '任何新单/加仓单距 T1 盈亏比 < 1.0R，一律拒绝执行',
+        '逆势单与震荡 0.5% 轻仓单只做一枪，不滚仓不补仓',
+      ],
+    };
+
+    return {
+      side,
+      sideCn: isLong ? '做多' : '做空',
+      buffCount,
+      alignment,
+      alignmentLabel,
+      combo,
+      vBounceTrap,
+      matchedLevel,
+      gates,
+      blockers,
+      actionCode,
+      priority,
+      riskPctOfAccount,
+      plannedRiskPct,
+      actionBadge,
+      actionTone,
+      headline,
+      riskReason,
+      plan,
+      tpManagement,
+    };
+  };
+
+  const longEval = evaluateSideDecision('LONG');
+  const shortEval = evaluateSideDecision('SHORT');
+
+  // 选择综合最优 AI 决策方向
+  const chooseWinner = () => {
+    if (longEval.priority !== shortEval.priority) {
+      return longEval.priority > shortEval.priority ? longEval : shortEval;
+    }
+    if (longEval.buffCount !== shortEval.buffCount) {
+      return longEval.buffCount > shortEval.buffCount ? longEval : shortEval;
+    }
+    if (longEval.alignment === 'TREND_ALIGNED' && shortEval.alignment !== 'TREND_ALIGNED') return longEval;
+    if (shortEval.alignment === 'TREND_ALIGNED' && longEval.alignment !== 'TREND_ALIGNED') return shortEval;
+    return longEval.plan.rr2 >= shortEval.plan.rr2 ? longEval : shortEval;
+  };
+  const aiAdvice = chooseWinner();
+
+  let bias = 'NEUTRAL';
+  if (aiAdvice.actionCode === 'EXECUTE_FULL' || aiAdvice.actionCode === 'EXECUTE_HALF' || aiAdvice.actionCode === 'PREPARE') {
+    bias = aiAdvice.side;
+  } else if (longCount >= 3 && longCount >= shortCount + 1) {
+    bias = 'LONG';
+  } else if (shortCount >= 3 && shortCount >= longCount + 1) {
+    bias = 'SHORT';
+  }
+
+  const bestCount = bias === 'LONG' ? longCount : bias === 'SHORT' ? shortCount : Math.max(longCount, shortCount);
+
+  // 顶栏综合结论严格与 AI 风控门禁保持一致（避免再出现「R:R 0.27 却提示偏多右侧」的误导！）
+  let verdict = aiAdvice.actionBadge;
+  let tone = aiAdvice.actionTone;
+  if (aiAdvice.actionCode === 'BLOCKED') {
+    verdict = `🚫 红线拦截 · 观望（多${longCount} / 空${shortCount}）`;
+    tone = 'dim';
+  }
+
+  const tradePlan = aiAdvice.plan;
+
+  // ── 7. 跨周期关键位投影（带命中高亮与分类）──
+  const overlayLevels = [];
+  const pushLevel = (id, tf, label, price, color, style = 'dashed', lineWidth = 1, isHit = false, role = 'ref') => {
+    if (!Number.isFinite(price) || !(price > 0)) return;
+    overlayLevels.push({
+      id,
+      tf,
+      label,
+      price,
+      distPct: pctDist(price),
+      color,
+      style,
+      lineWidth,
+      isHit,
+      role,
+    });
+  };
+
+  if (tf4h) {
+    pushLevel('4h-res', '4H', '4H 关键压力', tf4h.sr.resistance, '#f87171', 'solid', 2, matched4hResistance?.kind === 'RESISTANCE', 'resistance');
+    if (tf4h.sr.prevHigh && Math.abs(tf4h.sr.prevHigh - tf4h.sr.resistance) / spot > 0.004) {
+      pushLevel('4h-ph', '4H', tf4h.sr.prevHigh < spot ? '4H 突破前高(转支撑)' : '4H 前高', tf4h.sr.prevHigh, tf4h.sr.prevHigh < spot ? '#2dd4bf' : '#fb923c', 'dashed', 1, matched4hResistance?.kind === 'PREV_HIGH', 'resistance');
+    }
+    pushLevel('4h-sup', '4H', '4H 关键支撑', tf4h.sr.support, '#3dd68c', 'solid', 2, matched4hSupport?.kind === 'SUPPORT', 'support');
+    if (tf4h.sr.prevLow && Math.abs(tf4h.sr.prevLow - tf4h.sr.support) / spot > 0.004) {
+      pushLevel('4h-pl', '4H', tf4h.sr.prevLow > spot ? '4H 破位前低(转压力)' : '4H 前低', tf4h.sr.prevLow, tf4h.sr.prevLow > spot ? '#fb923c' : '#2dd4bf', 'dashed', 1, matched4hSupport?.kind === 'PREV_LOW', 'support');
+    }
+    pushLevel('4h-ema21', '4H', '4H EMA21', tf4h.lastEma21, '#f5b731', 'dotted', 1, matched4hSupport?.kind === 'EMA21' || matched4hResistance?.kind === 'EMA21', 'ema');
+    pushLevel('4h-ema200', '4H', '4H EMA200 (牛熊线)', tf4h.lastEma200, '#38bdf8', 'dashed', 1.5, matched4hSupport?.kind === 'EMA200' || matched4hResistance?.kind === 'EMA200', 'ema200');
+  }
+  if (tf1h) {
+    pushLevel('1h-ph', '1H', '1H 压力/前高', tf1h.sr.resistance, '#f472b6', 'dashed', 1, false, 'resistance');
+    pushLevel('1h-pl', '1H', '1H 支撑/前低', tf1h.sr.support, '#34d399', 'dashed', 1, false, 'support');
+    if (tf1h.lastEma21) pushLevel('1h-ema21', '1H', '1H EMA21', tf1h.lastEma21, '#fbbf24', 'dotted', 1, false, 'ema');
+  }
+
+  // ── 8. 当前已激活的关键位置 + 关键信号摘要条（用于主图顶部直观标注）──
+  const keySignalsSummary = [];
+  keySignalsSummary.push({
+    tf: '4H',
+    kind: 'REGIME',
+    label: marketRegime.shortLabel,
+    detail: marketRegime.summary,
+    tone: marketRegime.code === 'BULL_TREND' ? 'profit' : marketRegime.code === 'BEAR_TREND' ? 'loss' : 'amber',
+  });
+  if (matched4hSupport) {
+    keySignalsSummary.push({
+      tf: '4H',
+      kind: 'POS',
+      label: `命中 ${matched4hSupport.label} ${formatCryptoPrice(matched4hSupport.price, symbol)}`,
+      detail: `距现价 ${matched4hSupport.distPct.toFixed(2)}%`,
+      tone: 'profit',
+    });
+  }
+  if (matched4hResistance) {
+    keySignalsSummary.push({
+      tf: '4H',
+      kind: 'POS',
+      label: `命中 ${matched4hResistance.label} ${formatCryptoPrice(matched4hResistance.price, symbol)}`,
+      detail: `距现价 +${matched4hResistance.distPct.toFixed(2)}%`,
+      tone: 'loss',
+    });
+  }
+  if (h4Oversold) keySignalsSummary.push({ tf: '4H', kind: 'EXTREME', label: `4H 超卖 (RSI ${tf4h.lastOsc?.rsi})`, detail: '', tone: 'profit' });
+  if (h4Overbought) keySignalsSummary.push({ tf: '4H', kind: 'EXTREME', label: `4H 超买 (RSI ${tf4h.lastOsc?.rsi})`, detail: '', tone: 'loss' });
+  if (recent4hBullWick) keySignalsSummary.push({ tf: '4H', kind: 'WICK', label: `4H 长下影 ${recent4hBullWick.wickRatio}%`, detail: '', tone: 'teal' });
+  if (recent4hBearWick) keySignalsSummary.push({ tf: '4H', kind: 'WICK', label: `4H 长上影 ${recent4hBearWick.wickRatio}%`, detail: '', tone: 'amber' });
+  if (h1BullStruct) keySignalsSummary.push({ tf: '1H', kind: 'STRUCT', label: '1H 右侧走高', detail: '', tone: 'profit' });
+  if (h1BearStruct) keySignalsSummary.push({ tf: '1H', kind: 'STRUCT', label: '1H 右侧走弱', detail: '', tone: 'loss' });
+  if (db15) keySignalsSummary.push({ tf: '15m', kind: 'PATTERN', label: db15.aboveEma21 ? '15m W底·上21' : '15m W底待上21', detail: '', tone: 'teal' });
+  else if (bullRetest15) keySignalsSummary.push({ tf: '15m', kind: 'PATTERN', label: bullRetest15.aboveEma21 ? '15m 次低HL·上21' : '15m 次低HL', detail: '', tone: 'teal' });
+  if (dt15) keySignalsSummary.push({ tf: '15m', kind: 'PATTERN', label: dt15.belowEma21 ? '15m M顶·破21' : '15m M顶待破21', detail: '', tone: 'amber' });
+  else if (bearRetest15) keySignalsSummary.push({ tf: '15m', kind: 'PATTERN', label: bearRetest15.belowEma21 ? '15m 次高LH·破21' : '15m 次高LH', detail: '', tone: 'amber' });
+
+  // ── 各周期 K 线图上信号标注（Markers）──
+  const buildMarkers = (tfObj) => {
+    if (!tfObj) return [];
+    const list = [];
+    tfObj.swings.highs.slice(-2).forEach((h) => {
+      list.push({ time: h.time, position: 'aboveBar', color: '#f87171', shape: 'arrowDown', text: `${tfObj.tfKey.toUpperCase()}前高` });
+    });
+    tfObj.swings.lows.slice(-2).forEach((l) => {
+      list.push({ time: l.time, position: 'belowBar', color: '#3dd68c', shape: 'arrowUp', text: `${tfObj.tfKey.toUpperCase()}前低` });
+    });
+    tfObj.wicks.slice(-4).forEach((w) => {
+      list.push({
+        time: w.time,
+        position: w.side === 'BULL' ? 'belowBar' : 'aboveBar',
+        color: w.side === 'BULL' ? '#2dd4bf' : '#fb923c',
+        shape: 'circle',
+        text: w.side === 'BULL' ? `下影${w.wickRatio}%` : `上影${w.wickRatio}%`,
+      });
+    });
+    if (tfObj.tfKey === '4h' && tfObj.extremePoints?.length) {
+      tfObj.extremePoints.slice(-3).forEach((ep) => {
+        list.push({
+          time: ep.time,
+          position: ep.side === 'BULL' ? 'belowBar' : 'aboveBar',
+          color: ep.side === 'BULL' ? '#3dd68c' : '#f87171',
+          shape: 'circle',
+          text: ep.side === 'BULL' ? `超卖(${ep.rsi})` : `超买(${ep.rsi})`,
+        });
+      });
+    }
+    if (tfObj.pattern15m?.doubleBottom) {
+      const db = tfObj.pattern15m.doubleBottom;
+      list.push({ time: db.l1.time, position: 'belowBar', color: '#3dd68c', shape: 'arrowUp', text: '双底①' });
+      list.push({ time: db.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: db.aboveEma21 ? '双底②·上21多' : '双底②不破' });
+    } else if (tfObj.pattern15m?.bullRetest) {
+      const br = tfObj.pattern15m.bullRetest;
+      list.push({ time: br.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: br.aboveEma21 ? '次低HL·上21' : '次低HL' });
+    }
+    if (tfObj.pattern15m?.doubleTop) {
+      const dt = tfObj.pattern15m.doubleTop;
+      list.push({ time: dt.h1.time, position: 'aboveBar', color: '#f87171', shape: 'arrowDown', text: '双顶①' });
+      list.push({ time: dt.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: dt.belowEma21 ? '双顶②·破21空' : '双顶②不过' });
+    } else if (tfObj.pattern15m?.bearRetest) {
+      const sr = tfObj.pattern15m.bearRetest;
+      list.push({ time: sr.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: sr.belowEma21 ? '次高LH·破21' : '次高LH' });
+    }
+    if (tfObj.pattern15m?.emaCross) {
+      const ec = tfObj.pattern15m.emaCross;
+      list.push({
+        time: ec.time,
+        position: ec.side === 'LONG' ? 'belowBar' : 'aboveBar',
+        color: ec.side === 'LONG' ? '#3dd68c' : '#f87171',
+        shape: ec.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+        text: ec.side === 'LONG' ? '上21触发' : '破21触发',
+      });
+    }
+    return list.sort((a, b) => a.time - b.time);
+  };
+
+  return {
+    symbol,
+    spot,
+    tf: { '4h': tf4h, '1h': tf1h, '15m': tf15m, '5m': tf5m },
+    marketRegime,
+    longBuffs,
+    shortBuffs,
+    longCount,
+    shortCount,
+    bestCount,
+    bias,
+    verdict,
+    tone,
+    tradePlan,
+    longPlan,
+    shortPlan,
+    aiAdvice,
+    evalBySide: { LONG: longEval, SHORT: shortEval },
+    keySignalsSummary,
+    overlayLevels: overlayLevels.sort((a, b) => b.price - a.price),
+    markersByTf: {
+      '4h': buildMarkers(tf4h),
+      '1h': buildMarkers(tf1h),
+      '15m': buildMarkers(tf15m),
+      '5m': buildMarkers(tf5m),
+    },
+  };
+}
+
+function formatUtc8Datetime(unixSec) {
+  if (!Number.isFinite(unixSec)) return '—';
+  const d = new Date((unixSec + 8 * 3600) * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
+/**
+ * 严格因果模拟单笔开单记录在后续 K 线上的实际盈亏状态
+ * 规则：保守同棒先触 SL 优先；触及 T1 减仓 50% 并将余仓止损移至开仓成本保本（BE）；未结束则实时跟踪浮盈浮亏
+ */
+export function simulateTradeOutcome(trade, candles4h = [], candles15m = []) {
+  if (!trade || !Array.isArray(candles4h) || !candles4h.length) return trade;
+  const isLong = trade.side === 'LONG';
+  const risk = Math.max(Math.abs(trade.entry - trade.sl), trade.entry * 0.0005);
+  const rr1 = Number.isFinite(trade.rr1) ? trade.rr1 : (isLong ? (trade.t1 - trade.entry) / risk : (trade.entry - trade.t1) / risk);
+  const rr2 = Number.isFinite(trade.rr2) ? trade.rr2 : (isLong ? (trade.t2 - trade.entry) / risk : (trade.entry - trade.t2) / risk);
+
+  // 优先用 15m 精准走查覆盖区间，再无缝衔接 4H K 线（支持跨周/跨月长期追踪）
+  const bars15 = Array.isArray(candles15m) ? candles15m.filter((b) => b.time > trade.ts) : [];
+  const last15Ts = bars15.length ? bars15[bars15.length - 1].time : trade.ts;
+  const first15Ts = bars15.length ? bars15[0].time : Infinity;
+  const bars4Pre = candles4h.filter((b) => b.time > trade.bar4hTime && b.time < first15Ts);
+  const bars4Post = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, last15Ts));
+  const simBars = [...bars4Pre, ...bars15, ...bars4Post].sort((a, b) => a.time - b.time);
+
+  let hitT1 = false;
+  let hitT2 = false;
+  let hitSL = false;
+  let t1Time = null;
+  let exitTime = null;
+  let exitPrice = null;
+
+  for (const bar of simBars) {
+    if (isLong) {
+      const curSL = hitT1 ? trade.entry : trade.sl;
+      if (bar.low <= curSL) {
+        hitSL = !hitT1;
+        exitTime = bar.time;
+        exitPrice = curSL;
+        break;
+      }
+      if (!hitT1 && bar.high >= trade.t1) {
+        hitT1 = true;
+        t1Time = bar.time;
+      }
+      if (hitT1 && bar.high >= trade.t2) {
+        hitT2 = true;
+        exitTime = bar.time;
+        exitPrice = trade.t2;
+        break;
+      }
+    } else {
+      const curSL = hitT1 ? trade.entry : trade.sl;
+      if (bar.high >= curSL) {
+        hitSL = !hitT1;
+        exitTime = bar.time;
+        exitPrice = curSL;
+        break;
+      }
+      if (!hitT1 && bar.low <= trade.t1) {
+        hitT1 = true;
+        t1Time = bar.time;
+      }
+      if (hitT1 && bar.low <= trade.t2) {
+        hitT2 = true;
+        exitTime = bar.time;
+        exitPrice = trade.t2;
+        break;
+      }
+    }
+  }
+
+  const lastClose = (bars15.length ? bars15[bars15.length - 1].close : null) ?? candles4h[candles4h.length - 1]?.close ?? trade.entry;
+  const openR = (isLong ? (lastClose - trade.entry) : (trade.entry - lastClose)) / risk;
+
+  let status = 'OPEN';
+  let statusLabel = '持仓跟踪中';
+  let statusShort = '持仓中';
+  let realizedR = Number(openR.toFixed(2));
+
+  if (hitT2) {
+    status = 'WIN_T2';
+    statusLabel = '双目标全盈 (T1+T2)';
+    statusShort = 'T2全盈';
+    realizedR = Number((0.5 * rr1 + 0.5 * rr2).toFixed(2));
+  } else if (hitT1 && exitTime) {
+    status = 'WIN_T1_BE';
+    statusLabel = 'T1止盈50% + 推保本出';
+    statusShort = 'T1保本';
+    realizedR = Number((0.5 * rr1).toFixed(2));
+  } else if (hitSL) {
+    status = 'LOSS_SL';
+    statusLabel = '触发止损 (SL)';
+    statusShort = '止损';
+    realizedR = -1.0;
+  } else if (hitT1) {
+    status = 'OPEN_T1';
+    statusLabel = '已过T1 · 保本持仓中';
+    statusShort = '过T1持仓';
+    realizedR = Number((0.5 * rr1 + 0.5 * openR).toFixed(2));
+  }
+
+  return {
+    ...trade,
+    rr1: Number(rr1.toFixed(2)),
+    rr2: Number(rr2.toFixed(2)),
+    t1Time: t1Time ? Math.floor(t1Time / 14400) * 14400 : null,
+    exitTime: exitTime ? Math.floor(exitTime / 14400) * 14400 : null,
+    exitDt: exitTime ? formatUtc8Datetime(exitTime) : null,
+    exitPrice: exitPrice ?? lastClose,
+    status,
+    statusLabel,
+    statusShort,
+    realizedR,
+  };
+}
+
+const BAR_15M = 900;
+const SCAN_WINDOW_15M = 260;
+const SAME_SWING_COOLDOWN_SEC = 20 * 3600;
+const SAME_SWING_MAX_BLOCK_SEC = 28 * 3600;
+
+/**
+ * 还原「closeTs 这一刻」真实能看到的高周期 K 线：
+ * 已收盘的整根直接用；当时还没走完的那一根，只用 closeTs 之前的 15m 拼出来。
+ * （若直接取整根 4H/1H，会把开单之后才出现的高低点/收盘价提前泄露给信号判断）
+ */
+function higherTfAsOf(bars, tfSec, closeTs, bars15) {
+  const closed = bars.filter((b) => b.time + tfSec <= closeTs);
+  const openTime = Math.floor((closeTs - 1) / tfSec) * tfSec;
+  if (openTime + tfSec > closeTs) {
+    const parts = bars15.filter((b) => b.time >= openTime && b.time + BAR_15M <= closeTs);
+    if (parts.length) {
+      closed.push({
+        time: openTime,
+        open: parts[0].open,
+        high: Math.max(...parts.map((b) => b.high)),
+        low: Math.min(...parts.map((b) => b.low)),
+        close: parts[parts.length - 1].close,
+        volume: parts.reduce((sum, b) => sum + (b.volume || 0), 0),
+      });
+    }
+  }
+  return closed.slice(-260);
+}
+
+/** 同一波段冷却截止时间。只依赖当时已知信息，保证「一直开着页面」和「事后重新扫描」结果一致 */
+function swingBlockUntil(trade) {
+  return Math.max(
+    trade.ts + SAME_SWING_COOLDOWN_SEC,
+    Math.min(trade.exitTime || Infinity, trade.ts + SAME_SWING_MAX_BLOCK_SEC)
+  );
+}
+
+/**
+ * 实时多周期前向自动扫描器（随着新 K 线生成自动识别新的高胜率叠 Buff 开单点）
+ * 使用与实盘 AI 决策一致的 4H + 1H + 15m 四道硬门禁引擎。
+ * 不重绘的三个前提（改动时务必保留，见 scripts/check-trades.mjs）：
+ *   1) 只在整点收盘的 15m 上判断，且只用已收盘的 15m；
+ *   2) 高周期用 higherTfAsOf 还原，不看未来；
+ *   3) 每次判断都用固定长度的 15m 窗口，不随数据起点变化。
+ */
+export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}) {
+  const c4 = timeframes['4h'] || [];
+  const c1 = timeframes['1h'] || [];
+  const c15 = timeframes['15m'] || [];
+  if (c4.length < 210 || c1.length < 40 || c15.length < 85) return [];
+
+  const afterTs = Number(options.afterTs || 0);
+  const existingKeys = new Set(options.existingKeys || []);
+  const startIdNum = Number(options.startIdNum || 1);
+
+  const nowSec = Number(options.nowSec) || Math.floor(Date.now() / 1000);
+  const c15Win = c15.slice(-800);
+  const found = [];
+  let blockUntilTs = afterTs;
+  let seq = startIdNum;
+
+  for (let idx = SCAN_WINDOW_15M - 1; idx < c15Win.length; idx += 1) {
+    const curTs = c15Win[idx].time;
+    const closeTs = curTs + BAR_15M;
+    if (closeTs % 3600 !== 0 || closeTs > nowSec || curTs <= blockUntilTs) continue;
+
+    const s15 = c15Win.slice(idx + 1 - SCAN_WINDOW_15M, idx + 1);
+    const s1 = higherTfAsOf(c1, 3600, closeTs, s15);
+    const s4 = higherTfAsOf(c4, 14400, closeTs, s15);
+    if (s4.length < 208 || s1.length < 36) continue;
+
+    const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol);
+    const ai = an?.aiAdvice;
+    if (!ai) continue;
+
+    // 高置信度自动标注门槛：顺势 1.0%（≥5/7 Buff）或 震荡/逆势 0.5% 强共振（≥6/7 Buff）
+    const qualified =
+      (ai.actionCode === 'EXECUTE_FULL' && ai.buffCount >= 5) ||
+      (ai.actionCode === 'EXECUTE_HALF' && ai.buffCount >= 6);
+    if (!qualified) continue;
+
+    const bar4hTime = Math.floor(curTs / 14400) * 14400;
+    const dedupKey = `${symbol}:${bar4hTime}:${ai.side}`;
+    if (existingKeys.has(dedupKey)) {
+      blockUntilTs = Math.max(blockUntilTs, curTs + SAME_SWING_COOLDOWN_SEC);
+      continue;
+    }
+
+    const sideBuffs = (ai.side === 'SHORT' ? an.shortBuffs : an.longBuffs) || [];
+    const signals = (an.keySignalsSummary || [])
+      .filter((s) => s.kind !== 'POS')
+      .map((s) => `${s.tf} ${String(s.label || '').replace(new RegExp(`^${s.tf}\\s*`, 'i'), '')}`);
+
+    const sizingTag = ai.riskPctOfAccount >= 1.0
+      ? '顺势 1.0%'
+      : ai.alignment === 'COUNTER_TREND' || ai.alignment === 'RANGE_COUNTER_MACRO'
+        ? '逆势 0.5%'
+        : '震荡 0.5%';
+
+    const rawTrade = {
+      id: `N${String(seq).padStart(2, '0')}`,
+      symbol,
+      source: 'LIVE',
+      dedupKey,
+      ts: curTs,
+      bar4hTime,
+      dt: formatUtc8Datetime(curTs),
+      side: ai.side,
+      regime: an.marketRegime.shortLabel,
+      combo: ai.combo || '多周期共振',
+      riskAcctPct: ai.riskPctOfAccount,
+      sizingTag,
+      keyLevelLabel: ai.matchedLevel
+        ? `${ai.matchedLevel.label} ${formatCryptoPrice(ai.matchedLevel.price, symbol)}`
+        : '4H 关键位',
+      keyLevelPrice: ai.matchedLevel?.price ?? ai.plan.entry,
+      signals,
+      buffScore: ai.buffCount,
+      buffTotal: 7,
+      buffs: sideBuffs.map((b) => ({
+        tf: b.tf,
+        name: String(b.short || b.title).replace(new RegExp(`^${b.tf}\\s*`, 'i'), ''),
+        hit: Boolean(b.hit),
+        detail: b.detail,
+      })),
+      entry: Number(ai.plan.entry.toFixed(4)),
+      sl: Number(ai.plan.stopLoss.toFixed(4)),
+      t1: Number(ai.plan.target1.toFixed(4)),
+      t1Label: ai.plan.t1Label,
+      t2: Number(ai.plan.target2.toFixed(4)),
+      t2Label: ai.plan.t2Label,
+      riskPct: Number(ai.plan.riskPct.toFixed(2)),
+      rr1: Number(ai.plan.rr1.toFixed(2)),
+      rr2: Number(ai.plan.rr2.toFixed(2)),
+      note: `${ai.headline} 止损放 ${ai.plan.stopLabel} (${formatCryptoPrice(ai.plan.stopLoss, symbol)})，T1 看 ${ai.plan.t1Label} 减半推保本，T2 看 ${ai.plan.t2Label}。`,
+    };
+
+    const simulated = simulateTradeOutcome(rawTrade, c4, c15);
+    found.push(simulated);
+    existingKeys.add(dedupKey);
+    seq += 1;
+
+    // 同一波段不重复堆单：至少冷却 20 小时；未结束的单最多挡 28 小时
+    blockUntilTs = swingBlockUntil(simulated);
+  }
+
+  return found;
+}
+
+/**
+ * 合并「已验证历史复盘归档 + 本地持久化实时记录 + 最新 K 线前向扫描」
+ * 输出可直接渲染在 4H 主图上的完整开单记录列表及绩效统计
+ */
+export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persistedLiveSignals = [], options = {}) {
+  const c4 = timeframes['4h'] || [];
+  const c15 = timeframes['15m'] || [];
+  if (!c4.length) {
+    return {
+      trades: [],
+      newLiveSignals: [],
+      stats: { total: 0, closed: 0, open: 0, wins: 0, losses: 0, winRatePct: 0, totalPnlU: 0, profitFactor: 0, archiveCount: 0, liveCount: 0 },
+    };
+  }
+
+  const minBarTime = c4[0].time;
+  const maxBarTime = c4[c4.length - 1].time;
+
+  // 1) BTC 2026年10–12月已验证回测归档（过滤到当前已加载 4H 视野内）
+  const archive = symbol === 'BTC'
+    ? BTC_VERIFIED_ARCHIVE_TRADES.filter((t) => t.bar4hTime >= minBarTime && t.bar4hTime <= maxBarTime)
+    : [];
+
+  // 2) 之前浏览器本地已捕获持久化的实时前向信号（按最新 K 线重新实时模拟状态）
+  const persistedForSym = (Array.isArray(persistedLiveSignals) ? persistedLiveSignals : [])
+    .filter((t) => t && t.symbol === symbol && t.bar4hTime >= minBarTime)
+    .map((t) => simulateTradeOutcome(t, c4, c15));
+
+  const existingKeys = new Set([
+    ...archive.map((t) => `${symbol}:${t.bar4hTime}:${t.side}`),
+    ...persistedForSym.map((t) => t.dedupKey || `${symbol}:${t.bar4hTime}:${t.side}`),
+  ]);
+
+  const cutoffFromArchive = symbol === 'BTC' ? BTC_ARCHIVE_CUTOFF_TS : 0;
+  const persistedBlockTs = persistedForSym.reduce((m, t) => Math.max(m, swingBlockUntil(t)), 0);
+  const scanAfterTs = Math.max(cutoffFromArchive, persistedBlockTs);
+  const maxPersistedNum = persistedForSym.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
+
+  // 3) 自动前向扫描最新生成的 K 线
+  const newLiveSignals = scanLiveForwardTrades(timeframes, symbol, {
+    afterTs: scanAfterTs,
+    existingKeys,
+    startIdNum: maxPersistedNum + 1,
+    nowSec: options.nowSec,
+  });
+
+  const allTrades = [...archive, ...persistedForSym, ...newLiveSignals]
+    .sort((a, b) => a.ts - b.ts);
+
+  // 绩效统计（按 1,000U 基准：1.0% = 10U / 0.5% = 5U）
+  let closed = 0;
+  let open = 0;
+  let wins = 0;
+  let losses = 0;
+  let totalPnlU = 0;
+  let grossWinU = 0;
+  let grossLossU = 0;
+
+  for (const t of allTrades) {
+    const unitU = t.riskAcctPct >= 1.0 ? 10 : 5;
+    const pnlU = t.realizedR * unitU;
+    totalPnlU += pnlU;
+    if (t.status === 'OPEN' || t.status === 'OPEN_T1') {
+      open += 1;
+    } else {
+      closed += 1;
+      if (t.realizedR > 0) wins += 1;
+      else losses += 1;
+      if (pnlU > 0) grossWinU += pnlU;
+      else grossLossU += Math.abs(pnlU);
+    }
+  }
+
+  return {
+    trades: allTrades,
+    newLiveSignals,
+    stats: {
+      total: allTrades.length,
+      closed,
+      open,
+      wins,
+      losses,
+      winRatePct: closed > 0 ? Number(((wins / closed) * 100).toFixed(1)) : 0,
+      totalPnlU: Number(totalPnlU.toFixed(1)),
+      profitFactor: grossLossU > 0 ? Number((grossWinU / grossLossU).toFixed(2)) : (grossWinU > 0 ? 99 : 0),
+      archiveCount: archive.length,
+      liveCount: persistedForSym.length + newLiveSignals.length,
+    },
+  };
+}
+
+

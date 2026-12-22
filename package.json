@@ -3,8 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 8000",
+    "dev": "vite --configLoader native --host 127.0.0.1 --port 8000",
     "build": "vite build",
+    "check": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/check-trades.mjs",
     "start": "node server.js",
     "preview": "node server.js"
   },

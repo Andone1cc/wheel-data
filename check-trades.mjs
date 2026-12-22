@@ -1,0 +1,74 @@
+// 开单记录自检：npm run check
+// 1) 归档 T01–T25 数值自洽；2) 实时扫描不看未来、不重绘。使用合成 K 线，不联网。
+import assert from 'node:assert/strict';
+import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF } from '../src/cryptoBacktestArchive.js';
+import { buildSymbolTradeRecords, scanLiveForwardTrades } from '../src/cryptoQuant.js';
+
+// ── 1. 归档 ──
+for (const t of ARCHIVE) {
+  const dir = t.side === 'LONG' ? 1 : -1;
+  const risk = Math.abs(t.entry - t.sl);
+  const near = (a, b, what) => assert.ok(Math.abs(a - b) <= 0.02, `${t.id} ${what}: ${a} != ${b}`);
+  near(((t.t1 - t.entry) * dir) / risk, t.rr1, 'rr1');
+  near(((t.t2 - t.entry) * dir) / risk, t.rr2, 'rr2');
+  near({ WIN_T2: 0.5 * t.rr1 + 0.5 * t.rr2, WIN_T1_BE: 0.5 * t.rr1, LOSS_SL: -1 }[t.status], t.realizedR, 'realizedR');
+  assert.equal(t.bar4hTime, Math.floor(t.ts / 14400) * 14400, `${t.id} bar4hTime`);
+  assert.equal(t.buffs.filter((b) => b.hit).length, t.buffScore, `${t.id} buffScore`);
+  assert.ok(t.rr1 >= 1.5 || t.rr2 >= 1.6, `${t.id} 空间不足：手册要求 T1 ≥ 1.5R 或 T2 ≥ 1.6R`);
+}
+
+// ── 2. 合成行情（固定随机种子）──
+function makeBars15(endTs, seed) {
+  let s = seed;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  const bars = [];
+  let price = 50000;
+  let drift = 0;
+  for (let t = endTs - 800 * 14400; t <= endTs; t += 900) {
+    if (rnd() < 0.006) drift = (rnd() - 0.5) * 0.0012;
+    const open = price;
+    price *= 1 + drift + (rnd() + rnd() + rnd() - 1.5) * 0.0032;
+    bars.push({ time: t, open, high: Math.max(open, price) * (1 + rnd() * 0.0016), low: Math.min(open, price) * (1 - rnd() * 0.0016), close: price, volume: 1 });
+  }
+  return bars;
+}
+function aggregate(bars, sec) {
+  const out = [];
+  for (const b of bars) {
+    const time = Math.floor(b.time / sec) * sec;
+    const last = out[out.length - 1];
+    if (last?.time === time) {
+      last.high = Math.max(last.high, b.high); last.low = Math.min(last.low, b.low); last.close = b.close;
+    } else out.push({ ...b, time });
+  }
+  return out.slice(-800);
+}
+const frames = (bars) => ({ '4h': aggregate(bars, 14400), '1h': aggregate(bars, 3600), '15m': bars.slice(-800) });
+const key = (t) => [t.ts, t.side, t.entry, t.sl, t.t1, t.t2, t.buffScore].join('|');
+
+let signals = 0;
+for (let seed = 1; seed <= 4; seed += 1) {
+  const end = CUTOFF + 5 * 86400;
+  const all = makeBars15(end, seed);
+
+  // 不看未来：把每个信号收盘之后的行情整体改掉，该信号必须原样还在
+  const scan = (bars) => scanLiveForwardTrades(frames(bars), 'BTC', { afterTs: CUTOFF, nowSec: end }).map(key);
+  scan(all).forEach((sig, i) => {
+    const closeTs = Number(sig.split('|')[0]) + 900;
+    const tampered = all.map((b) => (b.time < closeTs ? b : { ...b, open: b.open * 1.2, high: b.high * 1.3, low: b.low * 0.7, close: b.close * 1.2 }));
+    assert.equal(scan(tampered)[i], sig, `seed ${seed}: 信号受未来 K 线影响`);
+  });
+
+  // 不重绘：页面一直开着逐根推进 = 最后一次性扫描
+  let saved = [];
+  for (let t = CUTOFF; t <= end; t += 900) {
+    const tf = frames(all.filter((b) => b.time <= t));
+    saved = [...saved, ...buildSymbolTradeRecords(tf, 'BTC', saved, { nowSec: t }).newLiveSignals];
+  }
+  const cold = buildSymbolTradeRecords(frames(all), 'BTC', [], { nowSec: end }).newLiveSignals;
+  assert.deepEqual(saved.map(key), cold.map(key), `seed ${seed}: 实时记录与重新扫描不一致`);
+  signals += cold.length;
+}
+assert.ok(signals > 0, '合成行情没有产生任何信号，测试无效');
+
+console.log(`OK：归档 ${ARCHIVE.length} 笔自洽；4 组行情共 ${signals} 个实时信号，无未来函数、无重绘`);

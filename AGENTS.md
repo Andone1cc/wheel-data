@@ -1,0 +1,34 @@
+# 协作约定（Gemini / Claude / 任何 AI 工具通用）
+
+`GEMINI.md` 和 `CLAUDE.md` 都只指向本文件。规则改这里，进度写 `HANDOFF.md`。
+
+## 开工
+1. `git fetch && git status`，确认本地没有别人留下的未提交改动；有就先提交到 `wip/` 分支，不要覆盖。
+2. `git pull --rebase`，读 `HANDOFF.md`。若其中写着有未合并的 `wip/` 或 `gemini/`、`claude/` 分支，先从那个分支接着做。
+3. 同一时间只让一个工具改代码。
+
+## 收工（包括额度快用完、任务没做完）
+1. `npm run check && npm run build`。
+2. 更新 `HANDOFF.md`：做完了什么、没做完什么、下一步、已知问题。
+3. 提交并推送：做完的合进 `main`；没做完的推到 `wip/<工具>-<主题>`，并在 `HANDOFF.md` 写分支名。
+   - **聊天记录和本机未提交的文件，对方看不到。只有推到 GitHub 的才算交接。**
+   - 推 `main` 会触发 Vercel 线上发布，未验证的不要推。
+
+## 命令
+- `npm run dev`：http://127.0.0.1:8000 ，本地密码见 `README.md`
+- `npm run check`：开单归档自洽 + 实时扫描无未来函数、不重绘（约 15 秒，不联网）
+- `npm run build`
+
+## 代码地图（虚拟币 K 线）
+- `src/cryptoQuant.js`：指标、叠 Buff、AI 建议、`scanLiveForwardTrades`、`buildSymbolTradeRecords`
+- `src/cryptoBacktestArchive.js`：BTC 回测归档 T01–T25。历史记录，不改已有条目
+- `src/CryptoKlinePanel.jsx`：图表与页面；`src/CryptoTradeCard.jsx`：开单统计条与详情卡
+- `api/data.js`：全部后端接口，`/api/crypto-klines` 取 OKX → Hyperliquid → Binance
+
+## 不能破坏的约定
+- 规则原文：《多周期叠 Buff 交易策略手册》v2.0（Google 文档，链接向项目所有者索取；仓库是公开的，不要把链接写进来）。改规则先改手册，再改代码。
+- 现行引擎：顺势 1.0%（≥5/7 Buff），震荡/逆势 0.5%（≥6/7）；必须到 4H 关键位；新单要求 T1 ≥ 1R 且 T2 ≥ 1.6R；T1 减半并推保本。与手册的差异见 `HANDOFF.md`。
+- 扫描器只用已收盘的 15m，高周期必须经 `higherTfAsOf` 还原当时可见的 K 线。
+- 时间一律显示 UTC+8；开单 `ts` 是 15m K 线的开盘时间（Unix 秒）。
+- 图表要整洁：价格轴只放短标签（SL / T1 / T2 / 压力 / 支撑），细节放卡片；开单标注优先于信号文字。
+- 浏览器 `localStorage` 键 `whl-crypto-live-trades-v1` 存实时单，改字段结构时升版本号。
