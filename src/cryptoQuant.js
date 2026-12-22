@@ -244,8 +244,8 @@ export function detectRejectionWicks(candles, lookback = 24) {
  * 识别严格高低交替的市场结构转折点（HH / HL / LH / LL），用于绘制结构折线段与高低点抬高/降低标注
  */
 export function detectMarketStructure(candles, tfKey = '1h') {
-  if (!Array.isArray(candles) || candles.length < 25) return [];
-  const radius = tfKey === '4h' ? 3 : 4;
+  if (!Array.isArray(candles) || candles.length < 30) return [];
+  const radius = tfKey === '4h' ? 5 : 6;
   const raw = detectSwings(candles, radius, radius);
   const combined = [
     ...raw.highs.map((h) => ({ ...h, type: 'H' })),
@@ -254,10 +254,11 @@ export function detectMarketStructure(candles, tfKey = '1h') {
 
   if (!combined.length) return [];
 
-  // 自适应最小波动幅度（基于近期 K 线平均振幅），同时兼容 BTC/ETH/HYPE 与低波黄金白银
-  const sample = candles.slice(-120);
+  // 自适应最小波动幅度（仅保留主波段高低点，过滤中间小碎波，画面更清爽）
+  const sample = candles.slice(-160);
   const avgRangePct = sample.reduce((s, c) => s + (c.close > 0 ? (c.high - c.low) / c.close : 0), 0) / Math.max(1, sample.length);
-  const minSwingPct = Math.max(0.0022, avgRangePct * 1.45);
+  const minSwingPct = Math.max(0.0042, avgRangePct * 2.5);
+  const minBarGap = tfKey === '4h' ? 6 : 8;
 
   const zigzag = [];
   for (const pt of combined) {
@@ -273,7 +274,7 @@ export function detectMarketStructure(candles, tfKey = '1h') {
     }
     const movePct = last.price > 0 ? Math.abs(pt.price - last.price) / last.price : 0;
     if (movePct < minSwingPct) continue;
-    if (pt.index - last.index < 3) continue;
+    if (pt.index - last.index < minBarGap) continue;
     zigzag.push(pt);
   }
 

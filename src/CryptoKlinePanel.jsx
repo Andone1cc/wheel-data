@@ -341,9 +341,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         }
         if (dedupStruct.length >= 2) {
           const structLine = chart.addSeries(LineSeries, {
-            color: 'rgba(148, 163, 184, 0.45)',
+            color: isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.20)',
             lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
+            lineStyle: LineStyle.Dotted,
             priceLineVisible: false,
             lastValueVisible: false,
             crosshairMarkerVisible: false,
@@ -357,8 +357,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                 time: p.time,
                 value: p.price,
                 color: rising
-                  ? (isLight ? 'rgba(16, 185, 129, 0.52)' : 'rgba(61, 214, 140, 0.48)')
-                  : (isLight ? 'rgba(239, 68, 68, 0.52)' : 'rgba(248, 113, 113, 0.48)'),
+                  ? (isLight ? 'rgba(16, 185, 129, 0.28)' : 'rgba(52, 211, 153, 0.22)')
+                  : (isLight ? 'rgba(239, 68, 68, 0.28)' : 'rgba(248, 113, 113, 0.22)'),
               };
             })
           );
@@ -370,7 +370,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             upsertMarker({
               time: p.time,
               position: isHigh ? 'aboveBar' : 'belowBar',
-              color: isBull ? '#3dd68c' : '#f87171',
+              color: isBull
+                ? (isLight ? 'rgba(5, 150, 105, 0.72)' : 'rgba(110, 231, 183, 0.65)')
+                : (isLight ? 'rgba(220, 38, 38, 0.72)' : 'rgba(252, 165, 165, 0.65)'),
               shape: 'circle',
               text: p.tag,
               priority: 1,
@@ -515,8 +517,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         ]);
       };
 
-      drawRay(pivotHigh.time, pivotHigh.price, 'rgba(252, 165, 165, 0.72)');
-      drawRay(pivotLow.time, pivotLow.price, 'rgba(110, 231, 183, 0.72)');
+      drawRay(pivotHigh.time, pivotHigh.price, isLight ? 'rgba(239, 68, 68, 0.42)' : 'rgba(252, 165, 165, 0.40)');
+      drawRay(pivotLow.time, pivotLow.price, isLight ? 'rgba(16, 185, 129, 0.42)' : 'rgba(110, 231, 183, 0.40)');
 
       upsertMarker({
         time: pivotHigh.time,
