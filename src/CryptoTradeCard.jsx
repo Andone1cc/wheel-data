@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { formatCryptoPrice } from './cryptoQuant.js';
 
 export const TRADE_COLORS = { win: '#2dd4bf', loss: '#f87171', open: '#f5b731' };
@@ -13,8 +13,8 @@ export function formatR(r) {
   return `${n > 0 ? '+' : ''}${n.toFixed(1)}R`;
 }
 
-/** 4H 开单统计条：绩效 + 图例 + 上一单 / 下一单 / 全景 */
-export function TradeStatsBar({ stats, selectedId, onStep, onOverview }) {
+/** 4H 开单统计条：绩效 + 图例 + 上一单 / 下一单 */
+export function TradeStatsBar({ stats, selectedId, onStep }) {
   return (
     <div className="crypto-trade-bar">
       <div className="crypto-trade-stats">
@@ -36,89 +36,76 @@ export function TradeStatsBar({ stats, selectedId, onStep, onOverview }) {
         <button type="button" onClick={() => onStep(-1)} aria-label="上一单">‹</button>
         <span className="crypto-trade-cur">{selectedId || '点击进场点看详情'}</span>
         <button type="button" onClick={() => onStep(1)} aria-label="下一单">›</button>
-        <button type="button" onClick={onOverview}>全景</button>
       </div>
     </div>
   );
 }
 
-/** 点击进场点后的详情卡：关键位置 + 信号 + 叠 Buff + 入场逻辑 + 止盈止损与结果 */
+/** 点击进场点后的详情卡：默认只看结论，Buff 明细与复盘折叠 */
 export default function CryptoTradeCard({ trade, symbol, dock = 'right', onClose }) {
+  const [expanded, setExpanded] = useState(false);
   if (!trade) return null;
   const isShort = trade.side === 'SHORT';
   const color = TRADE_COLORS[tradeTone(trade)];
   const px = (v) => formatCryptoPrice(v, symbol);
-  const isOpen = tradeTone(trade) === 'open';
   const pnlU = trade.realizedR * (trade.riskAcctPct >= 1 ? 10 : 5);
+  const signals = (trade.signals || []).filter((x) => !x.includes(trade.regime));
   const levels = [
-    { k: '进场', v: trade.entry, note: `${trade.sizingTag}` },
-    { k: 'SL', v: trade.sl, note: `-${Number(trade.riskPct).toFixed(2)}%`, c: TRADE_COLORS.loss },
-    { k: 'T1', v: trade.t1, note: `${trade.rr1.toFixed(2)}R · ${trade.t1Label}`, c: '#2dd4bf' },
-    { k: 'T2', v: trade.t2, note: `${trade.rr2.toFixed(2)}R · ${trade.t2Label}`, c: '#3dd68c' },
+    { k: '进场', v: trade.entry, note: trade.sizingTag },
+    { k: 'SL', v: trade.sl, note: `-${Number(trade.riskPct).toFixed(2)}%`, c: '#f87171' },
+    { k: 'T1', v: trade.t1, note: `${trade.rr1.toFixed(1)}R`, c: '#2dd4bf' },
+    { k: 'T2', v: trade.t2, note: `${trade.rr2.toFixed(1)}R`, c: '#3dd68c' },
   ];
 
   return (
     <aside className={`crypto-trade-card dock-${dock}`} aria-label={`开单详情 ${trade.id}`}>
       <header>
-        <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '▼ 做空' : '▲ 做多'}</strong>
-        <span className="crypto-trade-result" style={{ color, borderColor: `${color}66` }}>
-          {trade.statusShort} {formatR(trade.realizedR)}
-        </span>
+        <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '做空' : '做多'}</strong>
+        <span style={{ color }}>{trade.statusShort} {formatR(trade.realizedR)} ({pnlU > 0 ? '+' : ''}{pnlU.toFixed(1)}U)</span>
         <button type="button" onClick={onClose} aria-label="关闭详情">×</button>
       </header>
-      <div className="crypto-trade-meta">
-        {trade.dt} (UTC+8) · {trade.regime} · {trade.source === 'LIVE' ? '实时扫描' : '历史回测'}
+      <div className="crypto-trade-meta">{trade.dt} · {trade.regime}</div>
+
+      <dl className="crypto-trade-why">
+        <div><dt>位置</dt><dd className="lv">{trade.keyLevelLabel}</dd></div>
+        <div><dt>信号</dt><dd>{signals.join(' · ') || '—'}</dd></div>
+        <div>
+          <dt>Buff</dt>
+          <dd>
+            <b>{trade.buffScore}/{trade.buffTotal}</b>
+            {trade.buffScore < trade.buffTotal && ` 缺 ${trade.buffs.filter((b) => !b.hit).map((b) => `${b.tf} ${b.name}`).join('、')}`}
+          </dd>
+        </div>
+      </dl>
+
+      <div className="crypto-trade-levels">
+        {levels.map((l) => (
+          <div key={l.k}>
+            <span style={{ color: l.c }}>{l.k}</span>
+            <b>{px(l.v)}</b>
+            <small>{l.note}</small>
+          </div>
+        ))}
       </div>
 
-      <section>
-        <h5>关键位置</h5>
-        <p className="crypto-trade-key-level">★ {trade.keyLevelLabel}</p>
-      </section>
-
-      {trade.signals?.length > 0 && (
-        <section>
-          <h5>信号</h5>
-          <div className="crypto-trade-tags">
-            {trade.signals.map((s) => <span key={s}>{s}</span>)}
-          </div>
-        </section>
+      <button type="button" className="crypto-trade-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+        {expanded ? '收起' : 'Buff 明细与复盘'}
+      </button>
+      {expanded && (
+        <>
+          <ul className="crypto-trade-buffs">
+            {trade.buffs.map((b) => (
+              <li key={`${b.tf}-${b.name}`} className={b.hit ? 'hit' : 'miss'}>
+                <i>{b.hit ? '✓' : '–'}</i>
+                <b>{b.tf} {b.name}</b>
+                <span>{b.detail}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="crypto-trade-note">{trade.note}</p>
+          {trade.exitDt && <p className="crypto-trade-note">离场 {trade.exitDt} @ {px(trade.exitPrice)}</p>}
+        </>
       )}
-
-      <section>
-        <h5>叠 Buff {trade.buffScore}/{trade.buffTotal}</h5>
-        <ul className="crypto-trade-buffs">
-          {trade.buffs.map((b) => (
-            <li key={`${b.tf}-${b.name}`} className={b.hit ? 'hit' : 'miss'}>
-              <i>{b.hit ? '✓' : '–'}</i>
-              <b>{b.tf} {b.name}</b>
-              <span>{b.detail}</span>
-            </li>
-          ))}
-        </ul>
-      </section>
-
-      <section>
-        <h5>止盈止损</h5>
-        <dl className="crypto-trade-levels">
-          {levels.map((l) => (
-            <div key={l.k}>
-              <dt style={{ color: l.c }}>{l.k}</dt>
-              <dd><b>{px(l.v)}</b><span>{l.note}</span></dd>
-            </div>
-          ))}
-        </dl>
-      </section>
-
-      <section>
-        <h5>入场逻辑 · {trade.combo}</h5>
-        <p>{trade.note}</p>
-      </section>
-
-      <footer>
-        <span>{isOpen ? '当前浮动' : trade.statusLabel}</span>
-        <b style={{ color }}>{pnlU > 0 ? '+' : ''}{pnlU.toFixed(1)}U</b>
-        {trade.exitDt && <span>离场 {trade.exitDt} @ {px(trade.exitPrice)}</span>}
-      </footer>
     </aside>
   );
 }

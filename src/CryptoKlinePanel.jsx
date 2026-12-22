@@ -30,6 +30,13 @@ const POLL_INTERVAL_MS = 60000;
 const DEFAULT_VISIBLE_BARS = 170;
 const RIGHT_OFFSET = 30;
 const PIVOT_WINDOW_BARS = 70;
+// 初始视野：小屏少放几根，保证每根 K 线看得清
+function defaultView(total, width) {
+  const w = width || 1000;
+  const offset = w < 600 ? 8 : RIGHT_OFFSET;
+  const bars = Math.min(total, DEFAULT_VISIBLE_BARS, Math.max(50, Math.floor(w / 5)));
+  return { from: total - bars, to: total + offset };
+}
 const EMPTY_TRADES = [];
 // 价格轴只放短标签，完整说明在下方「关键位置」与「止盈止损」卡片里
 const KEY_LEVEL_SHORT = { '4h-res': '压力', '4h-sup': '支撑', '4h-ema200': '4H200', '4h-ema21': '4H21' };
@@ -119,12 +126,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [showEma, setShowEma] = useState(true);
   const [showKeyLevels, setShowKeyLevels] = useState(true);
   const [showSignals, setShowSignals] = useState(true);
-  const [showPlanLines, setShowPlanLines] = useState(true);
+  const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
   const [showTrades, setShowTrades] = useState(true);
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
   const [selectedTradeId, setSelectedTradeId] = useState(null);
   const [cardDock, setCardDock] = useState('right');
+  const [viewMoved, setViewMoved] = useState(false); // 视野离开默认位置时显示「回到最新」
   const [autoFitY, setAutoFitY] = useState(true);
 
   // AI 建议视角 & 实盘资金控仓参数
@@ -434,7 +442,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         secondsVisible: false,
         rightOffset: RIGHT_OFFSET,
         barSpacing: 6.5,
-        minBarSpacing: 0.5, // 允许「全景」一屏放下全部开单
+        minBarSpacing: 3, // 再小就看不清 K 线；看更早的历史靠左右滑动
         fixLeftEdge: true,
       },
       handleScroll: {
@@ -710,7 +718,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
 
     const addContextLine = (options) => {
-      contextLinesRef.current.push(candleSeries.createPriceLine(options));
+      contextLinesRef.current.push({ line: candleSeries.createPriceLine(options), label: options.axisLabelVisible });
     };
 
     // 3) 关键位置叠加：当前周期前高/前低射线 + 跨周期 4H 关键支撑/压力/EMA200 水平标线
@@ -795,7 +803,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           color: lv.isHit ? lv.color : `${lv.color}aa`,
           lineWidth: lv.isHit ? 2 : 1,
           lineStyle: lv.style === 'solid' ? LineStyle.Solid : lv.style === 'dotted' ? LineStyle.Dotted : LineStyle.Dashed,
-          axisLabelVisible: true,
+          axisLabelVisible: lv.isHit,
           title: `${KEY_LEVEL_SHORT[lv.id] || lv.label}${lv.isHit ? '★' : ''}`,
         });
       });
@@ -891,8 +899,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const applyDefaultViewport = () => {
       try {
         candleSeries.priceScale().setAutoScale(true);
-        const fromIdx = total > DEFAULT_VISIBLE_BARS ? total - DEFAULT_VISIBLE_BARS : 0;
-        chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: total + RIGHT_OFFSET });
+        chart.timeScale().setVisibleLogicalRange(defaultView(total, host.clientWidth));
       } catch {
         chart.timeScale().fitContent();
       }
@@ -908,8 +915,30 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       applyDefaultViewport();
     }
 
+    // 触控板 / Shift+滚轮左右滑动看历史；上下滚动仍交给页面，不会误缩放
+    const onWheel = (e) => {
+      if (e.ctrlKey || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+      const range = chart.timeScale().getVisibleLogicalRange();
+      if (!range) return;
+      e.preventDefault();
+      const pxPerUnit = e.deltaMode === 1 ? 16 : 1;
+      const shift = (e.deltaX * pxPerUnit) / chart.timeScale().options().barSpacing;
+      const span = range.to - range.from;
+      const from = Math.min(Math.max(0, range.from + shift), Math.max(0, total + RIGHT_OFFSET - span));
+      chart.timeScale().setVisibleLogicalRange({ from, to: from + span });
+    };
+    host.addEventListener('wheel', onWheel, { passive: false });
+
+    const checkViewMoved = (range) => {
+      if (!range) return;
+      const home = defaultView(total, host.clientWidth);
+      const homeSpan = home.to - home.from;
+      setViewMoved(home.to - range.to > 6 || Math.abs(range.to - range.from - homeSpan) > homeSpan * 0.12);
+    };
+    checkViewMoved(chart.timeScale().getVisibleLogicalRange());
     let fitRaf = 0;
-    const onVisibleLogicalRangeChange = () => {
+    const onVisibleLogicalRangeChange = (range) => {
+      checkViewMoved(range);
       if (!autoFitYRef.current || fitRaf) return;
       fitRaf = requestAnimationFrame(() => {
         fitRaf = 0;
@@ -975,6 +1004,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         : null;
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       if (ro) ro.disconnect();
+      host.removeEventListener('wheel', onWheel);
       candleSeriesRef.current = null;
       chartApiRef.current = null;
       chart.remove();
@@ -1042,7 +1072,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const overlay = [];
     if (selectedTrade && barByTime.has(selectedTrade.bar4hTime)) {
       const t = selectedTrade;
-      contextLinesRef.current.forEach((l) => l.applyOptions({ lineVisible: false, axisLabelVisible: false }));
+      contextLinesRef.current.forEach(({ line: l }) => l.applyOptions({ lineVisible: false, axisLabelVisible: false }));
       const entryIdx = bars.findIndex((b) => b.time === t.bar4hTime);
       const minEnd = bars[Math.min(bars.length - 1, entryIdx + 8)].time;
       const end = Math.min(latestTime, Math.max(t.exitTime || latestTime, minEnd));
@@ -1068,23 +1098,23 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         zone(t.t2, '45, 212, 191');
         zone(t.sl, '248, 113, 113');
 
-        const line = (price, color, title, lineStyle, from = start) => {
+        // 价位数字看详情卡，这里只画线，不在价格轴堆标签
+        const line = (price, color, lineStyle, from = start) => {
           const s = chart.addSeries(LineSeries, {
             ...common,
             color,
             lineWidth: 1,
             lineStyle,
-            lastValueVisible: Boolean(title),
-            title,
+            lastValueVisible: false,
           }, 0);
           s.setData([{ time: from, value: price }, { time: end, value: price }]);
           overlay.push(s);
         };
-        line(t.keyLevelPrice, '#f5b731', '', LineStyle.Dotted, bars[Math.max(0, entryIdx - 24)].time);
-        line(t.entry, '#94a3b8', '进场', LineStyle.Solid);
-        line(t.sl, '#f87171', 'SL', LineStyle.Dashed);
-        line(t.t1, '#2dd4bf', 'T1', LineStyle.Dashed);
-        line(t.t2, '#3dd68c', 'T2', LineStyle.Dashed);
+        line(t.keyLevelPrice, '#f5b731', LineStyle.Dotted, bars[Math.max(0, entryIdx - 24)].time);
+        line(t.entry, '#94a3b8', LineStyle.Solid);
+        line(t.sl, '#f87171', LineStyle.Dashed);
+        line(t.t1, '#2dd4bf', LineStyle.Dashed);
+        line(t.t2, '#3dd68c', LineStyle.Dashed);
       }
     }
 
@@ -1124,7 +1154,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRange);
       overlay.forEach((s) => chart.removeSeries(s));
       markerApi.detach();
-      contextLinesRef.current.forEach((l) => l.applyOptions({ lineVisible: true, axisLabelVisible: true }));
+      contextLinesRef.current.forEach(({ line: l, label }) => l.applyOptions({ lineVisible: true, axisLabelVisible: label }));
     };
   }, [...chartDeps, selectedTrade]);
 
@@ -1149,23 +1179,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     setSelectedTradeId(trade.id);
   };
 
-  const showAllTrades = () => {
-    const chart = chartApiRef.current;
-    const bars = candleSeriesRef.current?.data?.() || [];
-    const firstTs = chartTrades[0]?.bar4hTime;
-    if (!chart || !bars.length || !firstTs) return;
-    setSelectedTradeId(null);
-    const idx = Math.max(0, bars.findIndex((b) => b.time >= firstTs));
-    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, idx - 10), to: bars.length + 12 });
-  };
-
   const zoomChart = (factor) => {
     const chart = chartApiRef.current;
     if (!chart) return;
     const range = chart.timeScale().getVisibleLogicalRange();
     if (!range) return;
     const span = range.to - range.from;
-    const maxSpan = Math.max(240, displayCountRef.current || 560);
+    const maxSpan = (chartHostRef.current?.clientWidth || 1000) / 3; // 与 minBarSpacing 对应
     const nextSpan = Math.max(25, Math.min(maxSpan, span * factor));
     const right = range.to;
     if (autoFitYRef.current) {
@@ -1180,8 +1200,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     if (!chart || !total) return;
     setAutoFitY(true);
     candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
-    const fromIdx = total > DEFAULT_VISIBLE_BARS ? total - DEFAULT_VISIBLE_BARS : 0;
-    chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: total + RIGHT_OFFSET });
+    setSelectedTradeId(null);
+    chart.timeScale().setVisibleLogicalRange(defaultView(total, chartHostRef.current?.clientWidth));
   };
 
   const toneColor = (tone) => {
@@ -1380,7 +1400,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             <div className="crypto-zoom-group">
               <button type="button" onClick={() => zoomChart(0.72)} title="放大 K 线">＋</button>
               <button type="button" onClick={() => zoomChart(1.38)} title="缩小 K 线">－</button>
-              <button type="button" onClick={resetChartView} title="重置视野（170根）">⟲</button>
+              <button type="button" onClick={resetChartView} title="恢复初始视野">⟲</button>
             </div>
           </div>
         </div>
@@ -1407,7 +1427,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             )}
           </div>
           <span style={{ fontSize: 11, color: 'var(--faint)' }}>
-            {activePayload?.source ? `${activePayload.source} · 拖拽平移 · 右侧/底部坐标轴缩放` : '拖拽平移 · 右侧/底部坐标轴缩放'}
+            {activePayload?.source ? `${activePayload.source} · 左右拖动看历史` : '左右拖动看历史'}
           </span>
         </div>
 
@@ -1451,7 +1471,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             stats={tradeRecords.stats}
             selectedId={selectedTrade?.id}
             onStep={stepTrade}
-            onOverview={showAllTrades}
           />
         )}
 
@@ -1462,6 +1481,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             </div>
           ) : (
             <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? 630 : 500 }} />
+          )}
+          {viewMoved && activeTfObj?.candles?.length > 0 && (
+            <button type="button" className="crypto-back-latest" style={{ top: (showOsc ? 630 : 500) - 72 }} onClick={resetChartView}>回到最新</button>
           )}
           <CryptoTradeCard
             trade={selectedTrade}
@@ -1642,17 +1664,20 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         </div>
       )}
 
-      {/* 下方：极简叠 Buff 速览（关键位置 / 关键信号 / 已叠 Buff）+ 4H/1H 关键参考位 */}
+      {/* 下方：极简叠 Buff 速览（关键位置 / 最近关键位 / 关键信号 / 已叠 Buff） */}
       {activeAnalysis && activeEval && (() => {
         const hitBuffs = activeBuffList.filter((b) => b.hit);
         const missBuffs = activeBuffList.filter((b) => !b.hit);
         const keySignals = (activeAnalysis.keySignalsSummary || []).filter((s) => s.kind !== 'POS');
-        const h4Sup = activeAnalysis.tf?.['4h']?.sr?.support;
-        const h4Res = activeAnalysis.tf?.['4h']?.sr?.resistance;
+        const levels = activeAnalysis.overlayLevels || []; // 已按价格从高到低排序
+        const nearLevels = [
+          ['上方', levels.filter((lv) => lv.price > activeAnalysis.spot).slice(-2).reverse(), '#f87171'],
+          ['下方', levels.filter((lv) => lv.price <= activeAnalysis.spot).slice(0, 2), '#3dd68c'],
+        ].filter(([, list]) => list.length);
         const stripTf = (text, tf) => String(text || '').replace(new RegExp(`^${tf}\\s*`, 'i'), '');
         return (
-          <div className="crypto-analysis-grid">
-            {/* 左卡：极简叠 Buff 速览 */}
+          <div>
+            {/* 极简叠 Buff 速览 */}
             <div className="glass-card opt-section-card crypto-buff-compact-card">
               <div className="opt-section-head" style={{ marginBottom: 12 }}>
                 <div className="opt-section-title">
@@ -1676,9 +1701,23 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                       </span>
                     ) : (
                       <span className="crypto-brief-pos">
-                        未到 4H 关键位 · 支撑 <b>{formatCryptoPrice(h4Sup, symbol)}</b> / 压力 <b>{formatCryptoPrice(h4Res, symbol)}</b>
+                        未到 4H 关键位
                       </span>
                     )}
+                  </div>
+                </div>
+
+                <div className="crypto-brief-row">
+                  <span className="crypto-brief-k">最近关键位</span>
+                  <div className="crypto-brief-v crypto-near-levels">
+                    {nearLevels.map(([dir, list, color]) => (
+                      <span key={dir}>
+                        <i style={{ color }}>{dir}</i>
+                        {list.map((lv) => (
+                          <span key={lv.id}>{lv.label.replace(/\s*\(.*\)$/, '')} <b>{formatCryptoPrice(lv.price, symbol)}</b> <em>{lv.distPct >= 0 ? '+' : ''}{lv.distPct.toFixed(2)}%</em></span>
+                        ))}
+                      </span>
+                    ))}
                   </div>
                 </div>
 
@@ -1733,39 +1772,6 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                 <span><b style={{ color: '#3dd68c' }}>1.0%</b> 顺4H主趋势(≥5/7)</span>
                 <span><b style={{ color: '#f5b731' }}>0.5%</b> 震荡 / 逆势双保</span>
                 <span><b style={{ color: '#f87171' }}>0.0%</b> 未到位 / T1&lt;1R / V反</span>
-              </div>
-            </div>
-
-            {/* 右卡：4H & 1H 关键位置列表 */}
-            <div className="crypto-right-col">
-              <div className="glass-card opt-section-card">
-                <div className="opt-section-head" style={{ marginBottom: 10 }}>
-                  <div className="opt-section-title">
-                    <span className="opt-section-bar" style={{ background: '#f5b731' }} />
-                    <span>4H &amp; 1H 关键位置</span>
-                  </div>
-                </div>
-                <div className="crypto-levels-table">
-                  {activeAnalysis.overlayLevels.map((lv) => {
-                    const above = lv.price >= activeAnalysis.spot;
-                    return (
-                      <div key={lv.id} className={`crypto-level-row${lv.isHit ? ' hit' : ''}`}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span className="crypto-level-swatch" style={{ background: lv.color }} />
-                          <span className={`crypto-buff-tf tf-${lv.tf.toLowerCase()}`}>{lv.tf}</span>
-                          <span style={{ fontSize: 12.5, color: 'var(--ink)', fontWeight: lv.isHit ? 700 : 500 }}>{lv.label}</span>
-                          {lv.isHit && <span className="crypto-level-hit-tag">★ 命中</span>}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontFamily: "'IBM Plex Mono', monospace" }}>
-                          <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{formatCryptoPrice(lv.price, symbol)}</strong>
-                          <span style={{ fontSize: 11.5, minWidth: 56, textAlign: 'right', color: above ? '#f87171' : '#3dd68c' }}>
-                            {lv.distPct >= 0 ? '+' : ''}{lv.distPct.toFixed(2)}%
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
               </div>
             </div>
           </div>
