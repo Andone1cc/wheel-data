@@ -1866,16 +1866,16 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
   const [minOptIv,setMinOptIv]=useState('50');
   const [maxOptIv,setMaxOptIv]=useState('200');
   const [minAnnual,setMinAnnual]=useState('8');
-  const [maxAnnual,setMaxAnnual]=useState('40');
+  const [maxAnnual,setMaxAnnual]=useState('100');
   const [minVol,setMinVol]=useState('2');
   const [appliedFilter,setAppliedFilter]=useState({
     preset:'put',optType:'P',minDte:'25',maxDte:'45',minAbsDelta:'0.01',maxAbsDelta:'0.15',
-    minBid:'0.25',minAsk:'0.35',minStockIv:'35',minOptIv:'50',maxOptIv:'200',minAnnual:'8',maxAnnual:'40',minVol:'2',
+    minBid:'0.25',minAsk:'0.35',minStockIv:'35',minOptIv:'50',maxOptIv:'200',minAnnual:'8',maxAnnual:'100',minVol:'2',
   });
   const [filtersOpen,setFiltersOpen]=useState(true);
   const [customTicker,setCustomTicker]=useState('');
-  const [sortCol,setSortCol]=useState('annualPct');
-  const [sortDir,setSortDir]=useState('desc');
+  const [sortCol,setSortCol]=useState('absDelta');
+  const [sortDir,setSortDir]=useState('asc');
 
   // 汇总持仓正股（可开 Covered Call）与历史参与标的战绩
   const portfolioCtx=useMemo(()=>{
@@ -2084,7 +2084,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     setPreset(key);
     let nextF;let nextTargets;
     if(key==='put'){
-      nextF={preset:'put',optType:'P',minDte:'25',maxDte:'45',minAbsDelta:'0.01',maxAbsDelta:'0.15',minBid:'0.25',minAsk:'0.35',minStockIv:'35',minOptIv:'50',maxOptIv:'200',minAnnual:'8',maxAnnual:'40',minVol:'2'};
+      nextF={preset:'put',optType:'P',minDte:'25',maxDte:'45',minAbsDelta:'0.01',maxAbsDelta:'0.15',minBid:'0.25',minAsk:'0.35',minStockIv:'35',minOptIv:'50',maxOptIv:'200',minAnnual:'8',maxAnnual:'100',minVol:'2'};
       nextTargets=[...new Set([...portfolioCtx.historyTickers.slice(0,7),'SPXL','LABU'])];
     }else if(key==='cc'){
       nextF={preset:'cc',optType:'C',minDte:'5',maxDte:'18',minAbsDelta:'0.12',maxAbsDelta:'0.30',minBid:'0.1',minAsk:'0.1',minStockIv:'0',minOptIv:'0',maxOptIv:'300',minAnnual:'8',maxAnnual:'200',minVol:'1'};
@@ -2150,8 +2150,10 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
     }
     const dir=sortDir==='asc'?1:-1;
     rows.sort((a,b)=>{
-      const av=a[sortCol]??-Infinity,bv=b[sortCol]??-Infinity;
-      return (av===bv?0:(av>bv?1:-1))*dir;
+      const av=a[sortCol]??(sortDir==='asc'?Infinity:-Infinity);
+      const bv=b[sortCol]??(sortDir==='asc'?Infinity:-Infinity);
+      if(av!==bv)return (av>bv?1:-1)*dir;
+      return (b.annualPct??-Infinity)-(a.annualPct??-Infinity);
     });
     const labels={dte:'DTE 范围',delta:'|Delta| 范围',bidAsk:'买/卖价门槛',stockIv:'正股 IV',optIv:'合约 IV',annual:'潜在年化',vol:'成交量'};
     const topReasons=Object.entries(rej).filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v])=>`${labels[k]} 过滤 ${v} 条`);
@@ -2403,7 +2405,7 @@ function UsOptionsPanel({active,positions,stocks,closed,commPerSide=DEFAULT_COMM
 
   const toggleSort=(col)=>{
     if(sortCol===col)setSortDir(d=>d==='desc'?'asc':'desc');
-    else{setSortCol(col);setSortDir('desc');}
+    else{setSortCol(col);setSortDir(col==='absDelta'?'asc':'desc');}
   };
 
   const thBtn=(label,col)=>(
