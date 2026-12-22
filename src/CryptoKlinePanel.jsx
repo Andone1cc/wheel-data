@@ -33,7 +33,7 @@ function getApiBase() {
 async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], refresh = false, limit = 800) {
   const base = getApiBase();
   const q = new URLSearchParams({
-    symbol: String(symbol || 'ETH').toUpperCase(),
+    symbol: String(symbol || 'BTC').toUpperCase(),
     intervals: intervals.join(','),
     limit: String(limit),
   });
@@ -49,7 +49,7 @@ async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], 
 }
 
 export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
-  const [symbol, setSymbol] = useState('ETH');
+  const [symbol, setSymbol] = useState('BTC');
   const [customInput, setCustomInput] = useState('');
   const [watchlist, setWatchlist] = useState(CORE_CRYPTO_WATCHLIST);
   const [timeframe, setTimeframe] = useState('1h'); // 4h | 1h | 15m | 5m
@@ -88,7 +88,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   }, [autoFitY]);
 
   const loadSymbol = useCallback(async (sym, refresh = false) => {
-    const clean = String(sym || 'ETH').trim().toUpperCase().replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '');
+    const clean = String(sym || 'BTC').trim().toUpperCase().replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '');
     if (!clean) return;
     setSymbol(clean);
     setError('');
@@ -103,11 +103,11 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
   }, []);
 
-  // 首次进入自动拉取默认标的（ETH）
+  // 首次进入自动拉取默认标的（BTC）
   useEffect(() => {
     if (!active || autoLoadedRef.current) return;
     autoLoadedRef.current = true;
-    loadSymbol('ETH', false);
+    loadSymbol('BTC', false);
   }, [active, loadSymbol]);
 
   // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 雷达；非当前主商标的用 300 根加速扫描）
@@ -188,7 +188,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const RIGHT_OFFSET = 16;
   const PIVOT_WINDOW_BARS = 70;
   const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
-  const ema200Color = theme === 'light' ? '#f87171' : '#fca5a5'; // 浅红色
+  const ema200Color = theme === 'light' ? '#dc2626' : '#f85e5e'; // 鲜明红色
 
   // ── 渲染 TradingView Lightweight Charts (v5 多窗格原生联动 · 极简清晰全景版) ──
   useEffect(() => {
