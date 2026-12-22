@@ -9,6 +9,7 @@ import {
   buildTickerStrategies,
 } from './usOptionStrategies';
 const CryptoKlinePanel = React.lazy(() => import('./CryptoKlinePanel'));
+const CnFuturesBasisPanel = React.lazy(() => import('./CnFuturesBasisPanel'));
 
 
 const ACC={
@@ -7762,6 +7763,11 @@ function App(){
             <span className="tab-label tab-label-full">A 股期权链</span><span className="tab-label tab-label-short">A期权</span>
             <span className="tab-unit">CNY</span>
           </button>
+          <button className={`tab-btn${tab==='cnfutures'?' active':''}`} onClick={()=>selectTab('cnfutures')}>
+            <span className="tab-dot" style={{background:ACC.profit}}/>
+            <span className="tab-label tab-label-full">IC / IM 贴水</span><span className="tab-label tab-label-short">贴水</span>
+            <span className="tab-unit">期货</span>
+          </button>
           <button className={`tab-btn${tab==='crypto'?' active':''}`} onClick={()=>selectTab('crypto')}>
             <span className="tab-dot" style={{background:'#f7931a'}}/>
             <span className="tab-label tab-label-full">虚拟币 K 线</span><span className="tab-label tab-label-short">币K线</span>
@@ -7965,6 +7971,14 @@ function App(){
           {visitedTabs.has('cnoptions')&&(
             <div style={{display:tab==='cnoptions'?'block':'none'}}>
               <CnOptionStudioPanel active={tab==='cnoptions'} cnPositions={cnPositions} cnClosed={cnClosed} onQuickAddOption={quickAddCnOption}/>
+            </div>
+          )}
+
+          {visitedTabs.has('cnfutures')&&(
+            <div style={{display:tab==='cnfutures'?'block':'none'}}>
+              <React.Suspense fallback={<div className="glass-card" style={{padding:'48px 20px',textAlign:'center',color:V('dim'),fontSize:13}}>正在加载 IC / IM 股指期货滚贴水看板…</div>}>
+                <CnFuturesBasisPanel active={tab==='cnfutures'} theme={theme}/>
+              </React.Suspense>
             </div>
           )}
 

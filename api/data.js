@@ -4125,6 +4125,326 @@ module.exports = async function handler(req, res) {
   }
 
   // ══════════════════════════════════════════════════
+  // A 股股指期货（IC / IM / IF / IH）实时贴水、期限结构与历史基差（公开只读）
+  // /api/cn-futures?refresh=1
+  // ══════════════════════════════════════════════════
+  if (reqUrl.startsWith('/api/cn-futures')) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    const url = new URL(reqUrl, 'http://localhost');
+    const force = url.searchParams.get('refresh') === '1';
+
+    if (!globalThis.__cnFuturesCache) globalThis.__cnFuturesCache = { ts: 0, payload: null };
+    if (!force && globalThis.__cnFuturesCache.payload && Date.now() - globalThis.__cnFuturesCache.ts < 15000) {
+      res.setHeader('Cache-Control', 'public, s-maxage=15, stale-while-revalidate=45');
+      return res.status(200).json({ ...globalThis.__cnFuturesCache.payload, cached: true });
+    }
+
+    const today = shanghaiDate();
+    const getCffexActiveMonths = (baseDate) => {
+      let [y, m] = baseDate.split('-').map(Number);
+      const curYm = `${y}${String(m).padStart(2, '0')}`;
+      if (baseDate > thirdFriday(curYm)) {
+        m += 1;
+        if (m > 12) { m = 1; y += 1; }
+      }
+      const fmtYm = (yy, mm) => `${yy}${String(mm).padStart(2, '0')}`;
+      const addMonth = (yy, mm, delta) => {
+        const total = yy * 12 + (mm - 1) + delta;
+        return [Math.floor(total / 12), (total % 12) + 1];
+      };
+      const [y1, m1] = [y, m];
+      const [y2, m2] = addMonth(y1, m1, 1);
+      // 找严格晚于下月 (y2, m2) 的后两个季月（03/06/09/12）
+      const quarters = [];
+      let [qy, qm] = addMonth(y2, m2, 1);
+      while (quarters.length < 2) {
+        if (qm % 3 === 0) quarters.push(fmtYm(qy, qm));
+        [qy, qm] = addMonth(qy, qm, 1);
+      }
+      return [
+        { month: fmtYm(y1, m1), role: '当月', roleKey: 'm1' },
+        { month: fmtYm(y2, m2), role: '下月', roleKey: 'm2' },
+        { month: quarters[0], role: '下季', roleKey: 'q1' },
+        { month: quarters[1], role: '隔季', roleKey: 'q2' },
+      ];
+    };
+
+    const activeMonths = getCffexActiveMonths(today);
+    const PRODUCTS = [
+      { code: 'IM', name: '中证1000', indexCode: 'sh000852', indexLabel: '000852', multiplier: 200, marginRate: 0.15, color: '#2dd4bf', primary: true },
+      { code: 'IC', name: '中证500', indexCode: 'sh000905', indexLabel: '000905', multiplier: 200, marginRate: 0.15, color: '#f5b731', primary: true },
+      { code: 'IF', name: '沪深300', indexCode: 'sh000300', indexLabel: '000300', multiplier: 300, marginRate: 0.12, color: '#4fa3e0', primary: false },
+      { code: 'IH', name: '上证50', indexCode: 'sh000016', indexLabel: '000016', multiplier: 300, marginRate: 0.12, color: '#a78bfa', primary: false },
+    ];
+
+    try {
+      // 1. 一次批量拉取 4 个现货指数 + 16 个活跃期指合约实时行情
+      const sinaKeys = [
+        ...PRODUCTS.map((p) => p.indexCode),
+        ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
+      ];
+      const spotKlineTasks = PRODUCTS.map((p) =>
+        fetch(
+          `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
+          {
+            headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
+            signal: AbortSignal.timeout(5500),
+          }
+        )
+          .then((r) => (r.ok ? r.json() : []))
+          .then((arr) => {
+            const map = new Map();
+            if (Array.isArray(arr)) {
+              for (const row of arr) {
+                const d = String(row?.day || '').slice(0, 10);
+                const c = Number(row?.close);
+                if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+              }
+            }
+            return [p.code, map];
+          })
+          .catch(() => [p.code, new Map()])
+      );
+
+      // 并行拉取 IC / IM / IF / IH 的下季 (q1) 与隔季 (q2) 历史日线用于基差与年化贴水分位图
+      const futHistSpecs = PRODUCTS.flatMap((p) =>
+        activeMonths.filter((am) => am.roleKey === 'q1' || am.roleKey === 'q2').map((am) => ({
+          product: p.code,
+          roleKey: am.roleKey,
+          contract: `${p.code}${am.month.slice(2)}`,
+          expiry: thirdFriday(am.month),
+        }))
+      );
+      const futHistTasks = futHistSpecs.map((spec) =>
+        fetch(
+          `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(spec.contract)}`,
+          { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
+        )
+          .then((r) => (r.ok ? r.text() : ''))
+          .then((txt) => {
+            const m = txt.match(/\[[\s\S]*\]/);
+            const arr = m ? JSON.parse(m[0]) : [];
+            return [spec, Array.isArray(arr) ? arr : []];
+          })
+          .catch(() => [spec, []])
+      );
+
+      const [sinaRaw, spotKlineEntries, futHistEntries] = await Promise.all([
+        fetch(`https://hq.sinajs.cn/list=${sinaKeys.join(',')}`, {
+          headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
+          signal: AbortSignal.timeout(6000),
+        }).then((r) => (r.ok ? r.text() : '')),
+        Promise.all(spotKlineTasks),
+        Promise.all(futHistTasks),
+      ]);
+
+      const sinaMap = new Map();
+      for (const line of String(sinaRaw || '').split('\n')) {
+        const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
+        if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
+      }
+      const spotHistMap = new Map(spotKlineEntries);
+      const futHistMap = new Map();
+      for (const [spec, rows] of futHistEntries) {
+        futHistMap.set(`${spec.product}:${spec.roleKey}`, { spec, rows });
+      }
+
+      const calcStats = (series, currentVal) => {
+        const vals = series.map((x) => x.annualDiscountPct).filter((v) => Number.isFinite(v));
+        if (!vals.length) return null;
+        const sorted = [...vals].sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        const avg = vals.reduce((s, v) => s + v, 0) / vals.length;
+        const cur = Number.isFinite(currentVal) ? currentVal : vals[vals.length - 1];
+        const below = sorted.filter((v) => v <= cur).length;
+        const percentile = Math.round((below / sorted.length) * 100);
+        return {
+          min: Number(sorted[0].toFixed(2)),
+          max: Number(sorted[sorted.length - 1].toFixed(2)),
+          median: Number(median.toFixed(2)),
+          avg: Number(avg.toFixed(2)),
+          current: Number(cur.toFixed(2)),
+          percentile,
+          count: vals.length,
+        };
+      };
+
+      const productsOut = {};
+      for (const p of PRODUCTS) {
+        const idxFields = sinaMap.get(p.indexCode) || [];
+        const spotOpen = Number(idxFields[1]) || null;
+        const spotPrev = Number(idxFields[2]) || null;
+        const spotLast = Number(idxFields[3]) || null;
+        const spotHigh = Number(idxFields[4]) || null;
+        const spotLow = Number(idxFields[5]) || null;
+        const spotDate = idxFields[30] || today;
+        const spotTime = idxFields[31] || '';
+        const spotChgPct = spotLast && spotPrev ? Number((((spotLast - spotPrev) / spotPrev) * 100).toFixed(2)) : null;
+
+        const contracts = [];
+        for (const am of activeMonths) {
+          const code = `${p.code}${am.month.slice(2)}`;
+          const f = sinaMap.get(`CFF_RE_${code}`) || [];
+          const last = Number(f[3]) || Number(f[13]) || Number(f[14]) || null;
+          const prevSettle = Number(f[14]) || Number(f[13]) || null;
+          const expiry = thirdFriday(am.month);
+          const dte = Math.max(1, daysUntil(expiry, spotDate));
+          const basis = last && spotLast ? Number((last - spotLast).toFixed(2)) : null;
+          const basisPct = basis != null && spotLast ? Number(((basis / spotLast) * 100).toFixed(3)) : null;
+          const annualDiscountPct = basis != null && spotLast && dte > 0
+            ? Number(((-(basis / spotLast) * (365 / dte)) * 100).toFixed(2))
+            : null;
+          const notionalCny = last ? Math.round(last * p.multiplier) : null;
+          const marginEstCny = notionalCny ? Math.round(notionalCny * p.marginRate) : null;
+          const idleCashCny = notionalCny && marginEstCny ? notionalCny - marginEstCny : null;
+          const chgPct = last && prevSettle ? Number((((last - prevSettle) / prevSettle) * 100).toFixed(2)) : null;
+          contracts.push({
+            code,
+            month: am.month,
+            role: am.role,
+            roleKey: am.roleKey,
+            expiry,
+            dte,
+            open: Number(f[0]) || null,
+            high: Number(f[1]) || null,
+            low: Number(f[2]) || null,
+            last,
+            prevClose: Number(f[13]) || null,
+            prevSettlement: prevSettle,
+            changePct: chgPct,
+            volume: Number(f[4]) || 0,
+            openInterest: Number(f[6]) || 0,
+            bid1: Number(f[16]) || null,
+            ask1: Number(f[26]) || null,
+            quoteDate: f[36] || spotDate,
+            quoteTime: f[37] || spotTime,
+            basis,
+            basisPct,
+            annualDiscountPct,
+            notionalCny,
+            marginEstCny,
+            idleCashCny,
+          });
+        }
+
+        // 跨期移仓年化矩阵（平近开远）
+        const byRole = Object.fromEntries(contracts.map((c) => [c.roleKey, c]));
+        const rollPairs = [
+          ['m1', 'q1', '当月 → 下季'],
+          ['m1', 'q2', '当月 → 隔季'],
+          ['m2', 'q2', '下月 → 隔季'],
+          ['q1', 'q2', '下季 → 隔季（主力远月移仓）'],
+        ];
+        const rollMatrix = rollPairs.map(([rk1, rk2, label]) => {
+          const near = byRole[rk1];
+          const far = byRole[rk2];
+          if (!near?.last || !far?.last || !spotLast) return null;
+          const extraDays = Math.max(1, far.dte - near.dte);
+          const spread = Number((far.last - near.last).toFixed(2));
+          const spreadPct = Number(((spread / spotLast) * 100).toFixed(3));
+          const rollAnnualPct = Number(((-(spread / spotLast) * (365 / extraDays)) * 100).toFixed(2));
+          return {
+            key: `${rk1}_${rk2}`,
+            label,
+            fromCode: near.code,
+            toCode: far.code,
+            fromRole: near.role,
+            toRole: far.role,
+            nearPrice: near.last,
+            farPrice: far.last,
+            extraDays,
+            spread,
+            spreadPct,
+            rollAnnualPct,
+          };
+        }).filter(Boolean);
+
+        // 拼接 105 日（下季）与 ~50 日（隔季）历史每日基差 & 年化贴水序列
+        const idxDayMap = spotHistMap.get(p.code) || new Map();
+        const buildHistory = (roleKey) => {
+          const entry = futHistMap.get(`${p.code}:${roleKey}`);
+          const liveC = byRole[roleKey];
+          if (!entry) return [];
+          const { spec, rows } = entry;
+          const byDate = new Map();
+          for (const r of rows) {
+            const d = String(r.d || '');
+            const futClose = Number(r.c);
+            const idxClose = idxDayMap.get(d);
+            if (!d || !(futClose > 0) || !(idxClose > 0)) continue;
+            const dte = Math.max(1, daysUntil(spec.expiry, d));
+            const basis = Number((futClose - idxClose).toFixed(2));
+            const basisPct = Number(((basis / idxClose) * 100).toFixed(3));
+            const annualDiscountPct = Number(((-(basis / idxClose) * (365 / dte)) * 100).toFixed(2));
+            byDate.set(d, { date: d, spot: idxClose, futures: futClose, dte, basis, basisPct, annualDiscountPct });
+          }
+          // 补齐当日实时盘中点
+          if (liveC?.last && spotLast && liveC.quoteDate) {
+            byDate.set(liveC.quoteDate, {
+              date: liveC.quoteDate,
+              spot: spotLast,
+              futures: liveC.last,
+              dte: liveC.dte,
+              basis: liveC.basis,
+              basisPct: liveC.basisPct,
+              annualDiscountPct: liveC.annualDiscountPct,
+              live: true,
+            });
+          }
+          return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+        };
+
+        const histQ1 = buildHistory('q1');
+        const histQ2 = buildHistory('q2');
+
+        productsOut[p.code] = {
+          code: p.code,
+          name: p.name,
+          indexCode: p.indexLabel,
+          multiplier: p.multiplier,
+          marginRate: p.marginRate,
+          color: p.color,
+          primary: p.primary,
+          spot: {
+            price: spotLast,
+            open: spotOpen,
+            high: spotHigh,
+            low: spotLow,
+            prevClose: spotPrev,
+            changePct: spotChgPct,
+            quoteDate: spotDate,
+            quoteTime: spotTime,
+          },
+          contracts,
+          rollMatrix,
+          history: {
+            q1: histQ1,
+            q2: histQ2,
+          },
+          stats: {
+            q1: calcStats(histQ1, byRole.q1?.annualDiscountPct),
+            q2: calcStats(histQ2, byRole.q2?.annualDiscountPct),
+          },
+        };
+      }
+
+      const payload = {
+        asOfDate: today,
+        activeMonths,
+        products: productsOut,
+        source: '新浪中金所实时行情 + 指数日线',
+        fetchedAt: new Date().toISOString(),
+      };
+      globalThis.__cnFuturesCache = { ts: Date.now(), payload };
+      res.setHeader('Cache-Control', force ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=45');
+      return res.status(200).json({ ...payload, cached: false });
+    } catch (e) {
+      return res.status(502).json({ error: '股指期货贴水数据拉取失败', detail: e.message });
+    }
+  }
+
+  // ══════════════════════════════════════════════════
   // 云端数据同步（需密码）
   // ══════════════════════════════════════════════════
   if (!requirePassword('密码错误')) return;

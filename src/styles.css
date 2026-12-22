@@ -1972,6 +1972,191 @@ select{-webkit-appearance:none;appearance:none}
   }
 }
 
+/* ── IC / IM 股指期货滚贴水看板样式 ── */
+.fut-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.fut-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.fut-prod-card {
+  text-align: left;
+  padding: 14px 16px;
+  cursor: pointer;
+  border: 1px solid var(--line);
+  transition: border-color .18s ease, transform .18s ease, box-shadow .18s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fut-prod-card:hover {
+  border-color: rgba(45, 212, 191, .45);
+  transform: translateY(-1px);
+}
+.fut-prod-card.active {
+  border-color: rgba(45, 212, 191, .72);
+  box-shadow: 0 0 0 1px rgba(45, 212, 191, .28) inset;
+}
+.fut-prod-head,
+.fut-prod-spot,
+.fut-prod-main-metric,
+.fut-prod-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.fut-primary-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(45, 212, 191, .16);
+  color: #2dd4bf;
+}
+.fut-metric-k {
+  font-size: 10.5px;
+  color: var(--faint);
+  margin-bottom: 2px;
+}
+.fut-metric-v {
+  font-size: 21px;
+  font-weight: 700;
+  font-family: 'IBM Plex Mono', monospace;
+  line-height: 1.15;
+}
+.fut-pct-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.fut-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.fut-tables-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: 14px;
+}
+.fut-svg-chart {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.fut-chart-empty {
+  height: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--faint);
+  font-size: 12.5px;
+}
+.fut-chart-foot {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fut-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.fut-table th {
+  text-align: left;
+  padding: 8px 8px;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.fut-table td {
+  padding: 10px 8px;
+  border-bottom: 1px solid rgba(127, 145, 175, .1);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.fut-table td.mono {
+  font-family: 'IBM Plex Mono', monospace;
+}
+.fut-roll-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fut-roll-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.fut-calc-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fut-mini-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.fut-mini-input input {
+  width: 52px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: 'IBM Plex Mono', monospace;
+  font-weight: 600;
+  font-size: 12px;
+  text-align: right;
+}
+.fut-sim-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1120px) {
+  .fut-overview-grid,
+  .fut-sim-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .fut-charts-grid,
+  .fut-tables-grid {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 640px) {
+  .fut-overview-grid,
+  .fut-sim-kpis {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 5. 无障碍：尊重系统减弱动画偏好 */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
