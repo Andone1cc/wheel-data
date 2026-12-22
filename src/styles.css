@@ -2155,6 +2155,47 @@ select{-webkit-appearance:none;appearance:none}
   border-radius: 12px;
   border: 1px solid var(--line);
 }
+.fut-pick-box {
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.fut-pick-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.fut-pick-rank {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.fut-pick-rank.secondary {
+  background: rgba(245, 183, 49, .16);
+  color: #f5b731;
+}
+.fut-pick-note {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dim);
+}
+.fut-table-full {
+  width: 100%;
+  table-layout: auto;
+}
+.fut-table-full th,
+.fut-table-full td {
+  padding: 10px 6px;
+}
+.fut-roll-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
 .fut-held-bar {
   display: flex;
   justify-content: space-between;
@@ -2214,7 +2255,8 @@ select{-webkit-appearance:none;appearance:none}
 }
 @media (max-width: 1120px) {
   .fut-overview-grid,
-  .fut-sim-kpis {
+  .fut-sim-kpis,
+  .fut-roll-grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .fut-ai-grid,
@@ -2226,7 +2268,8 @@ select{-webkit-appearance:none;appearance:none}
 @media (max-width: 640px) {
   .fut-overview-grid,
   .fut-sim-kpis,
-  .fut-roll-mini-kpis {
+  .fut-roll-mini-kpis,
+  .fut-roll-grid-4 {
     grid-template-columns: 1fr;
   }
 }

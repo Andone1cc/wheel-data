@@ -439,7 +439,7 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
   const calcProd = data?.products?.[calcCode] || null;
   const calcContract = calcProd?.contracts?.find((c) => c.roleKey === calcRole) || calcProd?.contracts?.[3] || null;
 
-  // ── AI 建仓与品种优选建议引擎（自动评估 IM / IC 远月贴水与历史分位） ──
+  // ── AI 建仓与品种优选建议引擎（精简为首要/次要推荐，贴水阈值按 IM/IC 实盘常态校准） ──
   const entryAdvice = useMemo(() => {
     if (!data?.products) return null;
     const candidates = ['IM', 'IC']
@@ -454,9 +454,12 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
         const ann = q2.annualDiscountPct ?? 0;
         const pct = stQ2?.percentile ?? stQ1?.percentile ?? 50;
         const totalAlpha = ann + 0.75 * (Number(cashYieldPct) || 1.8) - 0.25;
-        // 综合性价比评分：贴水年化权重 65% + 历史分位权重 35%
-        const score = ann * 6.2 + pct * 0.35;
-        return { code, p, q2, q1, stQ2, stQ1, ann, pct, totalAlpha, score };
+        // 实盘黄金建仓阈值：IM 隔季 >= 12%（分批 >= 9.5%）；IC 隔季 >= 10.5%（分批 >= 8.5%）
+        const strongLine = code === 'IM' ? 12.0 : 10.5;
+        const okLine = code === 'IM' ? 9.5 : 8.5;
+        const tier = ann >= strongLine ? 'STRONG' : ann >= okLine ? 'MODERATE' : 'WAIT';
+        const score = ann * 6.5 + pct * 0.3;
+        return { code, p, q2, q1, stQ2, stQ1, ann, pct, totalAlpha, strongLine, okLine, tier, score };
       })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
@@ -465,53 +468,44 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
     const second = candidates[1] || null;
     if (!best) return null;
 
-    let level = 'WAIT';
     let badge = '⏳ 贴水偏薄 · 观望或先卖 Put';
     let toneColor = '#94a3b8';
     let badgeBg = 'rgba(148,163,184,0.14)';
-    let summary = `当前 ${best.code} 隔季年化贴水 ${best.ann.toFixed(2)}%（${best.pct}% 分位），贴水安全垫偏薄；暂不急于重仓滚期指，可先用 A 股虚值卖 Put 赚时间价值，等大跌贴水拉宽至 ≥ 9% 再切换滚远月。`;
-    let batchPlan = '建议先留现金吃息或用 20%–30% 仓位做保守卖 Put（|Delta| 0.05–0.12），等待贴水放大窗口。';
-
-    if (best.ann >= 10 && best.pct >= 60) {
-      level = 'STRONG';
-      badge = '🔥 强性价比建仓窗 · 优先滚远月';
+    if (best.tier === 'STRONG') {
+      badge = `🔥 黄金重仓窗（≥${best.strongLine}%）`;
       toneColor = '#3dd68c';
       badgeBg = 'rgba(61,214,140,0.16)';
-      summary = `当前 ${best.q2.code}（${best.p.name} 隔季，剩 ${best.q2.dte} 天）年化贴水高达 ${best.ann.toFixed(2)}%（近 ${best.stQ2?.count || 47} 日 ${best.pct}% 高分位），叠 75% 闲置现金息综合超额约 +${best.totalAlpha.toFixed(2)}%/年，属于高赔率建仓区间。`;
-      batchPlan = `可按 1 倍无杠杆分 2 批建仓：先在 ${best.q2.code} 买一/中间价（约 ${fmt(best.q2.bid1 || best.q2.last, 1)}）挂限价开 1 批；若盘中急跌贴水再拉宽 30–50 点补第 2 批。`;
-    } else if (best.ann >= 7.5 || best.pct >= 45) {
-      level = 'MODERATE';
-      badge = '✅ 贴水中性适中 · 可分批建仓';
+    } else if (best.tier === 'MODERATE') {
+      badge = `✅ 分批建仓窗（≥${best.okLine}%）`;
       toneColor = '#2dd4bf';
       badgeBg = 'rgba(45,212,191,0.16)';
-      summary = `当前 ${best.q2.code} 隔季年化贴水 ${best.ann.toFixed(2)}%（${best.pct}% 分位），含现金息综合超额约 +${best.totalAlpha.toFixed(2)}%/年，性价比适中，适合作为长期指数增强底仓逐步切入。`;
-      batchPlan = `建议先开 1 手 ${best.q2.code} 远月底仓（严控 1 倍无杠杆），剩余仓位留作逢大跌贴水放大时再加，或搭配小仓位卖虚值 Put 过渡。`;
     }
 
-    const pairNote = second
-      ? `次选对比：${second.q2.code}（${second.p.name} 隔季）年化贴水 ${second.ann.toFixed(2)}%（${second.pct}% 分位，含息 Alpha +${second.totalAlpha.toFixed(2)}%）。${best.ann - second.ann >= 0.6 ? `${best.code} 贴水显著更厚，弹性更高；偏稳健可各配一半分散风格。` : '两者贴水非常接近，偏稳健选 IC 中证500，偏高弹性选 IM 中证1000。'}`
-      : '';
-
-    const spreadPts = best.q2.ask1 && best.q2.bid1 ? Number((best.q2.ask1 - best.q2.bid1).toFixed(1)) : null;
+    const buildOneLiner = (item, isPrimary) => {
+      const cap = item.q2.notionalCny ? fmtWan(item.q2.notionalCny) : '—';
+      if (item.tier === 'STRONG') {
+        return `隔季贴水 ${item.ann.toFixed(2)}%（已破 ${item.strongLine}% 黄金线，含息 Alpha +${item.totalAlpha.toFixed(1)}%），1 倍备资 ${cap} 直接分批建满。`;
+      }
+      if (item.tier === 'MODERATE') {
+        return `隔季贴水 ${item.ann.toFixed(2)}%（${item.pct}% 分位，含息 Alpha +${item.totalAlpha.toFixed(1)}%），可先开底仓，若急跌破 ${item.strongLine}% 再加满（1手 ${cap}）。`;
+      }
+      return isPrimary
+        ? `隔季贴水 ${item.ann.toFixed(2)}% 偏薄，建议先做虚值卖 Put 过渡，等贴水拉宽至 ≥${item.okLine}% 再滚远月。`
+        : `隔季贴水 ${item.ann.toFixed(2)}%（含息 +${item.totalAlpha.toFixed(1)}%），暂作备选观察。`;
+    };
 
     return {
-      level,
       badge,
       toneColor,
       badgeBg,
       best,
       second,
-      summary,
-      batchPlan,
-      pairNote,
-      spreadPts,
-      oneLotNotional: best.q2.notionalCny,
-      oneLotMargin25: best.q2.notionalCny ? Math.round(best.q2.notionalCny * 0.25) : null,
-      oneLotIdle75: best.q2.notionalCny ? Math.round(best.q2.notionalCny * 0.75) : null,
+      bestNote: buildOneLiner(best, true),
+      secondNote: second ? buildOneLiner(second, false) : '',
     };
   }, [data, cashYieldPct]);
 
-  // ── AI 已持仓智能滚仓（移仓）诊断引擎 ──
+  // ── AI 已持仓智能滚仓（移仓）诊断引擎（精简版） ──
   const rollAdvice = useMemo(() => {
     const prod = data?.products?.[heldCfg.code];
     if (!prod?.contracts?.length) return null;
@@ -519,12 +513,9 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
     if (!held?.last) return null;
 
     const lots = Math.max(1, Number(heldCfg.lots) || 1);
-    const byRole = Object.fromEntries(prod.contracts.map((c) => [c.roleKey, c]));
-    const q1 = byRole.q1;
-    const q2 = byRole.q2;
     const pctQ2 = prod.stats?.q2?.percentile ?? 50;
+    const strongRollLine = heldCfg.code === 'IM' ? 11.5 : 10.0;
 
-    // 找出比当前持有合约更远的候选合约，计算「平近开远」独立展期年化
     const roleOrder = ['m1', 'm2', 'q1', 'q2'];
     const curPos = roleOrder.indexOf(held.roleKey);
     const fartherTargets = prod.contracts
@@ -535,69 +526,60 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
         const rollAnnualPct = prod.spot?.price
           ? Number(((-(spread / prod.spot.price) * (365 / extraDays)) * 100).toFixed(2))
           : 0;
-        const cashDelta = Math.round((far.last - held.last) * prod.multiplier * lots); // 负数 = 移仓到更低价远月释放现金
-        return { far, extraDays, spread, rollAnnualPct, cashDelta };
+        return { far, extraDays, spread, rollAnnualPct };
       })
       .sort((a, b) => {
-        // 优先选隔季 q2（低频），除非下季流动性明显压倒且年化高出 >1%
         if (a.far.roleKey === 'q2' && b.rollAnnualPct - a.rollAnnualPct < 1.0) return -1;
         if (b.far.roleKey === 'q2' && a.rollAnnualPct - b.rollAnnualPct < 1.0) return 1;
         return b.rollAnnualPct - a.rollAnnualPct;
       });
 
     const bestRoll = fartherTargets[0] || null;
-    let actionBadge = '✅ 继续持有 · 暂无需移仓';
+    let actionBadge = '✅ 安心持有';
     let toneColor = '#2dd4bf';
     let badgeBg = 'rgba(45,212,191,0.16)';
     let headline = '';
-    let reason = '';
-    let nextWindow = '';
+    let triggerText = '';
 
     if (held.roleKey === 'q2') {
-      actionBadge = '🛡️ 已在最优隔季远月 · 躺赢吃贴水';
+      actionBadge = '🛡️ 最优隔季 · 躺赢持有';
       toneColor = '#3dd68c';
       badgeBg = 'rgba(61,214,140,0.16)';
-      headline = `继续安心持有 ${held.code}（${lots} 手），当前无需任何移仓操作`;
-      reason = `${held.code} 已经是当前最远月隔季合约（剩 ${held.dte} 天，年化贴水 ${fmt(held.annualDiscountPct, 2)}%），展期摩擦成本最低。当下只需让剩余 75% 闲置资金持续滚国债逆回购 / 场内货基吃息。`;
-      nextWindow = `预计还有约 ${Math.max(15, held.dte - 30)} 天后（当 ${held.code} 剩 25–35 天、下一期新隔季合约放量时），再启动「平 ${held.code} → 开新隔季」移仓。`;
+      headline = `继续持有 ${held.code}（${lots} 手），无需移仓，75% 闲置资金持续滚逆回购/货基吃息。`;
+      triggerText = `剩余约 ${Math.max(15, held.dte - 30)} 天后（DTE 降至 25–35 天）再滚向新隔季`;
     } else if (held.dte <= 10 && bestRoll) {
-      actionBadge = '🚨 临近交割 · 建议立即平近开远';
+      actionBadge = '🚨 临近交割 · 立即移仓';
       toneColor = '#f87171';
       badgeBg = 'rgba(248,113,113,0.16)';
-      headline = `立即执行：平多 ${held.code}（${lots} 手）→ 开多 ${bestRoll.far.code}（${lots} 手）`;
-      reason = `${held.code} 距交割仅剩 ${held.dte} 天，临近交割日流动性衰减且基差已基本收敛完毕。现在滚入 ${bestRoll.far.code} 可延长锁定期 +${bestRoll.extraDays} 天，跨期价差 ${bestRoll.spread} 点，展期独立年化 ${fmtPct(bestRoll.rollAnnualPct, 2)}。`;
-      nextWindow = '务必避开交割日最后 2 小时，建议今天盘中流动性高峰（10:00–11:15 / 13:30–14:40）完成移仓。';
+      headline = `立刻平多 ${held.code} → 开多 ${bestRoll.far.code}（${lots} 手），跨期价差 ${bestRoll.spread} 点，展期独立年化 ${fmtPct(bestRoll.rollAnnualPct, 2)}。`;
+      triggerText = '今天 10:00–11:15 或 13:30–14:40 用跨期移仓单完成';
     } else if ((held.roleKey === 'm1' || held.roleKey === 'm2') && bestRoll) {
-      if (bestRoll.rollAnnualPct >= 9.5 || pctQ2 >= 65) {
-        actionBadge = '⚡ 远月贴水偏厚 · 建议提前滚向远月';
+      if (bestRoll.rollAnnualPct >= strongRollLine - 1.5 || pctQ2 >= 65) {
+        actionBadge = '⚡ 建议提前滚远月';
         toneColor = '#f5b731';
         badgeBg = 'rgba(245,183,49,0.16)';
-        headline = `趁贴水丰厚提前移仓：平 ${held.code} → 开 ${bestRoll.far.code}（${lots} 手）`;
-        reason = `${held.code} 仅剩 ${held.dte} 天且很快面临展期；当前滚到 ${bestRoll.far.code} 跨期价差 ${bestRoll.spread} 点，展期独立年化高达 ${fmtPct(bestRoll.rollAnnualPct, 2)}（隔季处于 ${pctQ2}% 历史分位），提前锁定远月厚贴水非常划算。`;
-        nextWindow = `若想多吃几天近月快速收敛，最晚也要在 ${held.code} 剩 7–10 天前完成平近开远。`;
+        headline = `趁远月贴水丰厚，平 ${held.code} → 开 ${bestRoll.far.code}（${lots} 手），锁住 +${bestRoll.rollAnnualPct.toFixed(2)}% 展期年化。`;
+        triggerText = `最晚在 ${held.code} 剩 7–10 天前完成移仓`;
       } else {
-        actionBadge = '⏳ 先吃近月收敛 · 择机滚向远月';
+        actionBadge = '⏳ 先吃近月收敛';
         toneColor = '#2dd4bf';
         badgeBg = 'rgba(45,212,191,0.16)';
-        headline = `暂持有 ${held.code}，等距交割 7–10 天或远月年化跳升至 ≥ 10% 再滚 ${bestRoll.far.code}`;
-        reason = `${held.code} 还有 ${held.dte} 天到期（当前剩余年化贴水 ${fmt(held.annualDiscountPct, 2)}%），而滚向 ${bestRoll.far.code} 的展期年化为 ${fmtPct(bestRoll.rollAnnualPct, 2)}，暂不急于立刻切换。`;
-        nextWindow = `盯盘触发点：① ${held.code} 剩余 ≤ 10 天；或 ② 市场回调带动 ${bestRoll.far.code} 展期年化冲破 10% 时立刻提前滚仓。`;
+        headline = `暂持有 ${held.code}（剩 ${held.dte} 天），等距交割 7–10 天或远月展期年化 ≥ ${strongRollLine}% 再滚 ${bestRoll.far.code}。`;
+        triggerText = `DTE ≤ 10 天 或 展期年化 ≥ ${strongRollLine}%`;
       }
     } else if (held.roleKey === 'q1' && bestRoll) {
-      if (bestRoll.rollAnnualPct >= 10.5 && pctQ2 >= 65) {
-        actionBadge = '🔁 下季→隔季展期很肥 · 可顺势前滚';
+      if (bestRoll.rollAnnualPct >= strongRollLine && pctQ2 >= 60) {
+        actionBadge = '🔁 可顺势前滚隔季';
         toneColor = '#3dd68c';
         badgeBg = 'rgba(61,214,140,0.16)';
-        headline = `可分批前滚：平 ${held.code} → 开 ${bestRoll.far.code}（锁定 +${bestRoll.rollAnnualPct.toFixed(2)}% 展期年化）`;
-        reason = `虽然 ${held.code} 还有 ${held.dte} 天到期、不急于交割，但当下「${held.code} → ${bestRoll.far.code}」的跨期展期独立年化达到 ${fmtPct(bestRoll.rollAnnualPct, 2)}（隔季 ${pctQ2}% 高分位），提前滚到隔季能把多出来的 +${bestRoll.extraDays} 天贴水提前锁死。`;
-        nextWindow = `也可选择只滚一半仓位到 ${bestRoll.far.code}，另一半留 ${held.code} 等 DTE 降至 25–30 天再滚，兼顾流动性与远月高贴水。`;
+        headline = `「${held.code} → ${bestRoll.far.code}」展期独立年化 ${fmtPct(bestRoll.rollAnnualPct, 2)}，可分批平近开远锁死 +${bestRoll.extraDays} 天高贴水。`;
+        triggerText = '可先滚一半仓位，另一半等 DTE ≤ 25 天再滚';
       } else {
-        actionBadge = '✅ 安心持有下季主力 · 暂无需折腾';
+        actionBadge = '✅ 安心持有下季主力';
         toneColor = '#2dd4bf';
         badgeBg = 'rgba(45,212,191,0.16)';
-        headline = `继续持有 ${held.code}（${lots} 手，剩 ${held.dte} 天），暂无需移仓`;
-        reason = `${held.code} 是当前成交/持仓最活跃的主力合约，剩余天数充裕（${held.dte} 天），当前剩余年化贴水 ${fmt(held.annualDiscountPct, 2)}%，没必要为小幅差价付出双边滑点。`;
-        nextWindow = `下次移仓触发线：等 ${held.code} 剩余 ≤ 25 天，或「${held.code} → ${bestRoll.far.code}」展期年化升至 ≥ 10.5% 时再滚动到隔季。`;
+        headline = `继续持有 ${held.code}（${lots} 手，剩 ${held.dte} 天），流动性最好，暂无需付出双边滑点移仓。`;
+        triggerText = `DTE ≤ 25 天 或 展期年化 ≥ ${strongRollLine}%`;
       }
     }
 
@@ -606,15 +588,11 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
       held,
       lots,
       bestRoll,
-      q1,
-      q2,
       actionBadge,
       toneColor,
       badgeBg,
       headline,
-      reason,
-      nextWindow,
-      heldNotional: held.notionalCny ? held.notionalCny * lots : null,
+      triggerText,
     };
   }, [data, heldCfg]);
 
@@ -786,93 +764,78 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
         })}
       </div>
 
-      {/* AI 建议双卡：左（新开仓与品种优选建议）+ 右（已持有合约 · 智能滚仓/移仓诊断） */}
+      {/* AI 建议双卡（精简直给版）：左（首要 & 次要推荐）+ 右（已持有合约滚仓指令） */}
       {data && entryAdvice && rollAdvice && (
         <div className="fut-ai-grid">
-          {/* 左卡：AI 新开仓建议 */}
+          {/* 左卡：首要 & 次要推荐 */}
           <div className="glass-card opt-section-card fut-ai-card">
-            <div className="opt-section-head" style={{ marginBottom: 10 }}>
-              <div>
-                <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: entryAdvice.toneColor }} />
-                  <span>AI 滚贴水建仓建议</span>
-                  <span className="fut-pct-pill" style={{ background: entryAdvice.badgeBg, color: entryAdvice.toneColor }}>
-                    {entryAdvice.badge}
-                  </span>
-                </div>
-                <div className="opt-section-desc">
-                  综合当前 IM / IC 隔季年化贴水、历史分位与 75% 闲置现金息自动生成实时操作建议。
-                </div>
+            <div className="opt-section-head" style={{ marginBottom: 8 }}>
+              <div className="opt-section-title">
+                <span className="opt-section-bar" style={{ background: entryAdvice.toneColor }} />
+                <span>AI 建仓推荐</span>
+                <span className="fut-pct-pill" style={{ background: entryAdvice.badgeBg, color: entryAdvice.toneColor }}>
+                  {entryAdvice.badge}
+                </span>
               </div>
             </div>
 
-            <div className="fut-ai-verdict" style={{ borderColor: `${entryAdvice.toneColor}44`, background: `${entryAdvice.toneColor}0d` }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink)', marginBottom: 4 }}>
-                首选标的：{entryAdvice.best.q2.code}（{entryAdvice.best.p.name} · 隔季 {entryAdvice.best.q2.dte}天）
+            <div className="fut-pick-box primary" style={{ borderColor: `${entryAdvice.toneColor}55`, background: `${entryAdvice.toneColor}0e` }}>
+              <div className="fut-pick-head">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                  <span className="fut-pick-rank" style={{ background: entryAdvice.badgeBg, color: entryAdvice.toneColor }}>首要推荐</span>
+                  <strong style={{ fontSize: 14, color: 'var(--ink)' }}>{entryAdvice.best.q2.code}</strong>
+                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>{entryAdvice.best.p.name} · 隔季 {entryAdvice.best.q2.dte}d</span>
+                </div>
+                <strong style={{ fontSize: 16, fontFamily: 'IBM Plex Mono, monospace', color: '#3dd68c' }}>
+                  {entryAdvice.best.ann.toFixed(2)}%
+                </strong>
               </div>
-              <div style={{ fontSize: 12, color: 'var(--dim)', lineHeight: 1.6 }}>
-                {entryAdvice.summary}
-              </div>
+              <p className="fut-pick-note">{entryAdvice.bestNote}</p>
             </div>
 
-            <div className="fut-ai-steps">
-              <div className="fut-ai-step">
-                <span className="fut-step-num">1</span>
-                <div>
-                  <strong>1 倍满额资金配比（严禁加杠杆）</strong>
-                  <p>
-                    1 手 {entryAdvice.best.q2.code} 名义本金约 <b>{fmtWan(entryAdvice.oneLotNotional)}</b>：期货账户放 <b>{fmtWan(entryAdvice.oneLotMargin25)}</b>（25%，含保证金与抗暴跌缓冲），其余 <b>{fmtWan(entryAdvice.oneLotIdle75)}</b>（75%）买场内货基 / 国债逆回购吃息。
-                  </p>
+            {entryAdvice.second && (
+              <div className="fut-pick-box">
+                <div className="fut-pick-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <span className="fut-pick-rank secondary">次要推荐</span>
+                    <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>{entryAdvice.second.q2.code}</strong>
+                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>{entryAdvice.second.p.name} · 隔季 {entryAdvice.second.q2.dte}d</span>
+                  </div>
+                  <strong style={{ fontSize: 15, fontFamily: 'IBM Plex Mono, monospace', color: '#f5b731' }}>
+                    {entryAdvice.second.ann.toFixed(2)}%
+                  </strong>
                 </div>
+                <p className="fut-pick-note">{entryAdvice.secondNote}</p>
               </div>
-              <div className="fut-ai-step">
-                <span className="fut-step-num">2</span>
-                <div>
-                  <strong>分批限价建仓与盘口把控</strong>
-                  <p>
-                    {entryAdvice.batchPlan}
-                    {entryAdvice.spreadPts != null ? `（当前盘口买卖一档价差约 ${entryAdvice.spreadPts} 点，切忌市价扫单。）` : ''}
-                  </p>
-                </div>
-              </div>
-              <div className="fut-ai-step">
-                <span className="fut-step-num">3</span>
-                <div>
-                  <strong>品种对比与卖 Put 搭配</strong>
-                  <p>{entryAdvice.pairNote}</p>
-                </div>
-              </div>
+            )}
+
+            <div style={{ fontSize: 11, color: 'var(--faint)', marginTop: 2 }}>
+              📏 参考阈值：<b>IM ≥ 12%</b> / <b>IC ≥ 10.5%</b> 属黄金重仓窗；<b>IM ≥ 9.5%</b> / <b>IC ≥ 8.5%</b> 适合 1 倍分批建底仓（25%期货 + 75%货基）。
             </div>
           </div>
 
-          {/* 右卡：AI 已持有合约滚仓/移仓诊断 */}
+          {/* 右卡：已持有合约滚仓诊断（精简版） */}
           <div className="glass-card opt-section-card fut-ai-card">
-            <div className="opt-section-head" style={{ marginBottom: 10 }}>
-              <div>
-                <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: rollAdvice.toneColor }} />
-                  <span>已持有合约 · AI 滚仓诊断</span>
-                  <span className="fut-pct-pill" style={{ background: rollAdvice.badgeBg, color: rollAdvice.toneColor }}>
-                    {rollAdvice.actionBadge}
-                  </span>
-                </div>
-                <div className="opt-section-desc">
-                  选择你当前持有的多单合约，实时判断「继续持有 / 立即移仓 / 趁高贴水前滚」。
-                </div>
+            <div className="opt-section-head" style={{ marginBottom: 8 }}>
+              <div className="opt-section-title">
+                <span className="opt-section-bar" style={{ background: rollAdvice.toneColor }} />
+                <span>已持仓 · 滚仓建议</span>
+                <span className="fut-pct-pill" style={{ background: rollAdvice.badgeBg, color: rollAdvice.toneColor }}>
+                  {rollAdvice.actionBadge}
+                </span>
               </div>
             </div>
 
-            {/* 持仓选择器（持久化保存） */}
             <div className="fut-held-bar">
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                 {PRODUCT_ORDER.map((c) => chipBtn(heldCfg.code === c, () => updateHeldCfg({ code: c }), c, `hc-${c}`))}
               </div>
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
                 {(rollAdvice.prod.contracts || []).map((c) =>
-                  chipBtn(heldCfg.roleKey === c.roleKey, () => updateHeldCfg({ roleKey: c.roleKey }), `${c.role} ${c.month.slice(2)}`, `hr-${c.roleKey}`)
+                  chipBtn(heldCfg.roleKey === c.roleKey, () => updateHeldCfg({ roleKey: c.roleKey }), `${c.role}${c.month.slice(2)}`, `hr-${c.roleKey}`)
                 )}
                 <label className="fut-mini-input">
-                  <span>手数</span>
+                  <span>手</span>
                   <input
                     type="number"
                     min="1"
@@ -884,51 +847,22 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
               </div>
             </div>
 
-            {/* 滚仓核心指令 */}
-            <div className="fut-ai-verdict" style={{ borderColor: `${rollAdvice.toneColor}44`, background: `${rollAdvice.toneColor}0d` }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink)', marginBottom: 4 }}>
+            <div className="fut-pick-box primary" style={{ borderColor: `${rollAdvice.toneColor}55`, background: `${rollAdvice.toneColor}0e` }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)', lineHeight: 1.55 }}>
                 {rollAdvice.headline}
               </div>
-              <div style={{ fontSize: 12, color: 'var(--dim)', lineHeight: 1.6 }}>
-                {rollAdvice.reason}
+              <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 6, fontSize: 11.5, fontFamily: 'IBM Plex Mono, monospace', color: 'var(--dim)' }}>
+                <span>持仓 <b>{rollAdvice.held.code}</b> 剩 {rollAdvice.held.dte}d ({fmt(rollAdvice.held.annualDiscountPct, 2)}%)</span>
+                {rollAdvice.bestRoll && (
+                  <span style={{ color: '#3dd68c' }}>
+                    → {rollAdvice.bestRoll.far.code} 展期 <b>+{rollAdvice.bestRoll.rollAnnualPct.toFixed(2)}%</b>
+                  </span>
+                )}
               </div>
             </div>
 
-            {/* 滚仓参数对照 */}
-            <div className="fut-roll-mini-kpis">
-              <div className="opt-strat-metric">
-                <span>当前持仓（{rollAdvice.held.code}）</span>
-                <strong>剩 {rollAdvice.held.dte}天 · {fmt(rollAdvice.held.annualDiscountPct, 2)}%</strong>
-              </div>
-              <div className="opt-strat-metric">
-                <span>名义敞口（{rollAdvice.lots} 手）</span>
-                <strong>{fmtWan(rollAdvice.heldNotional)}</strong>
-              </div>
-              <div className="opt-strat-metric">
-                <span>{rollAdvice.bestRoll ? `目标远月（${rollAdvice.bestRoll.far.code}）` : '已是最远隔季'}</span>
-                <strong style={{ color: '#3dd68c' }}>
-                  {rollAdvice.bestRoll ? `展期 +${rollAdvice.bestRoll.rollAnnualPct.toFixed(2)}%` : `剩 ${rollAdvice.held.dte}天`}
-                </strong>
-              </div>
-            </div>
-
-            <div className="fut-ai-steps" style={{ marginTop: 10 }}>
-              <div className="fut-ai-step">
-                <span className="fut-step-num">⏱</span>
-                <div>
-                  <strong>下次滚仓时间窗</strong>
-                  <p>{rollAdvice.nextWindow}</p>
-                </div>
-              </div>
-              <div className="fut-ai-step">
-                <span className="fut-step-num">⚙</span>
-                <div>
-                  <strong>低滑点安全移仓 3 步法</strong>
-                  <p>
-                    ① 优先使用期货软件<b>「跨期移仓 / 组合指令单」</b>同步平近开远，零单边敞口风险；② 手动操作选 <b>10:00–11:15</b> 或 <b>13:30–14:40</b> 流动性高峰，先开远月再平近月（保证金充足时）逐手对倒；③ 严禁拖到交割日最后 2 小时。
-                  </p>
-                </div>
-              </div>
+            <div style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.5 }}>
+              ⏱ <b>触发线：</b>{rollAdvice.triggerText} · 优先用期货软件<b>跨期移仓单</b>同步平近开远，避开开收盘 5 分钟。
             </div>
           </div>
         </div>
@@ -993,123 +927,115 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
         </div>
       )}
 
-      {/* 明细表：4 合约实时基差表 + 跨期展期（平近开远）测算 */}
+      {/* 整行铺满：4 合约实时基差明细（零左右滚动） */}
       {activeProd && (
-        <div className="fut-tables-grid">
-          <div className="glass-card opt-section-card">
-            <div className="opt-section-head" style={{ marginBottom: 12 }}>
-              <div className="opt-section-title">
-                <span className="opt-section-bar" style={{ background: activeProd.color }} />
-                <span>{activeProd.code}（{activeProd.name}）4 合约实时基差明细</span>
-                <span className="opt-section-tag" style={{ color: activeProd.color, borderColor: `${activeProd.color}55` }}>
-                  乘数 ¥{activeProd.multiplier}/点 · 现货 {fmt(activeProd.spot?.price, 2)}
-                </span>
-              </div>
-            </div>
-            <div style={{ overflowX: 'auto' }}>
-              <table className="fut-table">
-                <thead>
-                  <tr>
-                    <th>合约 / 角色</th>
-                    <th>交割日 (DTE)</th>
-                    <th>期货现价</th>
-                    <th>基差 (点)</th>
-                    <th>绝对贴水</th>
-                    <th>年化贴水 (Alpha)</th>
-                    <th>1手本金 / 保证金</th>
-                    <th>成交 / 持仓</th>
-                    <th>建议定位</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {activeProd.contracts.map((c) => {
-                    const isDiscount = (c.basis ?? 0) < 0;
-                    const tag = c.roleKey === 'q2'
-                      ? { txt: '⭐ 远月低频滚贴水', color: '#3dd68c', bg: 'rgba(61,214,140,0.14)' }
-                      : c.roleKey === 'q1'
-                        ? { txt: '主力高流动性', color: '#2dd4bf', bg: 'rgba(45,212,191,0.14)' }
-                        : c.roleKey === 'm1'
-                          ? { txt: c.dte <= 10 ? '临近交割移仓' : '短周期收敛', color: '#f5b731', bg: 'rgba(245,183,49,0.14)' }
-                          : { txt: '次月过渡', color: 'var(--dim)', bg: 'rgba(148,163,184,0.12)' };
-                    return (
-                      <tr key={c.code}>
-                        <td>
-                          <strong style={{ color: 'var(--ink)' }}>{c.code}</strong>
-                          <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--dim)' }}>{c.role}</span>
-                        </td>
-                        <td className="mono">
-                          {c.expiry} <span style={{ color: 'var(--faint)' }}>({c.dte}d)</span>
-                        </td>
-                        <td className="mono">
-                          <strong>{fmt(c.last, 1)}</strong>
-                          {c.changePct != null && (
-                            <span style={{ marginLeft: 6, fontSize: 11, color: c.changePct >= 0 ? '#f87171' : '#3dd68c' }}>
-                              {fmtPct(c.changePct, 2)}
-                            </span>
-                          )}
-                        </td>
-                        <td className="mono" style={{ color: isDiscount ? '#3dd68c' : '#f87171', fontWeight: 600 }}>
-                          {c.basis != null ? `${c.basis > 0 ? '+' : ''}${fmt(c.basis, 1)}` : '—'}
-                        </td>
-                        <td className="mono" style={{ color: isDiscount ? '#3dd68c' : '#f87171' }}>
-                          {fmtPct(c.basisPct, 2)}
-                        </td>
-                        <td className="mono">
-                          <strong style={{ fontSize: 13.5, color: (c.annualDiscountPct ?? 0) >= 8 ? '#3dd68c' : 'var(--ink)' }}>
-                            {c.annualDiscountPct != null ? `${fmt(c.annualDiscountPct, 2)}%` : '—'}
-                          </strong>
-                        </td>
-                        <td className="mono" style={{ fontSize: 11.5 }}>
-                          {fmtWan(c.notionalCny)} <span style={{ color: 'var(--faint)' }}>/ {fmtWan(c.marginEstCny)}</span>
-                        </td>
-                        <td className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          {fmt(c.volume, 0)} / {fmt(c.openInterest, 0)}
-                        </td>
-                        <td>
-                          <span className="fut-pct-pill" style={{ color: tag.color, background: tag.bg }}>{tag.txt}</span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+        <div className="glass-card opt-section-card">
+          <div className="opt-section-head" style={{ marginBottom: 10 }}>
+            <div className="opt-section-title">
+              <span className="opt-section-bar" style={{ background: activeProd.color }} />
+              <span>{activeProd.code}（{activeProd.name}）4 合约实时基差明细</span>
+              <span className="opt-section-tag" style={{ color: activeProd.color, borderColor: `${activeProd.color}55` }}>
+                乘数 ¥{activeProd.multiplier}/点 · 现货 {fmt(activeProd.spot?.price, 2)}
+              </span>
             </div>
           </div>
+          <table className="fut-table fut-table-full">
+            <thead>
+              <tr>
+                <th>合约 / 角色</th>
+                <th>交割日 (DTE)</th>
+                <th>期货现价</th>
+                <th>基差 (点)</th>
+                <th>绝对贴水</th>
+                <th>年化贴水 (Alpha)</th>
+                <th>1手本金 / 保证金</th>
+                <th>成交 / 持仓</th>
+                <th>建议定位</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activeProd.contracts.map((c) => {
+                const isDiscount = (c.basis ?? 0) < 0;
+                const tag = c.roleKey === 'q2'
+                  ? { txt: '⭐ 远月滚贴水', color: '#3dd68c', bg: 'rgba(61,214,140,0.14)' }
+                  : c.roleKey === 'q1'
+                    ? { txt: '主力高流动', color: '#2dd4bf', bg: 'rgba(45,212,191,0.14)' }
+                    : c.roleKey === 'm1'
+                      ? { txt: c.dte <= 10 ? '临近交割' : '短周期收敛', color: '#f5b731', bg: 'rgba(245,183,49,0.14)' }
+                      : { txt: '次月过渡', color: 'var(--dim)', bg: 'rgba(148,163,184,0.12)' };
+                return (
+                  <tr key={c.code}>
+                    <td>
+                      <strong style={{ color: 'var(--ink)' }}>{c.code}</strong>
+                      <span style={{ marginLeft: 5, fontSize: 11, color: 'var(--dim)' }}>{c.role}</span>
+                    </td>
+                    <td className="mono">
+                      {c.expiry} <span style={{ color: 'var(--faint)' }}>({c.dte}d)</span>
+                    </td>
+                    <td className="mono">
+                      <strong>{fmt(c.last, 1)}</strong>
+                      {c.changePct != null && (
+                        <span style={{ marginLeft: 5, fontSize: 11, color: c.changePct >= 0 ? '#f87171' : '#3dd68c' }}>
+                          {fmtPct(c.changePct, 2)}
+                        </span>
+                      )}
+                    </td>
+                    <td className="mono" style={{ color: isDiscount ? '#3dd68c' : '#f87171', fontWeight: 600 }}>
+                      {c.basis != null ? `${c.basis > 0 ? '+' : ''}${fmt(c.basis, 1)}` : '—'}
+                    </td>
+                    <td className="mono" style={{ color: isDiscount ? '#3dd68c' : '#f87171' }}>
+                      {fmtPct(c.basisPct, 2)}
+                    </td>
+                    <td className="mono">
+                      <strong style={{ fontSize: 13.5, color: (c.annualDiscountPct ?? 0) >= 8 ? '#3dd68c' : 'var(--ink)' }}>
+                        {c.annualDiscountPct != null ? `${fmt(c.annualDiscountPct, 2)}%` : '—'}
+                      </strong>
+                    </td>
+                    <td className="mono" style={{ fontSize: 11.5 }}>
+                      {fmtWan(c.notionalCny)} <span style={{ color: 'var(--faint)' }}>/ {fmtWan(c.marginEstCny)}</span>
+                    </td>
+                    <td className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                      {fmt(c.volume, 0)} / {fmt(c.openInterest, 0)}
+                    </td>
+                    <td>
+                      <span className="fut-pct-pill" style={{ color: tag.color, background: tag.bg }}>{tag.txt}</span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
 
-          <div className="glass-card opt-section-card">
-            <div className="opt-section-head" style={{ marginBottom: 12 }}>
-              <div className="opt-section-title">
-                <span className="opt-section-bar" style={{ background: '#f5b731' }} />
-                <span>跨期展期测算（平近开远）</span>
-              </div>
-              <div className="opt-section-desc">
-                测算当下把近月多单「移仓到远月」多锁定这段时间的独立年化贴水率。
-              </div>
+      {/* 整行 4 列平铺：跨期展期测算（平近开远） */}
+      {activeProd && (
+        <div className="glass-card opt-section-card">
+          <div className="opt-section-head" style={{ marginBottom: 10 }}>
+            <div className="opt-section-title">
+              <span className="opt-section-bar" style={{ background: '#f5b731' }} />
+              <span>{activeProd.code} 跨期展期测算（平近开远独立年化）</span>
             </div>
-            <div className="fut-roll-list">
-              {(activeProd.rollMatrix || []).map((rm) => (
-                <div key={rm.key} className="fut-roll-item">
-                  <div>
-                    <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-                      {rm.fromCode} → {rm.toCode}
-                      <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 400, color: 'var(--dim)' }}>{rm.label}</span>
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--faint)', marginTop: 3, fontFamily: 'IBM Plex Mono, monospace' }}>
-                      跨期价差 {fmt(rm.spread, 1)} 点 ({fmtPct(rm.spreadPct, 2)}) · 展期 +{rm.extraDays} 天
-                    </div>
+          </div>
+          <div className="fut-roll-grid-4">
+            {(activeProd.rollMatrix || []).map((rm) => (
+              <div key={rm.key} className="fut-roll-item">
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
+                    {rm.fromCode} → {rm.toCode}
                   </div>
-                  <div style={{ textAlign: 'right' }}>
-                    <div style={{ fontSize: 10.5, color: 'var(--faint)' }}>展期独立年化</div>
-                    <strong style={{ fontSize: 15, fontFamily: 'IBM Plex Mono, monospace', color: rm.rollAnnualPct >= 8 ? '#3dd68c' : '#f5b731' }}>
-                      {rm.rollAnnualPct >= 0 ? '+' : ''}{fmt(rm.rollAnnualPct, 2)}%
-                    </strong>
+                  <div style={{ fontSize: 11, color: 'var(--faint)', marginTop: 3, fontFamily: 'IBM Plex Mono, monospace' }}>
+                    价差 {fmt(rm.spread, 1)} 点 · +{rm.extraDays}天
                   </div>
                 </div>
-              ))}
-            </div>
-            <div className="opt-card-note" style={{ marginTop: 12 }}>
-              💡 <strong>移仓纪律</strong>：当「下季 → 隔季」或「当月 → 隔季」的展期独立年化处于高位（如 IM ≥ 10%、IC ≥ 8%），且近月距交割仅剩 5–10 个交易日时，执行平近开远最划算，全年只需移仓 2–3 次。
-            </div>
+                <div style={{ textAlign: 'right' }}>
+                  <div style={{ fontSize: 10, color: 'var(--faint)' }}>展期年化</div>
+                  <strong style={{ fontSize: 15, fontFamily: 'IBM Plex Mono, monospace', color: rm.rollAnnualPct >= 10 ? '#3dd68c' : '#f5b731' }}>
+                    {rm.rollAnnualPct >= 0 ? '+' : ''}{fmt(rm.rollAnnualPct, 2)}%
+                  </strong>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
