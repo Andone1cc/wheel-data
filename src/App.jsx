@@ -3174,20 +3174,20 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
   const [optType,setOptType]=useState('P');
   const [minDte,setMinDte]=useState('15');
   const [maxDte,setMaxDte]=useState('75');
-  const [minAbsDelta,setMinAbsDelta]=useState('0.02');
+  const [minAbsDelta,setMinAbsDelta]=useState('0.01');
   const [maxAbsDelta,setMaxAbsDelta]=useState('0.22');
   const [minOptIv,setMinOptIv]=useState('10');
   const [maxOptIv,setMaxOptIv]=useState('100');
   const [minAnnual,setMinAnnual]=useState('4');
   const [minOi,setMinOi]=useState('20');
   const [appliedFilter,setAppliedFilter]=useState({
-    preset:'put',optType:'P',minDte:'15',maxDte:'75',minAbsDelta:'0.02',maxAbsDelta:'0.22',
+    preset:'put',optType:'P',minDte:'15',maxDte:'75',minAbsDelta:'0.01',maxAbsDelta:'0.22',
     minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'20',
   });
   const [filtersOpen,setFiltersOpen]=useState(true);
   const [selectedSymbols,setSelectedSymbols]=useState(['510500','588000','MO']);
-  const [sortCol,setSortCol]=useState('annualPct');
-  const [sortDir,setSortDir]=useState('desc');
+  const [sortCol,setSortCol]=useState('absDelta');
+  const [sortDir,setSortDir]=useState('asc');
 
   const [scanRows,setScanRows]=useState([]);
   const [scanLoading,setScanLoading]=useState(false);
@@ -3343,11 +3343,11 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
     setPreset(key);
     let nextF;
     if(key==='put'){
-      nextF={preset:'put',optType:'P',minDte:'15',maxDte:'75',minAbsDelta:'0.02',maxAbsDelta:'0.22',minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'20'};
+      nextF={preset:'put',optType:'P',minDte:'15',maxDte:'75',minAbsDelta:'0.01',maxAbsDelta:'0.22',minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'20'};
     }else if(key==='call'){
       nextF={preset:'call',optType:'C',minDte:'10',maxDte:'55',minAbsDelta:'0.08',maxAbsDelta:'0.32',minOptIv:'10',maxOptIv:'100',minAnnual:'4',minOi:'10'};
     }else{
-      nextF={preset:'all',optType:'ALL',minDte:'7',maxDte:'90',minAbsDelta:'0.02',maxAbsDelta:'0.40',minOptIv:'0',maxOptIv:'150',minAnnual:'3',minOi:'0'};
+      nextF={preset:'all',optType:'ALL',minDte:'7',maxDte:'90',minAbsDelta:'0.01',maxAbsDelta:'0.40',minOptIv:'0',maxOptIv:'150',minAnnual:'3',minOi:'0'};
     }
     setOptType(nextF.optType);setMinDte(nextF.minDte);setMaxDte(nextF.maxDte);
     setMinAbsDelta(nextF.minAbsDelta);setMaxAbsDelta(nextF.maxAbsDelta);
@@ -3387,8 +3387,10 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
     }
     const dir=sortDir==='asc'?1:-1;
     rows.sort((a,b)=>{
-      const av=a[sortCol]??-Infinity,bv=b[sortCol]??-Infinity;
-      return (av===bv?0:(av>bv?1:-1))*dir;
+      const av=a[sortCol]??(sortDir==='asc'?Infinity:-Infinity);
+      const bv=b[sortCol]??(sortDir==='asc'?Infinity:-Infinity);
+      if(av!==bv)return (av>bv?1:-1)*dir;
+      return (b.annualPct??-Infinity)-(a.annualPct??-Infinity);
     });
     const labels={dte:'DTE 范围',delta:'|Delta| 范围',iv:'合约 IV',annual:'潜在年化',oi:'持仓量 OI'};
     const topReasons=Object.entries(rej).filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v])=>`${labels[k]} 过滤 ${v} 条`);
@@ -3522,7 +3524,7 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
 
   const toggleSort=(col)=>{
     if(sortCol===col)setSortDir(d=>d==='desc'?'asc':'desc');
-    else{setSortCol(col);setSortDir('desc');}
+    else{setSortCol(col);setSortDir(col==='absDelta'?'asc':'desc');}
   };
   const thBtn=(label,col)=>(
     <button onClick={()=>toggleSort(col)} style={{background:'none',border:'none',padding:0,cursor:'pointer',color:sortCol===col?ACC.amber:V('faint'),fontSize:11,fontWeight:600,fontFamily:'IBM Plex Mono,monospace',display:'inline-flex',alignItems:'center',gap:3}}>
