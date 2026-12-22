@@ -4178,12 +4178,15 @@ module.exports = async function handler(req, res) {
     ];
 
     try {
-      // 1. 并行拉取实时现货指数（腾讯 qt.gtimg.cn，Vercel hkg1 实测畅通）+ 新浪历史日线 + 尝试 hq.sinajs.cn
-      const sinaKeys = [
-        ...PRODUCTS.map((p) => p.indexCode),
-        ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
-      ];
-      const allContractCodes = PRODUCTS.flatMap((p) => activeMonths.map((am) => `${p.code}${am.month.slice(2)}`));
+      // 1. 仅需 2 个轻量实时请求：腾讯 qt.gtimg.cn（4大现货指数）+ 东方财富中金所列表（1次返回全部 16 个活跃期指合约）
+      //    同时缓存历史日线 10 分钟，避免频繁请求新浪历史接口触发云端限流
+      if (!globalThis.__cnFuturesHistCache) globalThis.__cnFuturesHistCache = { ts: 0, key: '', spotHistMap: null, futHistMap: null };
+      const histCacheKey = activeMonths.map((m) => m.month).join(',');
+      const histFresh =
+        globalThis.__cnFuturesHistCache.spotHistMap &&
+        globalThis.__cnFuturesHistCache.futHistMap &&
+        globalThis.__cnFuturesHistCache.key === histCacheKey &&
+        Date.now() - globalThis.__cnFuturesHistCache.ts < 10 * 60 * 1000;
 
       const qtSpotTask = fetch(`https://qt.gtimg.cn/q=${PRODUCTS.map((p) => p.indexCode).join(',')}`, {
         headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT },
@@ -4192,130 +4195,110 @@ module.exports = async function handler(req, res) {
         .then((r) => (r.ok ? r.text() : ''))
         .catch(() => '');
 
-      const spotKlineTasks = PRODUCTS.map((p) =>
-        fetch(
-          `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
-          {
-            headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
-            signal: AbortSignal.timeout(5500),
-          }
-        )
-          .then((r) => (r.ok ? r.json() : []))
-          .then((arr) => {
-            const map = new Map();
-            if (Array.isArray(arr)) {
-              for (const row of arr) {
-                const d = String(row?.day || '').slice(0, 10);
-                const c = Number(row?.close);
-                if (d && Number.isFinite(c) && c > 0) map.set(d, c);
-              }
+      const emFutTask = fetch('https://futsseapi.eastmoney.com/list/220?orderBy=ccl&sort=desc&pageSize=80&pageIndex=0', {
+        headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT },
+        signal: AbortSignal.timeout(5500),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => (Array.isArray(j?.list) ? j.list : []))
+        .catch(() => []);
+
+      const histLoadTask = histFresh
+        ? Promise.resolve({
+            spotHistMap: globalThis.__cnFuturesHistCache.spotHistMap,
+            futHistMap: globalThis.__cnFuturesHistCache.futHistMap,
+          })
+        : (async () => {
+            const spotKlineTasks = PRODUCTS.map((p) =>
+              fetch(
+                `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
+                {
+                  headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
+                  signal: AbortSignal.timeout(6000),
+                }
+              )
+                .then((r) => (r.ok ? r.json() : []))
+                .then((arr) => {
+                  const map = new Map();
+                  if (Array.isArray(arr)) {
+                    for (const row of arr) {
+                      const d = String(row?.day || '').slice(0, 10);
+                      const c = Number(row?.close);
+                      if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+                    }
+                  }
+                  return [p.code, map];
+                })
+                .catch(() => [p.code, new Map()])
+            );
+
+            const futHistSpecs = PRODUCTS.flatMap((p) =>
+              activeMonths.filter((am) => am.roleKey === 'q1' || am.roleKey === 'q2').map((am) => ({
+                product: p.code,
+                roleKey: am.roleKey,
+                contract: `${p.code}${am.month.slice(2)}`,
+                expiry: thirdFriday(am.month),
+              }))
+            );
+            const futHistTasks = futHistSpecs.map((spec) =>
+              fetch(
+                `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(spec.contract)}`,
+                { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(6000) }
+              )
+                .then((r) => (r.ok ? r.text() : ''))
+                .then((txt) => {
+                  const m = txt.match(/\[[\s\S]*\]/);
+                  const arr = m ? JSON.parse(m[0]) : [];
+                  return [spec, Array.isArray(arr) ? arr : []];
+                })
+                .catch(() => [spec, []])
+            );
+
+            const [spotEntries, futEntries] = await Promise.all([
+              Promise.all(spotKlineTasks),
+              Promise.all(futHistTasks),
+            ]);
+            const sMap = new Map(spotEntries);
+            const fMap = new Map();
+            for (const [spec, rows] of futEntries) {
+              fMap.set(`${spec.product}:${spec.roleKey}`, { spec, rows });
             }
-            return [p.code, map];
-          })
-          .catch(() => [p.code, new Map()])
-      );
+            const hasAnySpot = [...sMap.values()].some((m) => m.size >= 20);
+            const hasAnyFut = [...fMap.values()].some((x) => x.rows.length >= 20);
+            if (hasAnySpot && hasAnyFut) {
+              globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: sMap, futHistMap: fMap };
+            }
+            return { spotHistMap: sMap, futHistMap: fMap };
+          })();
 
-      // 并行拉取 IC / IM / IF / IH 的下季 (q1) 与隔季 (q2) 历史日线用于基差与年化贴水分位图
-      const futHistSpecs = PRODUCTS.flatMap((p) =>
-        activeMonths.filter((am) => am.roleKey === 'q1' || am.roleKey === 'q2').map((am) => ({
-          product: p.code,
-          roleKey: am.roleKey,
-          contract: `${p.code}${am.month.slice(2)}`,
-          expiry: thirdFriday(am.month),
-        }))
-      );
-      const futHistTasks = futHistSpecs.map((spec) =>
-        fetch(
-          `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(spec.contract)}`,
-          { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
-        )
-          .then((r) => (r.ok ? r.text() : ''))
-          .then((txt) => {
-            const m = txt.match(/\[[\s\S]*\]/);
-            const arr = m ? JSON.parse(m[0]) : [];
-            return [spec, Array.isArray(arr) ? arr : []];
-          })
-          .catch(() => [spec, []])
-      );
-
-      const [qtRaw, sinaRaw, spotKlineEntries, futHistEntries] = await Promise.all([
-        qtSpotTask,
-        fetch(`https://hq.sinajs.cn/list=${sinaKeys.join(',')}`, {
-          headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
-          signal: AbortSignal.timeout(2200),
-        }).then((r) => (r.ok ? r.text() : '')).catch(() => ''),
-        Promise.all(spotKlineTasks),
-        Promise.all(futHistTasks),
-      ]);
+      const [qtRaw, emList, { spotHistMap, futHistMap }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
 
       const qtMap = new Map();
       for (const line of String(qtRaw || '').split('\n')) {
         const m = line.match(/v_([^=]+)="([^"]*)"/);
         if (m && m[2]) qtMap.set(m[1], m[2].split('~'));
       }
+      const emMap = new Map();
+      for (const item of emList || []) {
+        const dm = String(item?.dm || '').toUpperCase();
+        if (/^(IC|IM|IF|IH)\d{4}$/.test(dm)) emMap.set(dm, item);
+      }
+
+      // 若东财期指接口偶发为空，回退新浪 hq.sinajs.cn
       const sinaMap = new Map();
-      for (const line of String(sinaRaw || '').split('\n')) {
-        const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
-        if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
-      }
-
-      // 若 hq.sinajs.cn 在云端节点受限，自动通过 stock2.finance.sina.com.cn 并发拉取 16 个合约实时分时快照（每条 ~9KB）
-      const missingContracts = allContractCodes.filter((code) => {
-        const f = sinaMap.get(`CFF_RE_${code}`);
-        return !(Number(f?.[3]) > 0 || Number(f?.[13]) > 0);
-      });
-      const minLineMap = new Map();
-      if (missingContracts.length) {
-        const minResults = await Promise.all(
-          missingContracts.map((code) =>
-            fetch(
-              `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getMinLine?symbol=${encodeURIComponent(code)}`,
-              { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
-            )
-              .then((r) => (r.ok ? r.text() : ''))
-              .then((txt) => {
-                const m = txt.match(/\[[\s\S]*\]/);
-                const arr = m ? JSON.parse(m[0]) : [];
-                if (!Array.isArray(arr) || !arr.length) return [code, null];
-                const first = arr[0];
-                const lastRow = arr[arr.length - 1];
-                let high = -Infinity;
-                let low = Infinity;
-                let volSum = 0;
-                for (const row of arr) {
-                  const px = Number(row[1]);
-                  if (Number.isFinite(px) && px > 0) {
-                    if (px > high) high = px;
-                    if (px < low) low = px;
-                  }
-                  volSum += Number(row[3]) || 0;
-                }
-                const lastPx = Number(lastRow[1]) || null;
-                const prevSettle = Number(first[5]) || null;
-                return [code, {
-                  open: Number(first[1]) || lastPx,
-                  high: Number.isFinite(high) ? high : lastPx,
-                  low: Number.isFinite(low) ? low : lastPx,
-                  last: lastPx,
-                  prevSettlement: prevSettle,
-                  volume: Math.round(volSum),
-                  openInterest: Number(lastRow[4]) || Number(first[4]) || 0,
-                  quoteDate: String(first[6] || today).slice(0, 10),
-                  quoteTime: String(lastRow[0] || ''),
-                }];
-              })
-              .catch(() => [code, null])
-          )
-        );
-        for (const [code, snap] of minResults) {
-          if (snap) minLineMap.set(code, snap);
+      if (emMap.size < 8) {
+        const sinaKeys = [
+          ...PRODUCTS.map((p) => p.indexCode),
+          ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
+        ];
+        const sinaRaw = await fetch(`https://hq.sinajs.cn/list=${sinaKeys.join(',')}`, {
+          headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
+          signal: AbortSignal.timeout(3000),
+        }).then((r) => (r.ok ? r.text() : '')).catch(() => '');
+        for (const line of String(sinaRaw || '').split('\n')) {
+          const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
+          if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
         }
-      }
-
-      const spotHistMap = new Map(spotKlineEntries);
-      const futHistMap = new Map();
-      for (const [spec, rows] of futHistEntries) {
-        futHistMap.set(`${spec.product}:${spec.roleKey}`, { spec, rows });
       }
 
       const calcStats = (series, currentVal) => {
@@ -4337,6 +4320,11 @@ module.exports = async function handler(req, res) {
           percentile,
           count: vals.length,
         };
+      };
+
+      const fmtJysj = (v) => {
+        const s = String(v || '').padStart(6, '0');
+        return /^\d{6}$/.test(s) ? `${s.slice(0, 2)}:${s.slice(2, 4)}:${s.slice(4, 6)}` : '';
       };
 
       const productsOut = {};
@@ -4366,15 +4354,17 @@ module.exports = async function handler(req, res) {
         const contracts = [];
         for (const am of activeMonths) {
           const code = `${p.code}${am.month.slice(2)}`;
+          const em = emMap.get(code) || null;
           const f = sinaMap.get(`CFF_RE_${code}`) || [];
-          const ml = minLineMap.get(code) || null;
           const histEntry = futHistMap.get(`${p.code}:${am.roleKey}`);
           const lastHistBar = histEntry?.rows?.length ? histEntry.rows[histEntry.rows.length - 1] : null;
 
-          const last = Number(f[3]) || ml?.last || Number(f[13]) || Number(f[14]) || Number(lastHistBar?.c) || null;
-          const prevSettle = Number(f[14]) || Number(f[13]) || ml?.prevSettlement || Number(lastHistBar?.c) || null;
-          const quoteDate = f[36] || ml?.quoteDate || spotDate;
-          const quoteTime = f[37] || ml?.quoteTime || spotTime;
+          const emLast = Number(em?.p) || Number(em?.rp) || Number(em?.qrspj) || null;
+          const emPrevSettle = Number(em?.zjsj) || Number(em?.qrspj) || null;
+          const last = emLast || Number(f[3]) || Number(f[13]) || Number(f[14]) || Number(lastHistBar?.c) || null;
+          const prevSettle = emPrevSettle || Number(f[14]) || Number(f[13]) || Number(lastHistBar?.c) || null;
+          const quoteDate = f[36] || spotDate;
+          const quoteTime = fmtJysj(em?.jysj) || f[37] || spotTime;
           const expiry = thirdFriday(am.month);
           const dte = Math.max(1, daysUntil(expiry, quoteDate));
           const basis = last && spotLast ? Number((last - spotLast).toFixed(2)) : null;
@@ -4385,7 +4375,9 @@ module.exports = async function handler(req, res) {
           const notionalCny = last ? Math.round(last * p.multiplier) : null;
           const marginEstCny = notionalCny ? Math.round(notionalCny * p.marginRate) : null;
           const idleCashCny = notionalCny && marginEstCny ? notionalCny - marginEstCny : null;
-          const chgPct = last && prevSettle ? Number((((last - prevSettle) / prevSettle) * 100).toFixed(2)) : null;
+          const chgPct = Number.isFinite(Number(em?.zdf)) && em?.zdf !== '-'
+            ? Number(Number(em.zdf).toFixed(2))
+            : (last && prevSettle ? Number((((last - prevSettle) / prevSettle) * 100).toFixed(2)) : null);
           contracts.push({
             code,
             month: am.month,
@@ -4393,17 +4385,17 @@ module.exports = async function handler(req, res) {
             roleKey: am.roleKey,
             expiry,
             dte,
-            open: Number(f[0]) || ml?.open || null,
-            high: Number(f[1]) || ml?.high || null,
-            low: Number(f[2]) || ml?.low || null,
+            open: Number(em?.o) || Number(f[0]) || null,
+            high: Number(em?.h) || Number(f[1]) || null,
+            low: Number(em?.l) || Number(f[2]) || null,
             last,
-            prevClose: Number(f[13]) || ml?.prevSettlement || null,
+            prevClose: Number(em?.qrspj) || Number(f[13]) || null,
             prevSettlement: prevSettle,
             changePct: chgPct,
-            volume: Number(f[4]) || ml?.volume || Number(lastHistBar?.v) || 0,
-            openInterest: Number(f[6]) || ml?.openInterest || Number(lastHistBar?.p) || 0,
-            bid1: Number(f[16]) || null,
-            ask1: Number(f[26]) || null,
+            volume: Number(em?.vol) || Number(f[4]) || Number(lastHistBar?.v) || 0,
+            openInterest: Number(em?.ccl) || Number(f[6]) || Number(lastHistBar?.p) || 0,
+            bid1: Number(em?.mrj) || Number(f[16]) || null,
+            ask1: Number(em?.mcj) || Number(f[26]) || null,
             quoteDate,
             quoteTime,
             basis,
