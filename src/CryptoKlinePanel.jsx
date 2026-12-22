@@ -139,8 +139,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
   const [showKeyLevels, setShowKeyLevels] = useState(false); // 默认不画水平线，关键位看下方卡片
-  // 4H 以开单标注为主，信号文字默认关；其他周期默认开
-  const [signalsByTf, setSignalsByTf] = useState({ '4h': false });
+  // 信号默认全部打开；各周期可在「图层」里单独关
+  const [signalsByTf, setSignalsByTf] = useState({});
   const showSignals = signalsByTf[timeframe] ?? true;
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
