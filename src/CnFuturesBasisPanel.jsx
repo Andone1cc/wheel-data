@@ -374,6 +374,352 @@ function BasisHistoryChart({ products, activeCode, roleKey, comparePair, theme }
   );
 }
 
+/* ── 现货指数日线 K 线趋势定位图（中证 1000 / 中证 500 入场位置判断） ── */
+function IndexKlineTrendCard({ prod, rangeBars, onChangeRange, theme }) {
+  const [hoverIdx, setHoverIdx] = useState(null);
+  const isLight = theme === 'light';
+
+  const calc = useMemo(() => {
+    const all = prod?.spotKlines || [];
+    if (all.length < 5) return null;
+
+    // 基于完整 ~250 日序列先算 MA20 / MA60 / MA120，避免切短窗口后均线失真
+    const ma = (period) => {
+      const out = new Array(all.length).fill(null);
+      let sum = 0;
+      for (let i = 0; i < all.length; i += 1) {
+        sum += all[i].c;
+        if (i >= period) sum -= all[i - period].c;
+        if (i >= period - 1) out[i] = sum / period;
+      }
+      return out;
+    };
+    const ma20All = ma(20);
+    const ma60All = ma(60);
+    const ma120All = ma(120);
+
+    let yearHigh = -Infinity;
+    let yearLow = Infinity;
+    for (const b of all) {
+      if (b.h > yearHigh) yearHigh = b.h;
+      if (b.l < yearLow) yearLow = b.l;
+    }
+    const lastIdx = all.length - 1;
+    const lastBar = all[lastIdx];
+    const lastClose = lastBar.c;
+    const posPct = yearHigh > yearLow ? Math.round(((lastClose - yearLow) / (yearHigh - yearLow)) * 100) : 50;
+    const drawdownPct = yearHigh > 0 ? ((lastClose - yearHigh) / yearHigh) * 100 : 0;
+    const ma20Now = ma20All[lastIdx];
+    const ma60Now = ma60All[lastIdx];
+    const ma120Now = ma120All[lastIdx];
+    const aboveMa20 = ma20Now != null && lastClose >= ma20Now;
+    const aboveMa60 = ma60Now != null && lastClose >= ma60Now;
+    const distMa20Pct = ma20Now ? ((lastClose - ma20Now) / ma20Now) * 100 : 0;
+
+    // 综合 K 线位置与均线站位给出入场时机标签
+    let badge;
+    if (posPct <= 35) {
+      badge = aboveMa20
+        ? { label: `低位 ${posPct}%分位 · 站上MA20`, hint: '低位右侧企稳 · 滚贴水高胜率区', color: '#3dd68c', bg: 'rgba(61,214,140,0.15)' }
+        : { label: `低位 ${posPct}%分位 · 回撤区`, hint: '近1年偏低区 · 适合左侧分批吃贴水', color: '#3dd68c', bg: 'rgba(61,214,140,0.15)' };
+    } else if (posPct <= 70) {
+      badge = aboveMa20
+        ? { label: `中枢 ${posPct}%分位 · 多头趋势`, hint: aboveMa60 ? '站上MA20/60 · 顺势滚远月' : '站上MA20 · 偏强震荡', color: '#f5b731', bg: 'rgba(245,183,49,0.15)' }
+        : { label: `中枢 ${posPct}%分位 · 均线下方`, hint: '回踩整理 · 等贴水走阔分批接', color: '#f5b731', bg: 'rgba(245,183,49,0.15)' };
+    } else {
+      badge = {
+        label: `偏高 ${posPct}%分位${distMa20Pct >= 5 ? ' · 偏离MA20' : ''}`,
+        hint: '近1年高位区 · 勿追高，等回踩再建仓',
+        color: '#f87171',
+        bg: 'rgba(248,113,113,0.15)',
+      };
+    }
+
+    const sliceStart = Math.max(0, all.length - rangeBars);
+    const bars = all.slice(sliceStart);
+    const ma20 = ma20All.slice(sliceStart);
+    const ma60 = ma60All.slice(sliceStart);
+    const ma120 = ma120All.slice(sliceStart);
+
+    return {
+      bars,
+      ma20,
+      ma60,
+      ma120,
+      totalDays: all.length,
+      yearHigh,
+      yearLow,
+      posPct,
+      drawdownPct,
+      ma20Now,
+      ma60Now,
+      ma120Now,
+      aboveMa20,
+      aboveMa60,
+      badge,
+    };
+  }, [prod, rangeBars]);
+
+  if (!prod || !calc) {
+    return (
+      <div className="glass-card opt-section-card">
+        <div className="fut-chart-empty">暂无 {prod?.name || ''} 指数日线 K 线数据</div>
+      </div>
+    );
+  }
+
+  const { bars, ma20, ma60, ma120, yearHigh, yearLow, posPct, drawdownPct, badge, totalDays } = calc;
+  const n = bars.length;
+
+  let visHigh = -Infinity;
+  let visLow = Infinity;
+  let visHighIdx = 0;
+  let visLowIdx = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (bars[i].h > visHigh) { visHigh = bars[i].h; visHighIdx = i; }
+    if (bars[i].l < visLow) { visLow = bars[i].l; visLowIdx = i; }
+    for (const v of [ma20[i], ma60[i], ma120[i]]) {
+      if (Number.isFinite(v)) {
+        if (v > visHigh) visHigh = v;
+        if (v < visLow) visLow = v;
+      }
+    }
+  }
+  const pad = Math.max((visHigh - visLow) * 0.1, 20);
+  const maxY = visHigh + pad;
+  const minY = visLow - pad;
+
+  const W = 540;
+  const H = 252;
+  const M = { top: 20, right: 16, bottom: 28, left: 48 };
+  const plotW = W - M.left - M.right;
+  const plotH = H - M.top - M.bottom;
+
+  const step = plotW / Math.max(1, n);
+  const xOf = (i) => M.left + (i + 0.5) * step;
+  const yOf = (v) => M.top + ((maxY - v) / Math.max(1e-6, maxY - minY)) * plotH;
+  const bodyW = Math.max(1.4, Math.min(7, step * 0.66));
+
+  const gridColor = isLight ? 'rgba(148,163,184,0.22)' : 'rgba(148,163,184,0.10)';
+  const labelColor = isLight ? '#64748b' : '#94a3b8';
+
+  const makeLinePts = (arr) =>
+    arr
+      .map((v, i) => (Number.isFinite(v) ? `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}` : null))
+      .filter(Boolean)
+      .join(' ');
+
+  const curIdx = hoverIdx != null ? Math.min(n - 1, Math.max(0, hoverIdx)) : n - 1;
+  const curBar = bars[curIdx];
+  const prevClose = curIdx > 0 ? bars[curIdx - 1].c : curBar.o;
+  const curChgPct = prevClose > 0 ? ((curBar.c - prevClose) / prevClose) * 100 : 0;
+
+  const handleMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / rect.width) * W;
+    const ratio = (relX - M.left) / plotW;
+    const idx = Math.floor(ratio * n);
+    if (idx >= 0 && idx < n) setHoverIdx(idx);
+  };
+
+  const xTicks = [0, Math.floor((n - 1) / 3), Math.floor(((n - 1) * 2) / 3), n - 1].filter(
+    (v, i, a) => a.indexOf(v) === i
+  );
+  const lastClose = bars[n - 1].c;
+  const q2 = prod.contracts?.find((c) => c.roleKey === 'q2');
+
+  return (
+    <div className="glass-card opt-section-card">
+      <div className="opt-section-head" style={{ marginBottom: 10 }}>
+        <div>
+          <div className="opt-section-title">
+            <span className="opt-section-bar" style={{ background: prod.color }} />
+            <span>{prod.name}（{prod.indexCode} · {prod.code} 现货）日线趋势</span>
+            <span className="fut-pct-pill" style={{ background: badge.bg, color: badge.color }}>
+              {badge.label}
+            </span>
+          </div>
+          <div className="opt-section-desc">
+            {badge.hint}
+            {q2?.annualDiscountPct != null && (
+              <>
+                {' · '}远月 {q2.code} 贴水 <b style={{ color: '#3dd68c' }}>{fmt(q2.annualDiscountPct, 2)}%</b>
+              </>
+            )}
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+          {[
+            [60, '60日'],
+            [120, '120日'],
+            [250, '近1年'],
+          ].map(([len, txt]) => (
+            <button
+              key={len}
+              type="button"
+              onClick={() => onChangeRange(len)}
+              className={`opt-chip${rangeBars === len ? ' active' : ''}`}
+            >
+              {txt}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 顶部位置读数条：现价 / 近1年分位 / 距年高回撤 / 年区间 */}
+      <div className="fut-kline-meta">
+        <span>
+          现价 <strong style={{ color: 'var(--ink)' }}>{fmt(prod.spot?.price ?? lastClose, 2)}</strong>
+          {prod.spot?.changePct != null && (
+            <b style={{ marginLeft: 5, color: prod.spot.changePct >= 0 ? '#f87171' : '#3dd68c' }}>
+              {fmtPct(prod.spot.changePct, 2)}
+            </b>
+          )}
+        </span>
+        <span>
+          年高回撤 <strong style={{ color: drawdownPct <= -10 ? '#3dd68c' : '#f5b731' }}>{drawdownPct.toFixed(1)}%</strong>
+        </span>
+        <span>
+          近{totalDays}日区间 <b style={{ color: 'var(--dim)' }}>{fmt(yearLow, 0)}–{fmt(yearHigh, 0)}</b>
+        </span>
+        <span style={{ display: 'inline-flex', gap: 8 }}>
+          <span style={{ color: '#38bdf8' }}>MA20</span>
+          <span style={{ color: '#f5b731' }}>MA60</span>
+          <span style={{ color: '#c084fc' }}>MA120</span>
+        </span>
+      </div>
+
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="fut-svg-chart"
+        onMouseMove={handleMove}
+        onMouseLeave={() => setHoverIdx(null)}
+        style={{ cursor: 'crosshair' }}
+      >
+        {/* 横向价格网格 */}
+        {Array.from({ length: 5 }).map((_, idx) => {
+          const val = maxY - (idx / 4) * (maxY - minY);
+          const y = yOf(val);
+          return (
+            <g key={idx}>
+              <line x1={M.left} y1={y} x2={W - M.right} y2={y} stroke={gridColor} strokeDasharray="3 3" />
+              <text x={M.left - 6} y={y + 3.5} textAnchor="end" fontSize="9.5" fill={labelColor} fontFamily="IBM Plex Mono, monospace">
+                {val.toFixed(0)}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* 当前价位水平虚线 */}
+        <line
+          x1={M.left}
+          y1={yOf(lastClose)}
+          x2={W - M.right}
+          y2={yOf(lastClose)}
+          stroke={`${prod.color}88`}
+          strokeWidth="1"
+          strokeDasharray="4 3"
+        />
+
+        {/* K 线蜡烛（A 股红涨绿跌） */}
+        {bars.map((b, i) => {
+          const cx = xOf(i);
+          const up = b.c >= b.o;
+          const color = up ? '#f87171' : '#3dd68c';
+          const yTop = yOf(Math.max(b.o, b.c));
+          const yBot = yOf(Math.min(b.o, b.c));
+          const h = Math.max(1.1, yBot - yTop);
+          return (
+            <g key={b.d}>
+              <line x1={cx} y1={yOf(b.h)} x2={cx} y2={yOf(b.l)} stroke={color} strokeWidth="1" strokeOpacity="0.88" />
+              <rect
+                x={cx - bodyW / 2}
+                y={yTop}
+                width={bodyW}
+                height={h}
+                fill={color}
+                fillOpacity={up ? 0.88 : 0.92}
+                rx="0.5"
+              />
+            </g>
+          );
+        })}
+
+        {/* MA120 / MA60 / MA20 均线 */}
+        <polyline fill="none" stroke="#c084fc" strokeWidth="1.25" strokeOpacity="0.85" points={makeLinePts(ma120)} />
+        <polyline fill="none" stroke="#f5b731" strokeWidth="1.35" strokeOpacity="0.9" points={makeLinePts(ma60)} />
+        <polyline fill="none" stroke="#38bdf8" strokeWidth="1.5" strokeOpacity="0.95" points={makeLinePts(ma20)} />
+
+        {/* 区间高/低极值标注 */}
+        <text
+          x={Math.min(W - M.right - 2, Math.max(M.left + 2, xOf(visHighIdx)))}
+          y={Math.max(M.top - 4, yOf(bars[visHighIdx].h) - 5)}
+          textAnchor={visHighIdx > n * 0.78 ? 'end' : visHighIdx < n * 0.22 ? 'start' : 'middle'}
+          fontSize="9.5"
+          fontWeight="600"
+          fill="#f87171"
+          fontFamily="IBM Plex Mono, monospace"
+        >
+          高 {fmt(bars[visHighIdx].h, 0)}
+        </text>
+        <text
+          x={Math.min(W - M.right - 2, Math.max(M.left + 2, xOf(visLowIdx)))}
+          y={Math.min(H - M.bottom - 3, yOf(bars[visLowIdx].l) + 12)}
+          textAnchor={visLowIdx > n * 0.78 ? 'end' : visLowIdx < n * 0.22 ? 'start' : 'middle'}
+          fontSize="9.5"
+          fontWeight="600"
+          fill="#3dd68c"
+          fontFamily="IBM Plex Mono, monospace"
+        >
+          低 {fmt(bars[visLowIdx].l, 0)}
+        </text>
+
+        {/* 悬停十字线 */}
+        {hoverIdx != null && (
+          <g>
+            <line x1={xOf(curIdx)} y1={M.top} x2={xOf(curIdx)} y2={H - M.bottom} stroke="rgba(245,183,49,0.5)" strokeWidth="1" strokeDasharray="3 3" />
+            <line x1={M.left} y1={yOf(curBar.c)} x2={W - M.right} y2={yOf(curBar.c)} stroke="rgba(245,183,49,0.3)" strokeWidth="1" strokeDasharray="3 3" />
+            <circle cx={xOf(curIdx)} cy={yOf(curBar.c)} r="3.5" fill={curBar.c >= curBar.o ? '#f87171' : '#3dd68c'} stroke={isLight ? '#fff' : '#0b111d'} strokeWidth="1.2" />
+          </g>
+        )}
+
+        {/* X 轴日期 */}
+        {xTicks.map((idx) => (
+          <text
+            key={idx}
+            x={xOf(idx)}
+            y={H - 9}
+            textAnchor={idx === 0 ? 'start' : idx === n - 1 ? 'end' : 'middle'}
+            fontSize="9.5"
+            fill={labelColor}
+            fontFamily="IBM Plex Mono, monospace"
+          >
+            {bars[idx]?.d?.slice(2)}
+          </text>
+        ))}
+      </svg>
+
+      {/* 底部悬停 OHLC & 均线读数 */}
+      <div className="fut-chart-foot">
+        <div style={{ display: 'flex', gap: 9, flexWrap: 'wrap', alignItems: 'center', fontFamily: 'IBM Plex Mono, monospace', fontSize: 11 }}>
+          <strong style={{ color: 'var(--ink)' }}>{curBar.d}</strong>
+          <span style={{ color: curChgPct >= 0 ? '#f87171' : '#3dd68c', fontWeight: 700 }}>
+            收 {fmt(curBar.c, 1)} ({fmtPct(curChgPct, 2)})
+          </span>
+          <span style={{ color: 'var(--dim)' }}>
+            开 {fmt(curBar.o, 1)} · 高 {fmt(curBar.h, 1)} · 低 {fmt(curBar.l, 1)}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: 8, fontSize: 10.5, fontFamily: 'IBM Plex Mono, monospace' }}>
+          {ma20[curIdx] != null && <span style={{ color: '#38bdf8' }}>M20 {fmt(ma20[curIdx], 0)}</span>}
+          {ma60[curIdx] != null && <span style={{ color: '#f5b731' }}>M60 {fmt(ma60[curIdx], 0)}</span>}
+          {ma120[curIdx] != null && <span style={{ color: '#c084fc' }}>M120 {fmt(ma120[curIdx], 0)}</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -383,6 +729,7 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
   const [showAll4Term, setShowAll4Term] = useState(false);
   const [histRole, setHistRole] = useState('q1'); // q1 (106d) | q2 (47d)
   const [compareImIc, setCompareImIc] = useState(true);
+  const [klineRange, setKlineRange] = useState(120); // 60 | 120 | 250 日线窗口
 
   // 滚贴水 vs 卖 Put 计算器参数
   const [calcCode, setCalcCode] = useState('IM');
@@ -924,6 +1271,24 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
               theme={theme}
             />
           </div>
+        </div>
+      )}
+
+      {/* 双指数日线 K 线趋势定位：左（中证 1000 / IM 现货）+ 右（中证 500 / IC 现货） */}
+      {data && (
+        <div className="fut-charts-grid">
+          <IndexKlineTrendCard
+            prod={data.products?.IM}
+            rangeBars={klineRange}
+            onChangeRange={setKlineRange}
+            theme={theme}
+          />
+          <IndexKlineTrendCard
+            prod={data.products?.IC}
+            rangeBars={klineRange}
+            onChangeRange={setKlineRange}
+            theme={theme}
+          />
         </div>
       )}
 

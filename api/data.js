@@ -4210,56 +4210,89 @@ module.exports = async function handler(req, res) {
         .catch(() => []);
 
       const fetchSpotHistOne = async (p) => {
-        // 源 1：腾讯 proxy.finance.qq.com 日线（香港云端最稳，无 WAF）
+        // 源 1：腾讯 proxy.finance.qq.com 日线（香港云端最稳，无 WAF；260 日覆盖约 1 年趋势与 MA200）
         try {
           const j = await fetch(
-            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(p.indexCode)},day,,,125,qfq`,
+            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(p.indexCode)},day,,,260,qfq`,
             { headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
           ).then((r) => (r.ok ? r.json() : null));
           const rows = j?.data?.[p.indexCode]?.day || j?.data?.[p.indexCode]?.qfqday || [];
-          const map = new Map();
+          const bars = [];
           for (const row of rows) {
             const d = String(row?.[0] || '').slice(0, 10);
+            const o = Number(row?.[1]);
             const c = Number(row?.[2]);
-            if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+            const h = Number(row?.[3]);
+            const l = Number(row?.[4]);
+            if (d && Number.isFinite(c) && c > 0) {
+              bars.push({
+                d,
+                o: Number.isFinite(o) && o > 0 ? o : c,
+                c,
+                h: Number.isFinite(h) && h > 0 ? h : Math.max(o || c, c),
+                l: Number.isFinite(l) && l > 0 ? l : Math.min(o || c, c),
+              });
+            }
           }
-          if (map.size >= 20) return [p.code, map, 'qq'];
+          if (bars.length >= 20) return [p.code, bars, 'qq'];
         } catch {}
 
         // 源 2：新浪 CN_MarketData
         try {
           const arr = await fetch(
-            `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=125`,
+            `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=260`,
             { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
           ).then((r) => (r.ok ? r.json() : []));
-          const map = new Map();
+          const bars = [];
           if (Array.isArray(arr)) {
             for (const row of arr) {
               const d = String(row?.day || '').slice(0, 10);
+              const o = Number(row?.open);
               const c = Number(row?.close);
-              if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+              const h = Number(row?.high);
+              const l = Number(row?.low);
+              if (d && Number.isFinite(c) && c > 0) {
+                bars.push({
+                  d,
+                  o: Number.isFinite(o) && o > 0 ? o : c,
+                  c,
+                  h: Number.isFinite(h) && h > 0 ? h : Math.max(o || c, c),
+                  l: Number.isFinite(l) && l > 0 ? l : Math.min(o || c, c),
+                });
+              }
             }
           }
-          if (map.size >= 20) return [p.code, map, 'sina'];
+          if (bars.length >= 20) return [p.code, bars, 'sina'];
         } catch {}
 
         // 源 3：东方财富 push2his
         try {
           const j = await fetch(
-            `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.${p.indexLabel}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=125`,
+            `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.${p.indexLabel}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=260`,
             { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
           ).then((r) => (r.ok ? r.json() : null));
-          const map = new Map();
+          const bars = [];
           for (const line of j?.data?.klines || []) {
             const parts = String(line).split(',');
             const d = String(parts[0] || '').slice(0, 10);
+            const o = Number(parts[1]);
             const c = Number(parts[2]);
-            if (d && Number.isFinite(c) && c > 0) map.set(d, c);
+            const h = Number(parts[3]);
+            const l = Number(parts[4]);
+            if (d && Number.isFinite(c) && c > 0) {
+              bars.push({
+                d,
+                o: Number.isFinite(o) && o > 0 ? o : c,
+                c,
+                h: Number.isFinite(h) && h > 0 ? h : Math.max(o || c, c),
+                l: Number.isFinite(l) && l > 0 ? l : Math.min(o || c, c),
+              });
+            }
           }
-          if (map.size >= 20) return [p.code, map, 'em'];
+          if (bars.length >= 20) return [p.code, bars, 'em'];
         } catch {}
 
-        return [p.code, new Map(), 'none'];
+        return [p.code, [], 'none'];
       };
 
       const fetchFutHistOne = async (spec) => {
@@ -4292,16 +4325,25 @@ module.exports = async function handler(req, res) {
         return [spec, [], 'none'];
       };
 
-      const histLoadTask = histFresh
+      const barsToCloseMap = (bars) => {
+        const m = new Map();
+        for (const b of bars || []) {
+          if (b?.d && Number.isFinite(b.c) && b.c > 0) m.set(b.d, b.c);
+        }
+        return m;
+      };
+
+      const histLoadTask = histFresh && globalThis.__cnFuturesHistCache.spotBarsMap
         ? Promise.resolve({
             spotHistMap: globalThis.__cnFuturesHistCache.spotHistMap,
+            spotBarsMap: globalThis.__cnFuturesHistCache.spotBarsMap,
             futHistMap: globalThis.__cnFuturesHistCache.futHistMap,
             histMeta: { ...(globalThis.__cnFuturesHistCache.meta || {}), cacheHit: 'memory' },
           })
         : (async () => {
             const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
             const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
-            const REDIS_HIST_KEY = 'cn_futures_hist_v1';
+            const REDIS_HIST_KEY = 'cn_futures_hist_v2';
             let redisFallback = null;
 
             // 先尝试从 Upstash Redis 读取已持久化历史日线（跨冷启动秒开）
@@ -4313,8 +4355,14 @@ module.exports = async function handler(req, res) {
                 ]);
                 if (raw) {
                   const parsed = JSON.parse(raw);
-                  if (parsed?.key === histCacheKey && parsed?.spot && parsed?.fut) {
-                    const rSpot = new Map(Object.entries(parsed.spot).map(([k, pairs]) => [k, new Map(pairs)]));
+                  if (parsed?.key === histCacheKey && parsed?.spotBars && parsed?.fut) {
+                    const rSpotBars = new Map(
+                      Object.entries(parsed.spotBars).map(([k, rows]) => [
+                        k,
+                        (rows || []).map(([d, o, c, h, l]) => ({ d, o, c, h, l })),
+                      ])
+                    );
+                    const rSpot = new Map([...rSpotBars.entries()].map(([k, bars]) => [k, barsToCloseMap(bars)]));
                     const rFut = new Map(
                       Object.entries(parsed.fut).map(([k, entry]) => [
                         k,
@@ -4325,13 +4373,12 @@ module.exports = async function handler(req, res) {
                       ])
                     );
                     if (isHistComplete(rSpot, rFut)) {
-                      redisFallback = { spotHistMap: rSpot, futHistMap: rFut, savedDate: parsed.savedDate, ts: parsed.ts || 0 };
+                      redisFallback = { spotHistMap: rSpot, spotBarsMap: rSpotBars, futHistMap: rFut, savedDate: parsed.savedDate, ts: parsed.ts || 0 };
                       const ageMs = Date.now() - (parsed.ts || 0);
-                      // 非强制刷新且当天的缓存（或 6 小时内）直接命中返回
                       if (!force && parsed.savedDate === today && ageMs < 6 * 60 * 60 * 1000) {
                         const meta = { cacheHit: 'redis', savedDate: parsed.savedDate };
-                        globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: rSpot, futHistMap: rFut, meta };
-                        return { spotHistMap: rSpot, futHistMap: rFut, histMeta: meta };
+                        globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: rSpot, spotBarsMap: rSpotBars, futHistMap: rFut, meta };
+                        return { spotHistMap: rSpot, spotBarsMap: rSpotBars, futHistMap: rFut, histMeta: meta };
                       }
                     }
                   }
@@ -4359,18 +4406,22 @@ module.exports = async function handler(req, res) {
             const futEntries = [...futWave1, ...futWave2];
 
             const sMap = new Map();
+            const sBarsMap = new Map();
             const spotSources = {};
-            for (const [code, map, src] of spotEntries) {
-              if (map.size >= 15) {
-                sMap.set(code, map);
-                spotSources[code] = `${src}:${map.size}`;
-              } else if (redisFallback?.spotHistMap?.get(code)?.size >= 15) {
-                const fb = redisFallback.spotHistMap.get(code);
-                sMap.set(code, fb);
-                spotSources[code] = `redis-fb:${fb.size}`;
+            for (const [code, bars, src] of spotEntries) {
+              if (bars.length >= 15) {
+                sBarsMap.set(code, bars);
+                sMap.set(code, barsToCloseMap(bars));
+                spotSources[code] = `${src}:${bars.length}`;
+              } else if (redisFallback?.spotBarsMap?.get(code)?.length >= 15) {
+                const fb = redisFallback.spotBarsMap.get(code);
+                sBarsMap.set(code, fb);
+                sMap.set(code, barsToCloseMap(fb));
+                spotSources[code] = `redis-fb:${fb.length}`;
               } else {
-                sMap.set(code, map);
-                spotSources[code] = `${src}:${map.size}`;
+                sBarsMap.set(code, bars);
+                sMap.set(code, barsToCloseMap(bars));
+                spotSources[code] = `${src}:${bars.length}`;
               }
             }
 
@@ -4393,13 +4444,15 @@ module.exports = async function handler(req, res) {
 
             const meta = { cacheHit: 'live', spotSources, futSources };
             if (isHistComplete(sMap, fMap)) {
-              globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: sMap, futHistMap: fMap, meta };
+              globalThis.__cnFuturesHistCache = { ts: Date.now(), key: histCacheKey, spotHistMap: sMap, spotBarsMap: sBarsMap, futHistMap: fMap, meta };
               if (redisUrl && redisToken) {
                 const serialized = JSON.stringify({
                   key: histCacheKey,
                   savedDate: today,
                   ts: Date.now(),
-                  spot: Object.fromEntries([...sMap.entries()].map(([k, m]) => [k, [...m.entries()]])),
+                  spotBars: Object.fromEntries(
+                    [...sBarsMap.entries()].map(([k, bars]) => [k, bars.map((b) => [b.d, b.o, b.c, b.h, b.l])])
+                  ),
                   fut: Object.fromEntries(
                     [...fMap.entries()].map(([k, v]) => [k, { spec: v.spec, rows: v.rows.map((r) => [r.d, r.c]) }])
                   ),
@@ -4410,10 +4463,10 @@ module.exports = async function handler(req, res) {
                 ]);
               }
             }
-            return { spotHistMap: sMap, futHistMap: fMap, histMeta: meta };
+            return { spotHistMap: sMap, spotBarsMap: sBarsMap, futHistMap: fMap, histMeta: meta };
           })();
 
-      const [qtRaw, emList, { spotHistMap, futHistMap, histMeta }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
+      const [qtRaw, emList, { spotHistMap, spotBarsMap, futHistMap, histMeta }] = await Promise.all([qtSpotTask, emFutTask, histLoadTask]);
 
       const qtMap = new Map();
       for (const line of String(qtRaw || '').split('\n')) {
@@ -4618,6 +4671,25 @@ module.exports = async function handler(req, res) {
         const histQ1 = buildHistory('q1');
         const histQ2 = buildHistory('q2');
 
+        const spotKlineMap = new Map();
+        for (const b of spotBarsMap?.get(p.code) || []) {
+          if (b?.d && Number.isFinite(b.c) && b.c > 0) spotKlineMap.set(b.d, b);
+        }
+        if (spotDate && spotLast > 0) {
+          const prevBar = spotKlineMap.get(spotDate);
+          const o = spotOpen > 0 ? spotOpen : prevBar?.o || spotLast;
+          const h = spotHigh > 0 ? Math.max(spotHigh, o, spotLast) : Math.max(prevBar?.h || spotLast, o, spotLast);
+          const l = spotLow > 0 ? Math.min(spotLow, o, spotLast) : Math.min(prevBar?.l || spotLast, o, spotLast);
+          spotKlineMap.set(spotDate, {
+            d: spotDate,
+            o: Number(o.toFixed(2)),
+            c: Number(spotLast.toFixed(2)),
+            h: Number(h.toFixed(2)),
+            l: Number(l.toFixed(2)),
+          });
+        }
+        const spotKlines = [...spotKlineMap.values()].sort((a, b) => a.d.localeCompare(b.d));
+
         productsOut[p.code] = {
           code: p.code,
           name: p.name,
@@ -4636,6 +4708,7 @@ module.exports = async function handler(req, res) {
             quoteDate: spotDate,
             quoteTime: spotTime,
           },
+          spotKlines,
           contracts,
           rollMatrix,
           history: {
