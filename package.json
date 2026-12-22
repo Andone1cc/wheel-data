@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "vite --configLoader native --host 127.0.0.1 --port 8000",
     "build": "vite build",
-    "check": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/check-trades.mjs",
+    "check": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON check-trades.mjs",
     "start": "node server.js",
     "preview": "node server.js"
   },

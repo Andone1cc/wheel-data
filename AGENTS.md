@@ -16,7 +16,7 @@
 
 ## 命令
 - `npm run dev`：http://127.0.0.1:8000 ，本地密码见 `README.md`
-- `npm run check`：开单归档自洽 + 实时扫描无未来函数、不重绘（约 15 秒，不联网）
+- `npm run check`：归档自洽、扫描无未来函数、不重绘、存档定格（约 20 秒，不联网）
 - `npm run build`
 
 ## 代码地图（虚拟币 K 线）
@@ -30,5 +30,6 @@
 - 现行引擎：顺势 1.0%（≥5/7 Buff），震荡/逆势 0.5%（≥6/7）；必须到 4H 关键位；新单要求 T1 ≥ 1R 且 T2 ≥ 1.6R；T1 减半并推保本。与手册的差异见 `HANDOFF.md`。
 - 扫描器只用已收盘的 15m，高周期必须经 `higherTfAsOf` 还原当时可见的 K 线。
 - 时间一律显示 UTC+8；开单 `ts` 是 15m K 线的开盘时间（Unix 秒）。
-- 图表要整洁：价格轴只放短标签（SL / T1 / T2 / 压力 / 支撑），细节放卡片；开单标注优先于信号文字。
-- 浏览器 `localStorage` 键 `whl-crypto-live-trades-v1` 存实时单，改字段结构时升版本号。
+- 图表要简洁：价格轴只留当前价；水平线默认关闭；开单箭头只写编号，不写几 R；细节放卡片。
+- 开单存档以 Redis `wheel_crypto_trades_v1_<币>` 为准，浏览器 `localStorage` 只是备用。改字段结构时升版本号并写迁移，**不要清空或覆盖旧存档**；`closed: true` 的单不许重算。
+- `api/data.js` 通过 `import('../src/cryptoQuant.js')` 复用引擎，`cryptoQuant.js` 里不能出现浏览器专用代码。

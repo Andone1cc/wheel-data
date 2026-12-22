@@ -1,8 +1,8 @@
 // 开单记录自检：npm run check
 // 1) 归档 T01–T25 数值自洽；2) 实时扫描不看未来、不重绘。使用合成 K 线，不联网。
 import assert from 'node:assert/strict';
-import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF } from '../src/cryptoBacktestArchive.js';
-import { buildSymbolTradeRecords, scanLiveForwardTrades } from '../src/cryptoQuant.js';
+import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF } from './src/cryptoBacktestArchive.js';
+import { buildSymbolTradeRecords, scanLiveForwardTrades } from './src/cryptoQuant.js';
 
 // ── 1. 归档 ──
 for (const t of ARCHIVE) {
@@ -47,6 +47,7 @@ const frames = (bars) => ({ '4h': aggregate(bars, 14400), '1h': aggregate(bars, 
 const key = (t) => [t.ts, t.side, t.entry, t.sl, t.t1, t.t2, t.buffScore].join('|');
 
 let signals = 0;
+let closedCount = 0;
 for (let seed = 1; seed <= 4; seed += 1) {
   const end = CUTOFF + 5 * 86400;
   const all = makeBars15(end, seed);
@@ -67,8 +68,28 @@ for (let seed = 1; seed <= 4; seed += 1) {
   }
   const cold = buildSymbolTradeRecords(frames(all), 'BTC', [], { nowSec: end }).newLiveSignals;
   assert.deepEqual(saved.map(key), cold.map(key), `seed ${seed}: 实时记录与重新扫描不一致`);
+
+  // 服务器存档：每隔几小时存一次（只喂已收盘 K 线）= 一次性算到底；已平仓的单不再变
+  let stored = [];
+  const frozen = new Map();
+  for (let t = CUTOFF + 3600; t <= end; t += [7, 19, 26, 5][Math.floor(t / 3600) % 4] * 900) {
+    const closedOnly = Object.fromEntries(Object.entries(frames(all.filter((b) => b.time + 900 <= t)))
+      .map(([iv, bars]) => [iv, bars.filter((b) => b.time + { '4h': 14400, '1h': 3600, '15m': 900 }[iv] <= t)]));
+    stored = JSON.parse(JSON.stringify(buildSymbolTradeRecords(closedOnly, 'BTC', stored, { nowSec: t, archive: true }).liveTrades));
+    for (const x of stored) {
+      if (frozen.has(x.id)) assert.equal(JSON.stringify(x), frozen.get(x.id), `seed ${seed}: 已平仓的 ${x.id} 被改动`);
+      else if (x.closed) frozen.set(x.id, JSON.stringify(x));
+    }
+  }
+  const coldByTs = new Map(cold.map((x) => [x.ts, x]));
+  for (const x of stored) {
+    const c = coldByTs.get(x.ts);
+    assert.ok(c, `seed ${seed}: 存档多出 ${x.id}`);
+    if (x.closed) assert.deepEqual([x.status, x.realizedR, x.exitDt], [c.status, c.realizedR, c.exitDt], `seed ${seed}: ${x.id} 分段计算与一次算完不一致`);
+  }
+  closedCount += frozen.size;
   signals += cold.length;
 }
 assert.ok(signals > 0, '合成行情没有产生任何信号，测试无效');
 
-console.log(`OK：归档 ${ARCHIVE.length} 笔自洽；4 组行情共 ${signals} 个实时信号，无未来函数、无重绘`);
+console.log(`OK：归档 ${ARCHIVE.length} 笔自洽；4 组行情共 ${signals} 个实时信号，无未来函数、无重绘；存档 ${closedCount} 笔平仓结果稳定`);
