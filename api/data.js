@@ -3146,6 +3146,249 @@ async function runCnOptionPrecloseSync(symbol) {
   };
 }
 
+// ══════════════════════════════════════════════════
+// 虚拟币永续 K 线（/api/crypto-klines 与开单存档共用）
+// ══════════════════════════════════════════════════
+async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
+  const okxBarMap = { '4h': '4H', '1h': '1H', '15m': '15m', '5m': '5m' };
+  const msPerBar = { '4h': 4 * 3600000, '1h': 3600000, '15m': 900000, '5m': 300000 };
+  const ttlMap = { '4h': 60000, '1h': 45000, '15m': 20000, '5m': 15000 };
+
+  if (!globalThis.__cryptoKlineCache) globalThis.__cryptoKlineCache = new Map();
+  const cache = globalThis.__cryptoKlineCache;
+
+  const parseOkx = (rows) => {
+    const byTime = new Map();
+    for (const r of rows || []) {
+      const time = Math.floor(Number(r[0]) / 1000);
+      const close = Number(r[4]);
+      if (!Number.isFinite(time) || !Number.isFinite(close) || !(close > 0)) continue;
+      byTime.set(time, {
+        time,
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close,
+        volume: Number(r[5]) || 0,
+      });
+    }
+    return [...byTime.values()].sort((a, b) => a.time - b.time);
+  };
+
+  const ck = `${sym}:${iv}:${limit}`;
+  const hit = cache.get(ck);
+  if (!force && hit && Date.now() - hit.ts < (ttlMap[iv] || 30000)) {
+    return { ...hit.val, cached: true };
+  }
+  const errs = [];
+  // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根并发翻页补齐，最高 900 根确保 EMA200 长历史贯通)
+  for (const suffix of ['-USDT-SWAP', '-USDT']) {
+    try {
+      const instId = `${sym}${suffix}`;
+      const firstLimit = Math.min(300, limit);
+      const r = await fetch(
+        `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${firstLimit}`,
+        { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
+      );
+      if (r.ok) {
+        const j = await r.json();
+        if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
+          let rawRows = j.data;
+          if (limit > 300 && j.data.length >= 280) {
+            const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
+            const barMs = msPerBar[iv] || 3600000;
+            if (Number.isFinite(oldestMs) && oldestMs > 0) {
+              const extraPages = Math.min(2, Math.ceil((limit - 300) / 300));
+              const pageTasks = [];
+              for (let p = 0; p < extraPages; p += 1) {
+                // 留 5 根重叠容错，parseOkx 按时间戳自动去重，确保页间无缝衔接
+                const afterCursor = p === 0 ? oldestMs : (oldestMs - p * 295 * barMs);
+                const pageLimit = Math.min(300, Math.max(60, limit - 300 - p * 295 + 15));
+                pageTasks.push(
+                  fetch(
+                    `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${encodeURIComponent(String(afterCursor))}&limit=${pageLimit}`,
+                    { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+                  )
+                    .then((resp) => (resp.ok ? resp.json() : null))
+                    .then((json) => (json?.code === '0' && Array.isArray(json.data) ? json.data : []))
+                    .catch(() => [])
+                );
+              }
+              const extraResults = await Promise.all(pageTasks);
+              for (const rows of extraResults) {
+                if (rows.length) rawRows = rawRows.concat(rows);
+              }
+            }
+          }
+          const candles = parseOkx(rawRows).slice(-limit);
+          const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
+          cache.set(ck, { ts: Date.now(), val });
+          return { ...val, cached: false };
+        }
+      }
+    } catch (e) { errs.push(`OKX${suffix}: ${e.message}`); }
+  }
+  // 2. Hyperliquid Perp API
+  try {
+    const endTime = Date.now();
+    const startTime = endTime - (msPerBar[iv] * (limit + 5));
+    const r = await fetch('https://api.hyperliquid.xyz/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_USER_AGENT },
+      body: JSON.stringify({ type: 'candleSnapshot', req: { coin: sym, interval: iv, startTime, endTime } }),
+      signal: AbortSignal.timeout(5500),
+    });
+    if (r.ok) {
+      const arr = await r.json();
+      if (Array.isArray(arr) && arr.length >= 20) {
+        const candles = arr
+          .map((c) => ({
+            time: Math.floor(Number(c.t) / 1000),
+            open: Number(c.o),
+            high: Number(c.h),
+            low: Number(c.l),
+            close: Number(c.c),
+            volume: Number(c.v) || 0,
+          }))
+          .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+          .sort((a, b) => a.time - b.time)
+          .slice(-limit);
+        const val = { interval: iv, candles, source: `Hyperliquid (${sym})` };
+        cache.set(ck, { ts: Date.now(), val });
+        return { ...val, cached: false };
+      }
+    }
+  } catch (e) { errs.push(`HL: ${e.message}`); }
+  // 3. Binance Vision Spot fallback
+  try {
+    const r = await fetch(
+      `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(sym + 'USDT')}&interval=${iv}&limit=${limit}`,
+      { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
+    );
+    if (r.ok) {
+      const arr = await r.json();
+      if (Array.isArray(arr) && arr.length >= 20) {
+        const candles = arr
+          .map((k) => ({
+            time: Math.floor(Number(k[0]) / 1000),
+            open: Number(k[1]),
+            high: Number(k[2]),
+            low: Number(k[3]),
+            close: Number(k[4]),
+            volume: Number(k[5]) || 0,
+          }))
+          .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+          .sort((a, b) => a.time - b.time);
+        const val = { interval: iv, candles, source: `Binance (${sym}USDT)` };
+        cache.set(ck, { ts: Date.now(), val });
+        return { ...val, cached: false };
+      }
+    }
+  } catch (e) { errs.push(`Binance: ${e.message}`); }
+
+  if (hit?.val) return { ...hit.val, cached: true, stale: true };
+  throw new Error(`未获取到 ${sym} ${iv} K 线（${errs.slice(0, 2).join('; ')}）`);
+}
+
+// ══════════════════════════════════════════════════
+// 虚拟币开单存档：服务器扫描新信号、记录止盈止损，存 Redis，每个币一个 key
+// 触发：Vercel Cron 每天 4 次 + 打开页面时（同一币 10 分钟内最多扫一次）
+// 扫描只依赖已收盘 K 线，晚几小时补扫结果也一样；15m 可回看约 6 天
+// ══════════════════════════════════════════════════
+const CRYPTO_TRADE_SYMBOLS = ['BTC', 'ETH', 'SOL', 'HYPE', 'BNB', 'XAU', 'XAG'];
+const CRYPTO_TRADE_MAX_AGE_MS = 10 * 60 * 1000;
+const cryptoTradeInflight = new Map();
+const cryptoTradeLastTry = new Map();
+let cryptoEnginePromise = null;
+
+function loadCryptoEngine() {
+  cryptoEnginePromise ||= import('../src/cryptoQuant.js')
+    .then((m) => (m.buildSymbolTradeRecords ? m : m.default));
+  return cryptoEnginePromise;
+}
+
+function cryptoTradesLocalFile(sym) {
+  const path = require('path');
+  return path.join(path.dirname(process.env.LOCAL_DATA_FILE), `crypto_trades_${sym}.json`);
+}
+
+// 读取失败必须抛错：绝不能把「读不到」当成「没有记录」，否则会用空数据覆盖历史
+async function readCryptoTrades(sym) {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  let raw = null;
+  if (url && token) {
+    const r = await fetch(`${url}/get/${encodeURIComponent(`wheel_crypto_trades_v1_${sym}`)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(6000),
+    });
+    const data = await r.json();
+    if (!r.ok || data.error || !('result' in data)) throw new Error(`存档读取失败 ${data.error || r.status}`);
+    raw = data.result;
+  } else if (canUseLocalFileStorage()) {
+    raw = await require('fs').promises.readFile(cryptoTradesLocalFile(sym), 'utf8')
+      .catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  } else {
+    throw new Error('服务器未配置 Redis，无法存档');
+  }
+  if (!raw) return { symbol: sym, trades: [], updatedAt: null };
+  const saved = JSON.parse(raw);
+  if (!Array.isArray(saved?.trades)) throw new Error('存档格式异常');
+  return saved;
+}
+
+async function writeCryptoTrades(sym, record) {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (url && token) {
+    const ok = await redisSet(url, token, `wheel_crypto_trades_v1_${sym}`, JSON.stringify(record));
+    if (!ok) throw new Error('存档写入失败');
+    return;
+  }
+  const file = cryptoTradesLocalFile(sym);
+  await require('fs').promises.mkdir(require('path').dirname(file), { recursive: true });
+  await require('fs').promises.writeFile(file, JSON.stringify(record));
+}
+
+async function runCryptoTradeSync(sym, saved) {
+  const sec = { '4h': 14400, '1h': 3600, '15m': 900 };
+  const ivs = Object.keys(sec);
+  const results = await Promise.all(ivs.map((iv) => fetchCryptoKlineInterval(sym, iv, 900)));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const timeframes = {};
+  results.forEach((r, i) => {
+    const iv = ivs[i];
+    // 存档只认 OKX 永续：换交易所价格有偏差，可能误判止损
+    if (!String(r.source).startsWith('OKX Swap') || r.stale) throw new Error(`${iv} 行情不是最新 OKX 永续数据，本次不更新`);
+    const bars = r.candles.filter((b) => b.time + sec[iv] <= nowSec);
+    for (let k = 1; k < bars.length; k += 1) {
+      if (bars[k].time - bars[k - 1].time !== sec[iv]) throw new Error(`${iv} 行情有缺口，本次不更新`);
+    }
+    timeframes[iv] = bars;
+  });
+  const { buildSymbolTradeRecords } = await loadCryptoEngine();
+  const { liveTrades } = buildSymbolTradeRecords(timeframes, sym, saved.trades, { nowSec, archive: true });
+  if (liveTrades.length < saved.trades.length) throw new Error('新结果比存档少，已拒绝覆盖');
+  const record = { symbol: sym, trades: liveTrades, updatedAt: new Date(Date.now()).toISOString() };
+  await writeCryptoTrades(sym, record);
+  return record;
+}
+
+/** 返回某币存档；过期则先补扫。补扫失败时仍返回旧存档，并带上 error */
+async function getCryptoTrades(sym) {
+  const saved = await readCryptoTrades(sym);
+  const fresh = saved.updatedAt && Date.now() - Date.parse(saved.updatedAt) < CRYPTO_TRADE_MAX_AGE_MS;
+  const triedRecently = Date.now() - (cryptoTradeLastTry.get(sym) || 0) < 60 * 1000;
+  if (cryptoTradeInflight.has(sym)) return cryptoTradeInflight.get(sym);
+  if (fresh || triedRecently) return saved;
+  cryptoTradeLastTry.set(sym, Date.now());
+  const job = runCryptoTradeSync(sym, saved)
+    .catch((e) => ({ ...saved, error: e.message }))
+    .finally(() => cryptoTradeInflight.delete(sym));
+  cryptoTradeInflight.set(sym, job);
+  return job;
+}
+
 module.exports = async function handler(req, res) {
   applySecurityAndCorsHeaders(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -3923,6 +4166,38 @@ module.exports = async function handler(req, res) {
   }
 
   // ══════════════════════════════════════════════════
+  // 虚拟币开单存档（公开只读；只处理固定币种，且同一币 10 分钟内最多补扫一次）
+  // /api/crypto-trades?symbol=BTC　单币　|　/api/cron/crypto-trades-N　定时扫全部
+  // ══════════════════════════════════════════════════
+  if (reqUrl.startsWith('/api/cron/crypto-trades') || reqUrl.includes('cronCryptoTrades=1')) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    res.setHeader('Cache-Control', 'no-store');
+    const summary = {};
+    for (const sym of CRYPTO_TRADE_SYMBOLS) {
+      try {
+        const r = await getCryptoTrades(sym);
+        summary[sym] = { trades: r.trades.length, open: r.trades.filter((t) => !t.closed).length, updatedAt: r.updatedAt, error: r.error };
+      } catch (e) {
+        summary[sym] = { error: e.message };
+      }
+    }
+    const ok = Object.values(summary).every((x) => !x.error);
+    return res.status(ok ? 200 : 502).json({ ok, summary });
+  }
+
+  if (reqUrl.startsWith('/api/crypto-trades')) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    res.setHeader('Cache-Control', 'no-store');
+    const sym = String(new URL(reqUrl, 'http://localhost').searchParams.get('symbol') || 'BTC').toUpperCase();
+    if (!CRYPTO_TRADE_SYMBOLS.includes(sym)) return res.status(404).json({ error: '该币种不在存档范围' });
+    try {
+      return res.status(200).json(await getCryptoTrades(sym));
+    } catch (e) {
+      return res.status(503).json({ error: e.message });
+    }
+  }
+
+  // ══════════════════════════════════════════════════
   // 虚拟币 & 贵金属永续合约 K 线（4H / 1H / 15m / 5m，公开只读）
   // /api/crypto-klines?symbol=ETH&intervals=4h,1h,15m,5m&limit=260
   // ══════════════════════════════════════════════════
@@ -3938,146 +4213,7 @@ module.exports = async function handler(req, res) {
     const intervals = [...new Set(rawIntervals.split(',').map((s) => s.trim().toLowerCase()).filter((s) => allowed.has(s)))];
     if (!intervals.length) intervals.push('4h', '1h', '15m');
 
-    const okxBarMap = { '4h': '4H', '1h': '1H', '15m': '15m', '5m': '5m' };
-    const msPerBar = { '4h': 4 * 3600000, '1h': 3600000, '15m': 900000, '5m': 300000 };
-    const ttlMap = { '4h': 60000, '1h': 45000, '15m': 20000, '5m': 15000 };
-
-    if (!globalThis.__cryptoKlineCache) globalThis.__cryptoKlineCache = new Map();
-    const cache = globalThis.__cryptoKlineCache;
-
-    const parseOkx = (rows) => {
-      const byTime = new Map();
-      for (const r of rows || []) {
-        const time = Math.floor(Number(r[0]) / 1000);
-        const close = Number(r[4]);
-        if (!Number.isFinite(time) || !Number.isFinite(close) || !(close > 0)) continue;
-        byTime.set(time, {
-          time,
-          open: Number(r[1]),
-          high: Number(r[2]),
-          low: Number(r[3]),
-          close,
-          volume: Number(r[5]) || 0,
-        });
-      }
-      return [...byTime.values()].sort((a, b) => a.time - b.time);
-    };
-
-    const fetchSingleInterval = async (iv) => {
-      const ck = `${sym}:${iv}:${limit}`;
-      const hit = cache.get(ck);
-      if (!force && hit && Date.now() - hit.ts < (ttlMap[iv] || 30000)) {
-        return { ...hit.val, cached: true };
-      }
-      const errs = [];
-      // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根并发翻页补齐，最高 900 根确保 EMA200 长历史贯通)
-      for (const suffix of ['-USDT-SWAP', '-USDT']) {
-        try {
-          const instId = `${sym}${suffix}`;
-          const firstLimit = Math.min(300, limit);
-          const r = await fetch(
-            `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${firstLimit}`,
-            { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
-          );
-          if (r.ok) {
-            const j = await r.json();
-            if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
-              let rawRows = j.data;
-              if (limit > 300 && j.data.length >= 280) {
-                const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
-                const barMs = msPerBar[iv] || 3600000;
-                if (Number.isFinite(oldestMs) && oldestMs > 0) {
-                  const extraPages = Math.min(2, Math.ceil((limit - 300) / 300));
-                  const pageTasks = [];
-                  for (let p = 0; p < extraPages; p += 1) {
-                    // 留 5 根重叠容错，parseOkx 按时间戳自动去重，确保页间无缝衔接
-                    const afterCursor = p === 0 ? oldestMs : (oldestMs - p * 295 * barMs);
-                    const pageLimit = Math.min(300, Math.max(60, limit - 300 - p * 295 + 15));
-                    pageTasks.push(
-                      fetch(
-                        `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${encodeURIComponent(String(afterCursor))}&limit=${pageLimit}`,
-                        { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
-                      )
-                        .then((resp) => (resp.ok ? resp.json() : null))
-                        .then((json) => (json?.code === '0' && Array.isArray(json.data) ? json.data : []))
-                        .catch(() => [])
-                    );
-                  }
-                  const extraResults = await Promise.all(pageTasks);
-                  for (const rows of extraResults) {
-                    if (rows.length) rawRows = rawRows.concat(rows);
-                  }
-                }
-              }
-              const candles = parseOkx(rawRows).slice(-limit);
-              const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
-              cache.set(ck, { ts: Date.now(), val });
-              return { ...val, cached: false };
-            }
-          }
-        } catch (e) { errs.push(`OKX${suffix}: ${e.message}`); }
-      }
-      // 2. Hyperliquid Perp API
-      try {
-        const endTime = Date.now();
-        const startTime = endTime - (msPerBar[iv] * (limit + 5));
-        const r = await fetch('https://api.hyperliquid.xyz/info', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_USER_AGENT },
-          body: JSON.stringify({ type: 'candleSnapshot', req: { coin: sym, interval: iv, startTime, endTime } }),
-          signal: AbortSignal.timeout(5500),
-        });
-        if (r.ok) {
-          const arr = await r.json();
-          if (Array.isArray(arr) && arr.length >= 20) {
-            const candles = arr
-              .map((c) => ({
-                time: Math.floor(Number(c.t) / 1000),
-                open: Number(c.o),
-                high: Number(c.h),
-                low: Number(c.l),
-                close: Number(c.c),
-                volume: Number(c.v) || 0,
-              }))
-              .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
-              .sort((a, b) => a.time - b.time)
-              .slice(-limit);
-            const val = { interval: iv, candles, source: `Hyperliquid (${sym})` };
-            cache.set(ck, { ts: Date.now(), val });
-            return { ...val, cached: false };
-          }
-        }
-      } catch (e) { errs.push(`HL: ${e.message}`); }
-      // 3. Binance Vision Spot fallback
-      try {
-        const r = await fetch(
-          `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(sym + 'USDT')}&interval=${iv}&limit=${limit}`,
-          { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
-        );
-        if (r.ok) {
-          const arr = await r.json();
-          if (Array.isArray(arr) && arr.length >= 20) {
-            const candles = arr
-              .map((k) => ({
-                time: Math.floor(Number(k[0]) / 1000),
-                open: Number(k[1]),
-                high: Number(k[2]),
-                low: Number(k[3]),
-                close: Number(k[4]),
-                volume: Number(k[5]) || 0,
-              }))
-              .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
-              .sort((a, b) => a.time - b.time);
-            const val = { interval: iv, candles, source: `Binance (${sym}USDT)` };
-            cache.set(ck, { ts: Date.now(), val });
-            return { ...val, cached: false };
-          }
-        }
-      } catch (e) { errs.push(`Binance: ${e.message}`); }
-
-      if (hit?.val) return { ...hit.val, cached: true, stale: true };
-      throw new Error(`未获取到 ${sym} ${iv} K 线（${errs.slice(0, 2).join('; ')}）`);
-    };
+    const fetchSingleInterval = (iv) => fetchCryptoKlineInterval(sym, iv, limit, force);
 
     try {
       const settled = await Promise.allSettled(intervals.map((iv) => fetchSingleInterval(iv)));
