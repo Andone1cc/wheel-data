@@ -20,7 +20,7 @@ import {
   formatCryptoPrice,
   pricePrecision,
 } from './cryptoQuant.js';
-import CryptoTradeCard, { TRADE_COLORS, TradeStatsBar, formatR, tradeTone } from './CryptoTradeCard.jsx';
+import CryptoTradeCard, { TRADE_COLORS, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
@@ -38,8 +38,6 @@ function defaultView(total, width) {
   return { from: total - bars, to: total + offset };
 }
 const EMPTY_TRADES = [];
-// 价格轴只放短标签，完整说明在下方「关键位置」与「止盈止损」卡片里
-const KEY_LEVEL_SHORT = { '4h-res': '压力', '4h-sup': '支撑', '4h-ema200': '4H200', '4h-ema21': '4H21' };
 
 function getApiBase() {
   if (typeof window === 'undefined') return DEFAULT_CLOUD_URL;
@@ -124,7 +122,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
-  const [showKeyLevels, setShowKeyLevels] = useState(true);
+  const [showKeyLevels, setShowKeyLevels] = useState(false); // 默认不画水平线，关键位看下方卡片
   const [showSignals, setShowSignals] = useState(true);
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
@@ -803,8 +801,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           color: lv.isHit ? lv.color : `${lv.color}aa`,
           lineWidth: lv.isHit ? 2 : 1,
           lineStyle: lv.style === 'solid' ? LineStyle.Solid : lv.style === 'dotted' ? LineStyle.Dotted : LineStyle.Dashed,
-          axisLabelVisible: lv.isHit,
-          title: `${KEY_LEVEL_SHORT[lv.id] || lv.label}${lv.isHit ? '★' : ''}`,
+          axisLabelVisible: false,
+          title: '',
         });
       });
     }
@@ -1023,26 +1021,23 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const trades = chartTrades.filter((t) => barByTime.has(t.bar4hTime));
     const latestTime = bars[bars.length - 1].time;
 
-    // 标签按间距自动降级：完整「编号 + R」→ 只留编号 → 只留箭头，避免文字叠在一起
-    const LABEL_FULL = 64;
-    const LABEL_ID = 24;
+    // 图上只标编号，盈亏看颜色、明细看卡片；两单太近时后一单只留箭头
+    const LABEL_WIDTH = 28;
     const buildMarkers = () => {
       const spacing = chart.timeScale().options().barSpacing;
-      const lastLabel = {};
+      const lastLabelAt = {};
       const list = trades.map((t) => {
         const isSel = t.id === selectedTrade?.id;
-        const prev = lastLabel[t.side];
-        const gap = prev ? ((t.bar4hTime - prev.time) / 14400) * spacing : Infinity;
-        const fits = (w) => gap >= (prev?.width || 0) / 2 + w / 2 + 4;
-        const width = isSel || fits(LABEL_FULL) ? LABEL_FULL : fits(LABEL_ID) ? LABEL_ID : 0;
-        if (width) lastLabel[t.side] = { time: t.bar4hTime, width };
+        const gap = ((t.bar4hTime - (lastLabelAt[t.side] ?? -Infinity)) / 14400) * spacing;
+        const showId = isSel || gap >= LABEL_WIDTH;
+        if (showId) lastLabelAt[t.side] = t.bar4hTime;
         return {
           time: t.bar4hTime,
           position: t.side === 'SHORT' ? 'aboveBar' : 'belowBar',
           shape: t.side === 'SHORT' ? 'arrowDown' : 'arrowUp',
           color: TRADE_COLORS[tradeTone(t)],
           size: isSel ? 2 : 1.2,
-          text: width === LABEL_FULL ? `${t.id} ${formatR(t.realizedR)}` : width ? t.id : '',
+          text: showId ? t.id : '',
         };
       });
       if (selectedTrade?.exitTime && barByTime.has(selectedTrade.exitTime)) {
@@ -1052,7 +1047,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           shape: 'square',
           color: TRADE_COLORS[tradeTone(selectedTrade)],
           size: 0.7,
-          text: `离场 ${selectedTrade.statusShort}`,
+          text: '离场',
         });
       }
       return list.sort((a, b) => a.time - b.time);
