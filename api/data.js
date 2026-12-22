@@ -4210,10 +4210,10 @@ module.exports = async function handler(req, res) {
         .catch(() => []);
 
       const fetchSpotHistOne = async (p) => {
-        // 源 1：腾讯 proxy.finance.qq.com 日线（香港云端最稳，无 WAF；260 日覆盖约 1 年趋势与 MA200）
+        // 源 1：腾讯 proxy.finance.qq.com 日线（香港云端最稳，无 WAF；460 日确保 1 年窗口内 EMA200 全程贯通）
         try {
           const j = await fetch(
-            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(p.indexCode)},day,,,260,qfq`,
+            `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(p.indexCode)},day,,,460,qfq`,
             { headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
           ).then((r) => (r.ok ? r.json() : null));
           const rows = j?.data?.[p.indexCode]?.day || j?.data?.[p.indexCode]?.qfqday || [];
@@ -4240,7 +4240,7 @@ module.exports = async function handler(req, res) {
         // 源 2：新浪 CN_MarketData
         try {
           const arr = await fetch(
-            `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=260`,
+            `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=460`,
             { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
           ).then((r) => (r.ok ? r.json() : []));
           const bars = [];
@@ -4268,7 +4268,7 @@ module.exports = async function handler(req, res) {
         // 源 3：东方财富 push2his
         try {
           const j = await fetch(
-            `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.${p.indexLabel}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=260`,
+            `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.${p.indexLabel}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=460`,
             { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
           ).then((r) => (r.ok ? r.json() : null));
           const bars = [];
@@ -4343,7 +4343,7 @@ module.exports = async function handler(req, res) {
         : (async () => {
             const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
             const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
-            const REDIS_HIST_KEY = 'cn_futures_hist_v2';
+            const REDIS_HIST_KEY = 'cn_futures_hist_v3';
             let redisFallback = null;
 
             // 先尝试从 Upstash Redis 读取已持久化历史日线（跨冷启动秒开）
