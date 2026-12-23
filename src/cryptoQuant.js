@@ -1797,29 +1797,51 @@ const SAME_SWING_MAX_BLOCK_SEC = 28 * 3600;
  * （若直接取整根 4H/1H，会把开单之后才出现的高低点/收盘价提前泄露给信号判断）
  */
 function higherTfAsOf(bars, tfSec, closeTs, bars15) {
-  const closed = bars.filter((b) => b.time + tfSec <= closeTs);
+  let lo = 0;
+  let hi = bars.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid].time + tfSec <= closeTs) lo = mid + 1;
+    else hi = mid;
+  }
+  const closed = bars.slice(Math.max(0, lo - 260), lo);
   const openTime = Math.floor((closeTs - 1) / tfSec) * tfSec;
   if (openTime + tfSec > closeTs) {
-    const parts = bars15.filter((b) => b.time >= openTime && b.time + BAR_15M <= closeTs);
-    if (parts.length) {
-      closed.push({
-        time: openTime,
-        open: parts[0].open,
-        high: Math.max(...parts.map((b) => b.high)),
-        low: Math.min(...parts.map((b) => b.low)),
-        close: parts[parts.length - 1].close,
-        volume: parts.reduce((sum, b) => sum + (b.volume || 0), 0),
-      });
+    let open = null;
+    let high = -Infinity;
+    let low = Infinity;
+    let close = null;
+    let volume = 0;
+    for (let i = bars15.length - 1; i >= 0; i -= 1) {
+      const b = bars15[i];
+      if (b.time < openTime) break;
+      if (b.time + BAR_15M > closeTs) continue;
+      if (close == null) close = b.close;
+      open = b.open;
+      if (b.high > high) high = b.high;
+      if (b.low < low) low = b.low;
+      volume += b.volume || 0;
+    }
+    if (open != null) {
+      closed.push({ time: openTime, open, high, low, close, volume });
+      if (closed.length > 260) closed.shift();
     }
   }
-  return closed.slice(-260);
+  return closed;
 }
 
-/** 同一波段冷却截止时间。只依赖当时已知信息，保证「一直开着页面」和「事后重新扫描」结果一致 */
+function parseUtc8Datetime(dt) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})$/.exec(String(dt || '').trim());
+  if (!m) return null;
+  return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])) / 1000) - 8 * 3600;
+}
+
+/** 同一波段冷却截止时间。必须用精确的 15m 离场时间（不能用向下取整的 4H exitTime，否则会提前泄露未来离场） */
 function swingBlockUntil(trade) {
+  const exactExit = parseUtc8Datetime(trade.exitDt) ?? (trade.exitTime ? trade.exitTime + 14400 : null);
   return Math.max(
     trade.ts + SAME_SWING_COOLDOWN_SEC,
-    Math.min(trade.exitTime || Infinity, trade.ts + SAME_SWING_MAX_BLOCK_SEC)
+    Math.min(exactExit || Infinity, trade.ts + SAME_SWING_MAX_BLOCK_SEC)
   );
 }
 
@@ -1827,7 +1849,7 @@ function swingBlockUntil(trade) {
  * 实时多周期前向自动扫描器（随着新 K 线生成自动识别新的高胜率叠 Buff 开单点）
  * 使用与实盘 AI 决策一致的 4H + 1H + 15m 四道硬门禁引擎。
  * 不重绘的三个前提（改动时务必保留，见 check-trades.mjs）：
- *   1) 只在整点收盘的 15m 上判断，且只用已收盘的 15m；
+ *   1) 每根已收盘的 15m 依次判断，且只用已收盘的 15m；
  *   2) 高周期用 higherTfAsOf 还原，不看未来；
  *   3) 每次判断都用固定长度的 15m 窗口，不随数据起点变化。
  */
@@ -1850,7 +1872,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
   for (let idx = SCAN_WINDOW_15M - 1; idx < c15Win.length; idx += 1) {
     const curTs = c15Win[idx].time;
     const closeTs = curTs + BAR_15M;
-    if (closeTs % 3600 !== 0 || closeTs > nowSec || curTs <= blockUntilTs) continue;
+    if (closeTs > nowSec || curTs <= blockUntilTs) continue;
 
     const s15 = c15Win.slice(idx + 1 - SCAN_WINDOW_15M, idx + 1);
     const s1 = higherTfAsOf(c1, 3600, closeTs, s15);

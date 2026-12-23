@@ -73,7 +73,7 @@ export function TradeRecordList({ trades, symbol, selectedId, onPick }) {
 }
 
 /** 点击进场点后的详情卡：默认只看结论，Buff 明细与复盘折叠 */
-export default function CryptoTradeCard({ trade, symbol, dock = 'right', onClose }) {
+export default function CryptoTradeCard({ trade, symbol, dock = 'right', timeframe = '4h', canInspect15m = false, onJumpTimeframe, onClose }) {
   const [expanded, setExpanded] = useState(false);
   if (!trade) return null;
   const isShort = trade.side === 'SHORT';
@@ -119,9 +119,21 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', onClose
         ))}
       </div>
 
-      <button type="button" className="crypto-trade-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-        {expanded ? '收起' : 'Buff 明细与复盘'}
-      </button>
+      <div className="crypto-trade-actions">
+        <button type="button" className="crypto-trade-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? '收起' : 'Buff 明细与复盘'}
+        </button>
+        {onJumpTimeframe && timeframe !== '15m' && canInspect15m && (
+          <button type="button" className="crypto-trade-jump" onClick={() => onJumpTimeframe('15m')}>
+            看 15m 入场 →
+          </button>
+        )}
+        {onJumpTimeframe && timeframe !== '4h' && (
+          <button type="button" className="crypto-trade-jump" onClick={() => onJumpTimeframe('4h')}>
+            ← 回 4H
+          </button>
+        )}
+      </div>
       {expanded && (
         <>
           <ul className="crypto-trade-buffs">
