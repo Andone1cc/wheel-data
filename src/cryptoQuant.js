@@ -1697,7 +1697,10 @@ function formatUtc8Datetime(unixSec) {
 
 /**
  * 严格因果模拟单笔开单记录在后续 K 线上的实际盈亏状态
- * 规则：保守同棒先触 SL 优先；触及 T1 减仓 50% 并将余仓止损移至开仓成本保本（BE）；未结束则实时跟踪浮盈浮亏
+ * 支持：
+ *   1) 单笔旧记录（兼容）；
+ *   2) v2 分批记录（A 25% 破15m21 / B 25% 破颈线 / C 50% 1H收破1H21，总风险封顶 1R）
+ * 规则：保守同棒先触 SL 优先；触及 T1 减仓 50% 并将余仓止损移至各批次成本保本（BE）；未结束则实时跟踪浮盈浮亏
  */
 export function simulateTradeOutcome(trade, candles4h = [], candles15m = [], options = {}) {
   if (!trade || !Array.isArray(candles4h) || !candles4h.length) return trade;
@@ -1707,16 +1710,225 @@ export function simulateTradeOutcome(trade, candles4h = [], candles15m = [], opt
   const rr1 = Number.isFinite(trade.rr1) ? trade.rr1 : (isLong ? (trade.t1 - trade.entry) / risk : (trade.entry - trade.t1) / risk);
   const rr2 = Number.isFinite(trade.rr2) ? trade.rr2 : (isLong ? (trade.t2 - trade.entry) / risk : (trade.entry - trade.t2) / risk);
 
-  // 优先用 15m 精准走查覆盖区间，再无缝衔接 4H K 线（支持跨周/跨月长期追踪）
-  // 存档过的未平仓单带 simTo：之前的 K 线已算过，从那之后接着走
+  const nowSec = Number(options.nowSec) || 0;
   const resumeTs = Math.max(trade.ts, Number(trade.simTo) || 0);
-  const bars15 = Array.isArray(candles15m) ? candles15m.filter((b) => b.time > resumeTs) : [];
+  const bars15 = Array.isArray(candles15m)
+    ? candles15m.filter((b) => b.time > resumeTs && (!nowSec || b.time + 900 <= nowSec))
+    : [];
   const last15Ts = bars15.length ? bars15[bars15.length - 1].time : resumeTs;
   const first15Ts = bars15.length ? bars15[0].time : Infinity;
-  const bars4Pre = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, resumeTs) && b.time < first15Ts);
-  const bars4Post = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, last15Ts));
+  const bars4Pre = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, resumeTs) && b.time < first15Ts && (!nowSec || b.time + 14400 <= nowSec));
+  const bars4Post = candles4h.filter((b) => b.time > Math.max(trade.bar4hTime, last15Ts) && (!nowSec || b.time + 14400 <= nowSec));
   const simBars = [...bars4Pre, ...bars15, ...bars4Post].sort((a, b) => a.time - b.time);
 
+  // ── v2 分批模式（A25 / B25 / C50）──
+  if (Array.isArray(trade.tranches) && trade.tranches.length > 0) {
+    const tranches = trade.tranches.map((tr) => ({ ...tr }));
+    const candles1h = Array.isArray(options.candles1h) ? options.candles1h : [];
+    const e1Arr = candles1h.length >= 21 ? calcEMA(candles1h, 21) : [];
+    const h1ByTime = new Map(candles1h.map((b) => [b.time, b]));
+    const e1ByTime = new Map(e1Arr.map((x) => [x.time, x.value]));
+
+    let bDone = Boolean(trade.simDoneB ?? tranches.some((tr) => tr.tag === 'B' || tr.tag === 'AB'));
+    let cDone = Boolean(trade.simDoneC ?? tranches.some((tr) => tr.tag === 'C'));
+    let hitT1Global = Boolean(trade.simHitT1 ?? tranches.some((tr) => tr.hitT1));
+    let anySL = tranches.some((tr) => tr.res === '止损');
+    let t1Time = trade.t1Time || null;
+    let lastExitTs = parseUtc8Datetime(trade.exitDt) ?? null;
+    let lastExitPrice = trade.exitPrice ?? null;
+    const neckPrice = Number.isFinite(trade.neckPrice) ? trade.neckPrice : null;
+
+    for (const bar of simBars) {
+      const bt = bar.time;
+      const is15mBar = bt >= first15Ts && bt <= last15Ts;
+      let allClosed = true;
+
+      for (const tr of tranches) {
+        if (tr.closed) continue;
+        const trRisk = Math.max(Math.abs(tr.entry - trade.sl), tr.entry * 0.0005);
+        const curSL = tr.hitT1 ? tr.entry : trade.sl;
+        const slHit = isLong ? bar.low <= curSL : bar.high >= curSL;
+        if (slHit) {
+          tr.closed = true;
+          tr.exitTs = bt;
+          tr.exitPrice = curSL;
+          lastExitTs = bt;
+          lastExitPrice = curSL;
+          if (tr.hitT1) {
+            const trRr1 = ((trade.t1 - tr.entry) * (isLong ? 1 : -1)) / trRisk;
+            tr.r = Number((0.5 * trRr1).toFixed(2));
+            tr.res = 'T1保本';
+          } else {
+            tr.r = -1.0;
+            tr.res = '止损';
+            anySL = true;
+          }
+          continue;
+        }
+        const t1Hit = isLong ? bar.high >= trade.t1 : bar.low <= trade.t1;
+        if (!tr.hitT1 && t1Hit) {
+          tr.hitT1 = true;
+          hitT1Global = true;
+          if (!t1Time) t1Time = bt;
+        }
+        const t2Hit = isLong ? bar.high >= trade.t2 : bar.low <= trade.t2;
+        if (tr.hitT1 && t2Hit) {
+          tr.closed = true;
+          tr.exitTs = bt;
+          tr.exitPrice = trade.t2;
+          lastExitTs = bt;
+          lastExitPrice = trade.t2;
+          const trRr1 = ((trade.t1 - tr.entry) * (isLong ? 1 : -1)) / trRisk;
+          const trRr2 = ((trade.t2 - tr.entry) * (isLong ? 1 : -1)) / trRisk;
+          tr.r = Number((0.5 * trRr1 + 0.5 * trRr2).toFixed(2));
+          tr.res = 'T2全盈';
+          continue;
+        }
+        allClosed = false;
+      }
+
+      if (allClosed && (anySL || hitT1Global)) break;
+
+      // 未触 T1、未止损、且距 A 批 24 小时内：继续检测 B（破颈线）与 C（1H 收破 1H EMA21）
+      if (is15mBar && !hitT1Global && !anySL && bt - trade.ts <= 24 * 3600) {
+        if (!bDone && neckPrice != null) {
+          const bHit = isLong ? bar.close > neckPrice : bar.close < neckPrice;
+          if (bHit) {
+            const bRisk = Math.abs(bar.close - trade.sl);
+            if (bRisk > bar.close * 0.0005) {
+              tranches.push({
+                tag: 'B',
+                w: 0.25,
+                ts: bt,
+                dt: formatUtc8Datetime(bt),
+                entry: Number(bar.close.toFixed(4)),
+                r: 0,
+                res: '持仓中',
+                closed: false,
+                hitT1: false,
+              });
+              bDone = true;
+            }
+          }
+        }
+        const closeTs = bt + 900;
+        if (!cDone && closeTs % 3600 === 0) {
+          const h1Open = closeTs - 3600;
+          const h1Bar = h1ByTime.get(h1Open);
+          const h1Ema = e1ByTime.get(h1Open);
+          if (h1Bar && Number.isFinite(h1Ema)) {
+            const cHit = isLong ? h1Bar.close > h1Ema : h1Bar.close < h1Ema;
+            if (cHit) {
+              const cEntry = h1Bar.close;
+              const cRisk = Math.abs(cEntry - trade.sl);
+              if (cRisk > cEntry * 0.0005) {
+                tranches.push({
+                  tag: 'C',
+                  w: 0.50,
+                  ts: bt,
+                  dt: formatUtc8Datetime(bt),
+                  entry: Number(cEntry.toFixed(4)),
+                  r: 0,
+                  res: '持仓中',
+                  closed: false,
+                  hitT1: false,
+                });
+                cDone = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const lastClose = (bars15.length ? bars15[bars15.length - 1].close : null) ?? candles4h[candles4h.length - 1]?.close ?? trade.entry;
+    let totalWeightedR = 0;
+    let allClosedFinal = true;
+    for (const tr of tranches) {
+      if (tr.closed) {
+        totalWeightedR += tr.w * (Number(tr.r) || 0);
+      } else {
+        allClosedFinal = false;
+        const trRisk = Math.max(Math.abs(tr.entry - trade.sl), tr.entry * 0.0005);
+        const curOpenR = ((lastClose - tr.entry) * (isLong ? 1 : -1)) / trRisk;
+        if (tr.hitT1) {
+          const trRr1 = ((trade.t1 - tr.entry) * (isLong ? 1 : -1)) / trRisk;
+          tr.r = Number((0.5 * trRr1 + 0.5 * curOpenR).toFixed(2));
+          tr.res = '过T1持仓';
+        } else {
+          tr.r = Number(curOpenR.toFixed(2));
+          tr.res = '持仓中';
+        }
+        totalWeightedR += tr.w * tr.r;
+      }
+    }
+
+    const filledPct = Math.round(tranches.reduce((s, tr) => s + tr.w, 0) * 100);
+    const realizedR = Number(totalWeightedR.toFixed(2));
+    let status = 'OPEN';
+    let statusLabel = `分批持仓中（已成交 ${filledPct}%）`;
+    let statusShort = '持仓中';
+    if (allClosedFinal && (anySL || hitT1Global)) {
+      if (realizedR <= 0) {
+        status = 'LOSS_SL';
+        statusLabel = `分批止损（成交 ${filledPct}%）`;
+        statusShort = '止损';
+      } else if (tranches.some((tr) => tr.res === 'T2全盈')) {
+        status = 'WIN_T2';
+        statusLabel = '分批 T2 全盈';
+        statusShort = 'T2全盈';
+      } else {
+        status = 'WIN_T1_BE';
+        statusLabel = '分批 T1 保本';
+        statusShort = 'T1保本';
+      }
+    } else if (hitT1Global) {
+      status = 'OPEN_T1';
+      statusLabel = `已过 T1 · 保本持仓（${filledPct}%）`;
+      statusShort = '过T1持仓';
+    }
+
+    // 同步更新 tfTable 里的 1H C批与 15m A/B 状态
+    const tfTable = Array.isArray(trade.tfTable)
+      ? trade.tfTable.map((row) => {
+          if (row.tf === '1H') {
+            const cTr = tranches.find((tr) => tr.tag === 'C');
+            const cTxt = cTr ? `C批 ${cTr.dt.slice(11)} 过21` : 'C批待过21';
+            const rest = String(row.sig || '').replace(/C批[^·]*/, '').replace(/^\s*·\s*/, '').trim();
+            return { ...row, sig: rest ? `${cTxt} · ${rest}` : cTxt };
+          }
+          return row;
+        })
+      : trade.tfTable;
+
+    return {
+      ...trade,
+      tranches,
+      tfTable,
+      combo: `${tranches.map((tr) => tr.tag).join('+')} 分批(${filledPct}%)`,
+      rr1: Number(rr1.toFixed(2)),
+      rr2: Number(rr2.toFixed(2)),
+      t1Time: t1Time ? Math.floor(t1Time / 14400) * 14400 : null,
+      exitTime: allClosedFinal && lastExitTs ? Math.floor(lastExitTs / 14400) * 14400 : null,
+      exitDt: allClosedFinal && lastExitTs ? formatUtc8Datetime(lastExitTs) : null,
+      exitPrice: allClosedFinal && lastExitPrice != null ? lastExitPrice : lastClose,
+      status,
+      statusLabel,
+      statusShort,
+      realizedR,
+      ...(options.archive
+        ? {
+            closed: Boolean(allClosedFinal && (anySL || hitT1Global)),
+            simTo: Math.max(resumeTs, last15Ts),
+            simHitT1: hitT1Global,
+            simDoneB: bDone,
+            simDoneC: cDone,
+          }
+        : {}),
+    };
+  }
+
+  // ── 兼容旧版单笔模拟 ──
   let hitT1 = Boolean(trade.simTo && trade.simHitT1);
   let hitT2 = false;
   let hitSL = false;
@@ -1806,7 +2018,6 @@ export function simulateTradeOutcome(trade, candles4h = [], candles15m = [], opt
     statusLabel,
     statusShort,
     realizedR,
-    // 仅服务器存档时写入（只喂已收盘 K 线），浏览器里的临时计算不落这些字段
     ...(options.archive
       ? { closed: Boolean(exitTime), simTo: Math.max(resumeTs, last15Ts), simHitT1: hitT1 }
       : {}),
@@ -1873,8 +2084,140 @@ function swingBlockUntil(trade) {
 }
 
 /**
- * 实时多周期前向自动扫描器（随着新 K 线生成自动识别新的高胜率叠 Buff 开单点）
- * 使用与实盘 AI 决策一致的 4H + 1H + 15m 四道硬门禁引擎。
+ * v2 规则评估器（4H 四类硬位置 + 15m 双顶/次高 A批破21 + 清晰度 1.0%/0.5% 分档 + 逆势带 4H 极值 0.5% 自动开单）
+ * 严格因果：只读取 an（由 higherTfAsOf 还原）与已收盘 K 线。
+ */
+function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
+  const tf4 = an?.tf?.['4h'];
+  const tf1 = an?.tf?.['1h'];
+  const tf15 = an?.tf?.['15m'];
+  if (!tf4 || !tf1 || !tf15 || !tf15.pattern15m) return null;
+
+  const cur = s15[s15.length - 1];
+  const entry = cur.close;
+  const p15 = tf15.pattern15m;
+  const recent15 = s15.slice(-16);
+  const peakHigh15 = Math.max(...recent15.map((b) => b.high));
+  const peakLow15 = Math.min(...recent15.map((b) => b.low));
+  const closed4h6 = s4.filter((b) => b.time + 14400 <= closeTs).slice(-6);
+  const high4_6 = closed4h6.length ? Math.max(...closed4h6.map((b) => b.high)) : peakHigh15;
+  const low4_6 = closed4h6.length ? Math.min(...closed4h6.map((b) => b.low)) : peakLow15;
+  const osc15ByTime = new Map((tf15.osc || []).map((x) => [x.time, x]));
+
+  // 从近 90 根 4H 摆动点提取四类硬位置（剔除孤立 4H EMA21）
+  const cutoff4h = s4.length > 90 ? s4[s4.length - 90].time : 0;
+  const swingHighs4 = (tf4.swings?.highs || []).filter((p) => p.time >= cutoff4h && p.time + 14400 <= closeTs);
+  const swingLows4 = (tf4.swings?.lows || []).filter((p) => p.time >= cutoff4h && p.time + 14400 <= closeTs);
+
+  const candidates = [];
+  for (const side of ['SHORT', 'LONG']) {
+    const isLong = side === 'LONG';
+    const isTrend = isLong ? Boolean(tf4.aboveEma200) : !tf4.aboveEma200;
+
+    // 1) 15m 形态 + A 批破 EMA21（且不追在反向超卖/超买区）
+    const pat = isLong ? (p15.doubleBottom || p15.bullRetest) : (p15.doubleTop || p15.bearRetest);
+    if (!pat) continue;
+    const aCross = p15.emaCross;
+    if (!aCross || aCross.side !== side || aCross.barsAgo > 1) continue;
+    const lastOsc15 = tf15.lastOsc?.value ?? 0;
+    if (isLong ? lastOsc15 >= 28 : lastOsc15 <= -28) continue;
+
+    // 2) 4H 四类硬位置（前高/前低、支阻互换、箱体沿、EMA200；明确剔除孤立 EMA21）
+    const peak = isLong ? peakLow15 : peakHigh15;
+    const hardLevels = [];
+    if (isLong) {
+      swingLows4.forEach((p) => hardLevels.push({ kind: '前低', label: `4H 前低 ${formatCryptoPrice(p.price, symbol)}`, price: p.price }));
+      swingHighs4.filter((p) => p.price <= entry * 1.012).forEach((p) => hardLevels.push({ kind: '支阻互换', label: `4H 支阻互换 ${formatCryptoPrice(p.price, symbol)}`, price: p.price }));
+      if (Number.isFinite(tf4.sr?.support)) hardLevels.push({ kind: '箱体下沿', label: `4H 箱体下沿 ${formatCryptoPrice(tf4.sr.support, symbol)}`, price: tf4.sr.support });
+    } else {
+      swingHighs4.forEach((p) => hardLevels.push({ kind: '前高', label: `4H 前高 ${formatCryptoPrice(p.price, symbol)}`, price: p.price }));
+      swingLows4.filter((p) => p.price >= entry * 0.988).forEach((p) => hardLevels.push({ kind: '支阻互换', label: `4H 支阻互换 ${formatCryptoPrice(p.price, symbol)}`, price: p.price }));
+      if (Number.isFinite(tf4.sr?.resistance)) hardLevels.push({ kind: '箱体上沿', label: `4H 箱体上沿 ${formatCryptoPrice(tf4.sr.resistance, symbol)}`, price: tf4.sr.resistance });
+    }
+    if (Number.isFinite(tf4.lastEma200)) {
+      hardLevels.push({ kind: 'EMA200', label: `4H EMA200 ${formatCryptoPrice(tf4.lastEma200, symbol)}`, price: tf4.lastEma200 });
+    }
+
+    let matched = null;
+    for (const lv of hardLevels) {
+      const dist = Math.abs(peak - lv.price) / lv.price;
+      const rightSide = isLong ? entry >= lv.price * 0.994 : entry <= lv.price * 1.006;
+      if (dist <= 0.011 && rightSide && (!matched || dist < matched.dist)) {
+        matched = { ...lv, dist };
+      }
+    }
+    if (!matched) continue;
+
+    // 3) 4H 共振项与逆势保护（逆势无需人工确认，但必须带 4H 超买/超卖极值）
+    const recentOsc4 = (tf4.osc || []).slice(-6);
+    const minRsi4 = recentOsc4.length ? Math.min(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
+    const maxRsi4 = recentOsc4.length ? Math.max(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
+    const ob4 = isLong
+      ? (tf4.minOscRecent <= -28 || minRsi4 <= 38)
+      : (tf4.maxOscRecent >= 28 || maxRsi4 >= 62);
+    if (!isTrend && !ob4) continue;
+
+    const hitEma200Overlap = matched.kind !== 'EMA200' && Number.isFinite(tf4.lastEma200) && Math.abs(peak - tf4.lastEma200) / tf4.lastEma200 <= 0.012;
+    const hitEma21Overlap = Number.isFinite(tf4.lastEma21) && Math.abs(peak - tf4.lastEma21) / tf4.lastEma21 <= 0.008;
+    const wick4 = (tf4.wicks || []).find((w) => w.barsAgo <= 4 && w.side === (isLong ? 'BULL' : 'BEAR'));
+    const res4Hit = hitEma200Overlap || hitEma21Overlap || ob4 || Boolean(wick4);
+
+    // 4) 止损（近 6 根已收盘 4H 极值与 15m 极点取更外侧 + 0.3%）与止盈空间（T1 ≥ 1R 且 T2 ≥ 1.6R）
+    const sl = isLong ? Math.min(low4_6, peakLow15) * 0.997 : Math.max(high4_6, peakHigh15) * 1.003;
+    const risk = Math.abs(entry - sl);
+    const riskPct = (risk / entry) * 100;
+    if (!(riskPct >= 0.4 && riskPct <= 6.5)) continue;
+
+    const basePlan = an.evalBySide?.[side]?.plan;
+    if (!basePlan) continue;
+    const t1 = basePlan.target1;
+    const t2 = basePlan.target2;
+    const rr1 = ((t1 - entry) * (isLong ? 1 : -1)) / risk;
+    const rr2 = ((t2 - entry) * (isLong ? 1 : -1)) / risk;
+    if (!(rr1 >= 1.0 && rr2 >= 1.6)) continue;
+
+    // 5) 15m 极值区强背离与清晰度分档（顺势清晰 1.0% / 顺势普通与逆势达标 0.5%）
+    const p1Pt = isLong ? (pat.l1) : (pat.h1);
+    const p2Pt = isLong ? (pat.l2) : (pat.h2);
+    const r1 = p1Pt ? osc15ByTime.get(p1Pt.time)?.rsi : null;
+    const r2 = p2Pt ? osc15ByTime.get(p2Pt.time)?.rsi : null;
+    const rsi15Strong = (r1 != null && r2 != null)
+      ? (isLong ? (r1 <= 31 && r2 - r1 >= 5) : (r1 >= 67 && r1 - r2 >= 5))
+      : Boolean(isLong ? p15.bullDivergence : p15.bearDivergence);
+    const rsiDesc = (r1 != null && r2 != null) ? `${Math.round(r1)}→${Math.round(r2)}` : '';
+
+    const ob15 = isLong ? tf15.minOscRecent <= -28 : tf15.maxOscRecent >= 28;
+    const clarityHits = (rsi15Strong ? 1 : 0) + (ob4 || ob15 ? 1 : 0) + (res4Hit ? 1 : 0);
+    const isGradeA = isTrend && clarityHits >= 2 && rr1 >= 1.5;
+    const riskAcctPct = isGradeA ? 1.0 : 0.5;
+    const sizingTag = isGradeA ? 'A级 1.0%' : (isTrend ? 'B级 0.5%' : '逆势 0.5%');
+
+    // 1H 双顶/双底（保留）与 C 批初始状态
+    const h1Pat = isLong ? tf1.pattern1h?.doubleBottom : tf1.pattern1h?.doubleTop;
+    const closed1h = s1.filter((b) => b.time + 3600 <= closeTs);
+    const lastClosed1h = closed1h[closed1h.length - 1];
+    const e1Arr = closed1h.length >= 21 ? calcEMA(closed1h, 21) : [];
+    const lastE1 = e1Arr.length ? e1Arr[e1Arr.length - 1].value : tf1.lastEma21;
+    const cAlready = Boolean(lastClosed1h && Number.isFinite(lastE1) && (isLong ? lastClosed1h.close > lastE1 : lastClosed1h.close < lastE1));
+    const neckPrice = Number.isFinite(pat.neckline) ? pat.neckline : null;
+    const bAlready = Boolean(neckPrice != null && (isLong ? entry > neckPrice : entry < neckPrice));
+
+    const score = (isGradeA ? 10 : isTrend ? 6 : 3) + clarityHits + (h1Pat ? 1 : 0);
+    candidates.push({
+      side, isLong, isTrend, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
+      pat, patName: isLong ? (p15.doubleBottom ? 'W底' : '次低HL') : (p15.doubleTop ? 'M顶' : '次高LH'),
+      rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
+      entry, sl, t1, t2, t1Label: basePlan.t1Label, t2Label: basePlan.t2Label,
+      riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score,
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0] || null;
+}
+
+/**
+ * 实时多周期前向自动扫描器（v2 规则：4H 四类硬位置 + 15m A/B/C 分批 + 清晰度 1.0%/0.5% 分档）
  * 不重绘的三个前提（改动时务必保留，见 check-trades.mjs）：
  *   1) 每根已收盘的 15m 依次判断，且只用已收盘的 15m；
  *   2) 高周期用 higherTfAsOf 还原，不看未来；
@@ -1902,37 +2245,63 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     if (closeTs > nowSec || curTs <= blockUntilTs) continue;
 
     const s15 = c15Win.slice(idx + 1 - SCAN_WINDOW_15M, idx + 1);
+    // 严格等价的因果剪枝：v2 A 批要求近 1 根 15m 收盘穿过 15m EMA21，未穿过时直接跳过高周期重算
+    const e15Quick = calcEMA(s15, 21);
+    const e15Map = new Map(e15Quick.map((x) => [x.time, x.value]));
+    let hasRecentEmaCross = false;
+    for (let k = s15.length - 1; k >= Math.max(1, s15.length - 2); k -= 1) {
+      const bCur = s15[k];
+      const bPrev = s15[k - 1];
+      const ec = e15Map.get(bCur.time);
+      const ep = e15Map.get(bPrev.time);
+      if (ec != null && ep != null && ((bPrev.close < ep && bCur.close >= ec) || (bPrev.close > ep && bCur.close <= ec))) {
+        hasRecentEmaCross = true;
+        break;
+      }
+    }
+    if (!hasRecentEmaCross) continue;
+
     const s1 = higherTfAsOf(c1, 3600, closeTs, s15);
     const s4 = higherTfAsOf(c4, 14400, closeTs, s15);
     if (s4.length < 208 || s1.length < 36) continue;
 
     const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol);
-    const ai = an?.aiAdvice;
-    if (!ai) continue;
-
-    // 高置信度自动标注门槛：顺势 1.0%（≥5/7 Buff）或 震荡/逆势 0.5% 强共振（≥6/7 Buff）
-    const qualified =
-      (ai.actionCode === 'EXECUTE_FULL' && ai.buffCount >= 5) ||
-      (ai.actionCode === 'EXECUTE_HALF' && ai.buffCount >= 6);
-    if (!qualified) continue;
+    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol);
+    if (!cand) continue;
 
     const bar4hTime = Math.floor(curTs / 14400) * 14400;
-    const dedupKey = `${symbol}:${bar4hTime}:${ai.side}`;
+    const dedupKey = `${symbol}:${bar4hTime}:${cand.side}`;
     if (existingKeys.has(dedupKey)) {
       blockUntilTs = Math.max(blockUntilTs, curTs + SAME_SWING_COOLDOWN_SEC);
       continue;
     }
 
-    const sideBuffs = (ai.side === 'SHORT' ? an.shortBuffs : an.longBuffs) || [];
-    const signals = (an.keySignalsSummary || [])
-      .filter((s) => s.kind !== 'POS')
-      .map((s) => `${s.tf} ${String(s.label || '').replace(new RegExp(`^${s.tf}\\s*`, 'i'), '')}`);
+    const dtStr = formatUtc8Datetime(curTs);
+    const initTranches = [];
+    if (cand.bAlready) {
+      initTranches.push({ tag: 'AB', w: 0.50, ts: curTs, dt: dtStr, entry: Number(cand.entry.toFixed(4)), r: 0, res: '持仓中', closed: false, hitT1: false });
+    } else {
+      initTranches.push({ tag: 'A', w: 0.25, ts: curTs, dt: dtStr, entry: Number(cand.entry.toFixed(4)), r: 0, res: '持仓中', closed: false, hitT1: false });
+    }
+    if (cand.cAlready) {
+      initTranches.push({ tag: 'C', w: 0.50, ts: curTs, dt: dtStr, entry: Number(cand.entry.toFixed(4)), r: 0, res: '持仓中', closed: false, hitT1: false });
+    }
 
-    const sizingTag = ai.riskPctOfAccount >= 1.0
-      ? '顺势 1.0%'
-      : ai.alignment === 'COUNTER_TREND' || ai.alignment === 'RANGE_COUNTER_MACRO'
-        ? '逆势 0.5%'
-        : '震荡 0.5%';
+    const sig4 = [cand.isTrend ? '顺势' : '逆势'];
+    if (cand.hitEma200Overlap) sig4.push('叠EMA200');
+    if (cand.hitEma21Overlap) sig4.push('叠EMA21');
+    if (cand.ob4) sig4.push(cand.isLong ? '超卖' : '超买');
+    if (cand.wick4) sig4.push(cand.isLong ? `长下影 ${cand.wick4.wickRatio}%` : `长上影 ${cand.wick4.wickRatio}%`);
+
+    const sig1 = [cand.cAlready ? `C批 ${dtStr.slice(11)} 过21` : 'C批待过21'];
+    if (cand.h1Pat) sig1.push(cand.isLong ? '1H双底' : '1H双顶');
+
+    const sig15 = [cand.patName];
+    if (cand.rsiDesc) sig15.push(cand.rsi15Strong ? `背离 ${cand.rsiDesc}` : `RSI ${cand.rsiDesc}`);
+    sig15.push(cand.bAlready ? 'AB触发' : 'A触发');
+
+    const sideBuffs = (cand.side === 'SHORT' ? an.shortBuffs : an.longBuffs) || [];
+    const hitBuffCount = sideBuffs.filter((b) => b.hit).length;
 
     const rawTrade = {
       id: `N${String(seq).padStart(2, '0')}`,
@@ -1941,18 +2310,23 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       dedupKey,
       ts: curTs,
       bar4hTime,
-      dt: formatUtc8Datetime(curTs),
-      side: ai.side,
-      regime: an.marketRegime.shortLabel,
-      combo: ai.combo || '多周期共振',
-      riskAcctPct: ai.riskPctOfAccount,
-      sizingTag,
-      keyLevelLabel: ai.matchedLevel
-        ? `${ai.matchedLevel.label} ${formatCryptoPrice(ai.matchedLevel.price, symbol)}`
-        : '4H 关键位',
-      keyLevelPrice: ai.matchedLevel?.price ?? ai.plan.entry,
-      signals,
-      buffScore: ai.buffCount,
+      dt: dtStr,
+      side: cand.side,
+      regime: cand.isTrend ? '4H 顺势' : '4H 逆势',
+      combo: `${initTranches.map((tr) => tr.tag).join('+')} 分批`,
+      riskAcctPct: cand.riskAcctPct,
+      sizingTag: cand.sizingTag,
+      keyLevelLabel: cand.matched.label,
+      keyLevelPrice: cand.matched.price,
+      neckPrice: cand.neckPrice,
+      signals: [...sig4, ...sig1, ...sig15],
+      tfTable: [
+        { tf: '4H', pos: cand.matched.label, sig: sig4.join(' · ') },
+        { tf: '1H', pos: Number.isFinite(cand.lastE1) ? `EMA21 ${formatCryptoPrice(cand.lastE1, symbol)}` : 'EMA21', sig: sig1.join(' · ') },
+        { tf: '15m', pos: cand.neckPrice ? `颈线 ${formatCryptoPrice(cand.neckPrice, symbol)}` : 'EMA21', sig: sig15.join(' · ') },
+      ],
+      tranches: initTranches,
+      buffScore: hitBuffCount,
       buffTotal: 7,
       buffs: sideBuffs.map((b) => ({
         tf: b.tf,
@@ -1960,19 +2334,19 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
         hit: Boolean(b.hit),
         detail: b.detail,
       })),
-      entry: Number(ai.plan.entry.toFixed(4)),
-      sl: Number(ai.plan.stopLoss.toFixed(4)),
-      t1: Number(ai.plan.target1.toFixed(4)),
-      t1Label: ai.plan.t1Label,
-      t2: Number(ai.plan.target2.toFixed(4)),
-      t2Label: ai.plan.t2Label,
-      riskPct: Number(ai.plan.riskPct.toFixed(2)),
-      rr1: Number(ai.plan.rr1.toFixed(2)),
-      rr2: Number(ai.plan.rr2.toFixed(2)),
-      note: `${ai.headline} 止损放 ${ai.plan.stopLabel} (${formatCryptoPrice(ai.plan.stopLoss, symbol)})，T1 看 ${ai.plan.t1Label} 减半推保本，T2 看 ${ai.plan.t2Label}。`,
+      entry: Number(cand.entry.toFixed(4)),
+      sl: Number(cand.sl.toFixed(4)),
+      t1: Number(cand.t1.toFixed(4)),
+      t1Label: cand.t1Label,
+      t2: Number(cand.t2.toFixed(4)),
+      t2Label: cand.t2Label,
+      riskPct: Number(cand.riskPct.toFixed(2)),
+      rr1: Number(cand.rr1.toFixed(2)),
+      rr2: Number(cand.rr2.toFixed(2)),
+      note: `${cand.sizingTag} · ${cand.matched.label} · 15m ${cand.patName} A批触发，按 A25/B25/C50 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`,
     };
 
-    const simulated = simulateTradeOutcome(rawTrade, c4, c15, { archive: options.archive });
+    const simulated = simulateTradeOutcome(rawTrade, c4, c15, { archive: options.archive, candles1h: c1, nowSec });
     found.push(simulated);
     existingKeys.add(dedupKey);
     seq += 1;
@@ -1986,11 +2360,12 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
 
 /**
  * 合并「已验证历史复盘归档 + 已存档实时记录 + 最新 K 线前向扫描」
- * 输出可直接渲染在 4H 主图上的完整开单记录列表及绩效统计
+ * 输出可直接渲染在 4H/1H/15m 主图上的完整开单记录列表及绩效统计
  * options.scan=false：只合并不扫描（页面使用服务器存档时）；options.archive：服务器存档模式
  */
 export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persistedLiveSignals = [], options = {}) {
   const c4 = timeframes['4h'] || [];
+  const c1 = timeframes['1h'] || [];
   const c15 = timeframes['15m'] || [];
   if (!c4.length) {
     return {
@@ -2009,7 +2384,7 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
   // 2) 已存档的实时信号：已平仓的原样保留，未平仓的按最新 K 线续算
   const persistedForSym = (Array.isArray(persistedLiveSignals) ? persistedLiveSignals : [])
     .filter((t) => t && t.symbol === symbol)
-    .map((t) => simulateTradeOutcome(t, c4, c15, { archive: options.archive }));
+    .map((t) => simulateTradeOutcome(t, c4, c15, { archive: options.archive, candles1h: c1, nowSec: options.nowSec }));
 
   const existingKeys = new Set([
     ...archive.map((t) => `${symbol}:${t.bar4hTime}:${t.side}`),

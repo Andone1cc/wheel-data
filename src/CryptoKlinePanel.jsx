@@ -25,7 +25,7 @@ import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
-const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v1';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v2';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
 const SERVER_TRADES_POLL_MS = 5 * 60000;
@@ -1740,7 +1740,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         const ob4Hit = isShort ? (tf4?.maxOscRecent >= 28 || (tf4?.lastOsc?.rsi ?? 50) >= 62) : (tf4?.minOscRecent <= -28 || (tf4?.lastOsc?.rsi ?? 50) <= 38);
         if (ob4Hit) sig4hList.push(isShort ? '4H超买' : '4H超卖');
         const wick4 = (tf4?.wicks || []).find((w) => w.barsAgo <= 4 && (isShort ? w.side === 'BEAR' : w.side === 'BULL'));
-        if (wick4) sig4hList.push(isShort ? `长上影 ${wick4.wickPct}%` : `长下影 ${wick4.wickPct}%`);
+        if (wick4) sig4hList.push(isShort ? `长上影 ${wick4.wickRatio}%` : `长下影 ${wick4.wickRatio}%`);
         if (tf4?.lastEma200 && Math.abs(activeAnalysis.spot - tf4.lastEma200) / tf4.lastEma200 <= 0.015) sig4hList.push('靠EMA200');
 
         // 1H 位置与信号（C 批 1H 过 EMA21 + 保留 1H 双顶/双底）
