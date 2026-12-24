@@ -170,7 +170,7 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
         <button type="button" onClick={onClose} aria-label="关闭详情">×</button>
       </header>
       <div className="crypto-trade-meta">
-        {trade.dt} · {trade.regime}{trade.source === 'REVIEW' ? ' · 新版优化' : ''}
+        {trade.dt} · {trade.regime}{trade.source === 'REVIEW' ? ' · 新版优化' : trade.source === 'CAUSAL' ? ' · 因果前向' : ''}
       </div>
 
       {hasCharts && (

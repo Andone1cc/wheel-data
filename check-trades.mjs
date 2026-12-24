@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF } from './src/cryptoBacktestArchive.js';
 import { BTC_REVIEW_ARCHIVE_TRADES as REVIEW_ARCHIVE } from './src/cryptoReviewArchive.js';
+import { CAUSAL_ARCHIVE_BY_SYMBOL as CAUSAL_ARCHIVE, CAUSAL_ARCHIVE_CUTOFF_TS as CAUSAL_CUTOFF } from './src/cryptoCausalArchive.js';
 import { buildSymbolTradeRecords, scanLiveForwardTrades } from './src/cryptoQuant.js';
 
-// ── 1. 归档（原单 T01–T25 + 新版优化 24 笔 + 4H/1H/15m 复盘图）──
+// ── 1. 归档（原单 T01–T25 + 新版优化 23 笔 + 6 标的 10–12 月因果前向归档）──
 for (const t of ARCHIVE) {
   const dir = t.side === 'LONG' ? 1 : -1;
   const risk = Math.abs(t.entry - t.sl);
@@ -31,6 +32,21 @@ for (const t of REVIEW_ARCHIVE) {
   for (const tf of ['4h', '1h', '15m']) {
     const rel = t.charts?.[tf];
     assert.ok(rel && fs.existsSync(`./public${rel}`), `新版 ${t.id} 缺少 ${tf} 复盘图: ${rel}`);
+  }
+}
+for (const [sym, list] of Object.entries(CAUSAL_ARCHIVE)) {
+  assert.ok(Array.isArray(list) && list.length > 0, `因果归档 ${sym} 为空`);
+  for (const t of list) {
+    const dir = t.side === 'LONG' ? 1 : -1;
+    const risk = Math.abs(t.entry - t.sl);
+    const near = (a, b, what) => assert.ok(Math.abs(a - b) <= 0.03, `因果 ${sym} ${t.id} ${what}: ${a} != ${b}`);
+    near(((t.t1 - t.entry) * dir) / risk, 1.5, 'fixed rr1=1.5');
+    near(((t.t2 - t.entry) * dir) / risk, 2.0, 'fixed rr2=2.0');
+    assert.ok(Array.isArray(t.tranches) && t.tranches.length > 0, `因果 ${sym} ${t.id} 缺少 A/B/C 批次`);
+    const weightedR = t.tranches.reduce((s, tr) => s + tr.w * tr.r, 0);
+    near(weightedR, t.realizedR, 'realizedR');
+    assert.equal(t.bar4hTime, Math.floor(t.ts / 14400) * 14400, `因果 ${sym} ${t.id} bar4hTime`);
+    assert.ok(t.ts <= CAUSAL_CUTOFF, `因果 ${sym} ${t.id} 超出截止时间`);
   }
 }
 

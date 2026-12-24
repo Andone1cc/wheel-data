@@ -25,7 +25,7 @@ import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
-const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v2';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v3';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
 const SERVER_TRADES_POLL_MS = 5 * 60000;
@@ -382,7 +382,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       activePayload.timeframes,
       symbol,
       useLocal ? liveTrades : (serverRecord?.trades || []),
-      { scan: useLocal, archiveTrades: BTC_REVIEW_ARCHIVE_TRADES }
+      { scan: useLocal, ...(symbol === 'BTC' ? { archiveTrades: BTC_REVIEW_ARCHIVE_TRADES } : {}) }
     );
   }, [activePayload, symbol, liveTrades, serverRecord]);
 
@@ -1775,28 +1775,39 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         if (pat15?.neckline) sig15List.push(bHit ? 'B批 ✓ 破颈线' : 'B批 待破颈线');
         if (isShort ? p15?.bearDivergence : p15?.bullDivergence) sig15List.push(isShort ? '顶背离' : '底背离');
 
-        // 清晰度定档（顺势清晰 1.0% / 顺势普通或逆势达标 0.5% / 不符合 0%）
+        // 清晰度定档（顺势清晰 A 级 1.0% / 顺势普通 B 级 0.5% / 逆势需 4H 极值+15m 强背离双满足 0.5%）
+        const div15Hit = Boolean(isShort ? p15?.bearDivergence : p15?.bullDivergence);
         const clarityHits = [
-          isShort ? p15?.bearDivergence : p15?.bullDivergence,
+          div15Hit,
           ob4Hit || (isShort ? (tf15m?.maxOscRecent >= 28) : (tf15m?.minOscRecent <= -28)),
           sig4hList.length >= 2,
         ].filter(Boolean).length;
         const posOk = Boolean(matched && !isIsolatedEma21);
-        const rrOk = sizing.rr1 >= 1.0 && sizing.rr2 >= 1.6;
-        const canGradeA = posOk && rrOk && isTrend && clarityHits >= 2 && sizing.rr1 >= 1.5;
-        const planRiskPct = !posOk || !rrOk ? 0 : (canGradeA ? 1.0 : 0.5);
+        const counterOk = isTrend || (ob4Hit && div15Hit);
+        const rrOk = sizing.rr2 >= 1.6;
+        const canGradeA = posOk && rrOk && isTrend && clarityHits >= 2;
+        const planRiskPct = !posOk || !rrOk || !counterOk ? 0 : (canGradeA ? 1.0 : 0.5);
         const tierLabel = !posOk
           ? (isIsolatedEma21 ? '0% 孤立EMA21不开' : '0% 未到4H硬位')
-          : !rrOk
-            ? '0% 空间不足'
-            : canGradeA
-              ? 'A级 1.0%（结构清晰）'
-              : isTrend
-                ? 'B级 0.5%（顺势普通）'
-                : '逆势 0.5%（达标可做）';
+          : !counterOk
+            ? '0% 逆势缺4H极值+15m背离'
+            : !rrOk
+              ? '0% 空间不足(<1.6R)'
+              : canGradeA
+                ? 'A级 1.0%（结构清晰）'
+                : isTrend
+                  ? 'B级 0.5%（顺势普通）'
+                  : '逆势 0.5%（双满足可做）';
         const batchRiskPct = planRiskPct > 0 ? planRiskPct : effectiveRiskPct;
         const totalRiskU = (accountEquity * batchRiskPct) / 100;
         const totalNotionalU = sizing.riskDistPct > 0 ? totalRiskU / (sizing.riskDistPct / 100) : 0;
+        const riskAbs = Math.abs(activeAnalysis.spot - activeStopPrice);
+        const fixedT1Price = activePlan.side === 'SHORT'
+          ? activeAnalysis.spot - 1.5 * riskAbs
+          : activeAnalysis.spot + 1.5 * riskAbs;
+        const fixedT2Price = activePlan.side === 'SHORT'
+          ? activeAnalysis.spot - 2.0 * riskAbs
+          : activeAnalysis.spot + 2.0 * riskAbs;
 
         const batchRows = [
           { tag: 'A', w: 0.25, cond: `15m 收${isShort ? '破' : '站上'} EMA21`, hit: aHit },
@@ -1852,13 +1863,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               </div>
 
               <div className="crypto-tier-inline" style={{ marginTop: 10 }}>
-                <span><b style={{ color: '#3dd68c' }}>1.0%</b> 顺势+硬位+清晰(T1≥1.5R)</span>
-                <span><b style={{ color: '#f5b731' }}>0.5%</b> 顺势普通 / 逆势达标</span>
-                <span><b style={{ color: '#f87171' }}>0%</b> 孤立EMA21 / T1&lt;1R</span>
+                <span><b style={{ color: '#3dd68c' }}>1.0%</b> 顺势+硬位+清晰</span>
+                <span><b style={{ color: '#f5b731' }}>0.5%</b> 顺势普通 / 逆势(4H极值+15m背离)</span>
+                <span><b style={{ color: '#f87171' }}>0%</b> 孤立EMA21 / 逆势缺件 / 空间&lt;1.6R</span>
               </div>
             </div>
 
-            {/* 右卡：分批进场（A25 / B25 / C50）& 止盈止损 */}
+            {/* 右卡：分批进场（A25 / B25 / C50）& 固定 1.5R / 2.0R 止盈止损 */}
             <div className="glass-card opt-section-card crypto-ai-card">
               <div className="opt-section-head" style={{ marginBottom: 10 }}>
                 <div className="opt-section-title">
@@ -1908,8 +1919,8 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
 
               <div className="crypto-plan-strip">
                 <div><span>SL</span><b style={{ color: '#f87171' }}>{px(activeStopPrice)}</b><small>-{sizing.riskDistPct.toFixed(2)}%</small></div>
-                <div><span>T1</span><b style={{ color: '#2dd4bf' }}>{px(activePlan.target1)}</b><small>{sizing.rr1.toFixed(2)}R · 减半推保本</small></div>
-                <div><span>T2</span><b style={{ color: '#3dd68c' }}>{px(activePlan.target2)}</b><small>{sizing.rr2.toFixed(2)}R · 全平</small></div>
+                <div><span>T1</span><b style={{ color: '#2dd4bf' }}>{px(fixedT1Price)}</b><small>固定 1.50R · 平半推保本</small></div>
+                <div><span>T2</span><b style={{ color: '#3dd68c' }}>{px(fixedT2Price)}</b><small>固定 2.00R · 全平</small></div>
               </div>
             </div>
           </div>

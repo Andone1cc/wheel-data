@@ -4,6 +4,7 @@
  * ═══════════════════════════════════════════════════════ */
 
 import { BTC_ARCHIVE_CUTOFF_TS, BTC_VERIFIED_ARCHIVE_TRADES } from './cryptoBacktestArchive.js';
+import { CAUSAL_ARCHIVE_BY_SYMBOL, CAUSAL_ARCHIVE_CUTOFF_TS } from './cryptoCausalArchive.js';
 
 export const CORE_CRYPTO_WATCHLIST = [
   { symbol: 'BTC', name: '比特币', pair: 'BTCUSDT', tag: '4H强尊重', color: '#f7931a' },
@@ -2148,35 +2149,14 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
     }
     if (!matched) continue;
 
-    // 3) 4H 共振项与逆势保护（逆势无需人工确认，但必须带 4H 超买/超卖极值）
+    // 3) 4H 共振项与 15m 极值区强背离；逆势必须「4H 超买/超卖 + 15m 强背离」双满足才自动开 0.5%
     const recentOsc4 = (tf4.osc || []).slice(-6);
     const minRsi4 = recentOsc4.length ? Math.min(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
     const maxRsi4 = recentOsc4.length ? Math.max(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
     const ob4 = isLong
       ? (tf4.minOscRecent <= -28 || minRsi4 <= 38)
       : (tf4.maxOscRecent >= 28 || maxRsi4 >= 62);
-    if (!isTrend && !ob4) continue;
 
-    const hitEma200Overlap = matched.kind !== 'EMA200' && Number.isFinite(tf4.lastEma200) && Math.abs(peak - tf4.lastEma200) / tf4.lastEma200 <= 0.012;
-    const hitEma21Overlap = Number.isFinite(tf4.lastEma21) && Math.abs(peak - tf4.lastEma21) / tf4.lastEma21 <= 0.008;
-    const wick4 = (tf4.wicks || []).find((w) => w.barsAgo <= 4 && w.side === (isLong ? 'BULL' : 'BEAR'));
-    const res4Hit = hitEma200Overlap || hitEma21Overlap || ob4 || Boolean(wick4);
-
-    // 4) 止损（近 6 根已收盘 4H 极值与 15m 极点取更外侧 + 0.3%）与止盈空间（T1 ≥ 1R 且 T2 ≥ 1.6R）
-    const sl = isLong ? Math.min(low4_6, peakLow15) * 0.997 : Math.max(high4_6, peakHigh15) * 1.003;
-    const risk = Math.abs(entry - sl);
-    const riskPct = (risk / entry) * 100;
-    if (!(riskPct >= 0.4 && riskPct <= 6.5)) continue;
-
-    const basePlan = an.evalBySide?.[side]?.plan;
-    if (!basePlan) continue;
-    const t1 = basePlan.target1;
-    const t2 = basePlan.target2;
-    const rr1 = ((t1 - entry) * (isLong ? 1 : -1)) / risk;
-    const rr2 = ((t2 - entry) * (isLong ? 1 : -1)) / risk;
-    if (!(rr1 >= 1.0 && rr2 >= 1.6)) continue;
-
-    // 5) 15m 极值区强背离与清晰度分档（顺势清晰 1.0% / 顺势普通与逆势达标 0.5%）
     const p1Pt = isLong ? (pat.l1) : (pat.h1);
     const p2Pt = isLong ? (pat.l2) : (pat.h2);
     const r1 = p1Pt ? osc15ByTime.get(p1Pt.time)?.rsi : null;
@@ -2186,9 +2166,33 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
       : Boolean(isLong ? p15.bullDivergence : p15.bearDivergence);
     const rsiDesc = (r1 != null && r2 != null) ? `${Math.round(r1)}→${Math.round(r2)}` : '';
 
+    if (!isTrend && !(ob4 && rsi15Strong)) continue;
+
+    const hitEma200Overlap = matched.kind !== 'EMA200' && Number.isFinite(tf4.lastEma200) && Math.abs(peak - tf4.lastEma200) / tf4.lastEma200 <= 0.012;
+    const hitEma21Overlap = Number.isFinite(tf4.lastEma21) && Math.abs(peak - tf4.lastEma21) / tf4.lastEma21 <= 0.008;
+    const wick4 = (tf4.wicks || []).find((w) => w.barsAgo <= 4 && w.side === (isLong ? 'BULL' : 'BEAR'));
+    const res4Hit = hitEma200Overlap || hitEma21Overlap || ob4 || Boolean(wick4);
+
+    // 4) 止损（近 6 根已收盘 4H 极值与 15m 极点取更外侧 + 0.3%）、结构空间校验（T2 ≥ 1.6R）与固定盈亏比止盈（1.5R 减半推保本 / 2.0R 全平）
+    const sl = isLong ? Math.min(low4_6, peakLow15) * 0.997 : Math.max(high4_6, peakHigh15) * 1.003;
+    const risk = Math.abs(entry - sl);
+    const riskPct = (risk / entry) * 100;
+    if (!(riskPct >= 0.4 && riskPct <= 6.5)) continue;
+
+    const basePlan = an.evalBySide?.[side]?.plan;
+    if (!basePlan) continue;
+    const structRr2 = ((basePlan.target2 - entry) * (isLong ? 1 : -1)) / risk;
+    if (!(structRr2 >= 1.6)) continue;
+
+    const t1 = isLong ? entry + 1.5 * risk : entry - 1.5 * risk;
+    const t2 = isLong ? entry + 2.0 * risk : entry - 2.0 * risk;
+    const rr1 = 1.5;
+    const rr2 = 2.0;
+
+    // 5) 清晰度分档（顺势清晰 A 级 1.0% / 顺势普通 B 级 0.5% / 逆势双满足 0.5%）
     const ob15 = isLong ? tf15.minOscRecent <= -28 : tf15.maxOscRecent >= 28;
     const clarityHits = (rsi15Strong ? 1 : 0) + (ob4 || ob15 ? 1 : 0) + (res4Hit ? 1 : 0);
-    const isGradeA = isTrend && clarityHits >= 2 && rr1 >= 1.5;
+    const isGradeA = isTrend && clarityHits >= 2;
     const riskAcctPct = isGradeA ? 1.0 : 0.5;
     const sizingTag = isGradeA ? 'A级 1.0%' : (isTrend ? 'B级 0.5%' : '逆势 0.5%');
 
@@ -2207,7 +2211,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
       side, isLong, isTrend, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
       pat, patName: isLong ? (p15.doubleBottom ? 'W底' : '次低HL') : (p15.doubleTop ? 'M顶' : '次高LH'),
       rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
-      entry, sl, t1, t2, t1Label: basePlan.t1Label, t2Label: basePlan.t2Label,
+      entry, sl, t1, t2, t1Label: '固定 1.5R 减半保本', t2Label: '固定 2.0R 全平',
       riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score,
     });
   }
@@ -2376,10 +2380,15 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
     };
   }
 
-  // 1) BTC 2026年10–12月复盘归档（默认原归档；图表可传入新版优化归档；统计始终算全部）
-  const archive = symbol === 'BTC'
-    ? (Array.isArray(options.archiveTrades) ? options.archiveTrades : BTC_VERIFIED_ARCHIVE_TRADES)
-    : [];
+  // 1) 历史归档：BTC 使用复盘归档（默认原归档；图表可传入新版优化归档）；其余 6 标的默认使用 10–12 月严格因果前向归档
+  const rawArchive = Array.isArray(options.archiveTrades)
+    ? options.archiveTrades
+    : symbol === 'BTC'
+      ? BTC_VERIFIED_ARCHIVE_TRADES
+      : (CAUSAL_ARCHIVE_BY_SYMBOL[symbol] || []);
+  const archive = rawArchive.map((t) => (t && t.source === 'CAUSAL' && !t.closed
+    ? simulateTradeOutcome(t, c4, c15, { archive: options.archive, candles1h: c1, nowSec: options.nowSec })
+    : t));
 
   // 2) 已存档的实时信号：已平仓的原样保留，未平仓的按最新 K 线续算
   const persistedForSym = (Array.isArray(persistedLiveSignals) ? persistedLiveSignals : [])
@@ -2391,7 +2400,9 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
     ...persistedForSym.map((t) => t.dedupKey || `${symbol}:${t.bar4hTime}:${t.side}`),
   ]);
 
-  const cutoffFromArchive = symbol === 'BTC' ? BTC_ARCHIVE_CUTOFF_TS : 0;
+  const cutoffFromArchive = symbol === 'BTC'
+    ? BTC_ARCHIVE_CUTOFF_TS
+    : (archive.length ? CAUSAL_ARCHIVE_CUTOFF_TS : 0);
   const persistedBlockTs = persistedForSym.reduce((m, t) => Math.max(m, swingBlockUntil(t)), 0);
   const scanAfterTs = Math.max(cutoffFromArchive, persistedBlockTs);
   const maxPersistedNum = persistedForSym.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
