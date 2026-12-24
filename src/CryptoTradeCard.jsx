@@ -204,19 +204,29 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
         </div>
       )}
 
-      <dl className="crypto-trade-why">
-        <div><dt>位置</dt><dd className="lv">{trade.keyLevelLabel}</dd></div>
-        <div><dt>信号</dt><dd>{signals.join(' · ') || '—'}</dd></div>
-        {!trade.origPlan && (
-          <div>
-            <dt>Buff</dt>
-            <dd>
-              <b>{trade.buffScore}/{trade.buffTotal}</b>
-              {trade.buffScore < trade.buffTotal && ` 缺 ${trade.buffs.filter((b) => !b.hit).map((b) => `${b.tf} ${b.name}`).join('、')}`}
-            </dd>
-          </div>
-        )}
-      </dl>
+      {trade.tfTable ? (
+        <div className="crypto-trade-tftable">
+          <table>
+            <thead>
+              <tr><th>周期</th><th>位置</th><th>信号</th></tr>
+            </thead>
+            <tbody>
+              {trade.tfTable.map((row) => (
+                <tr key={row.tf}>
+                  <td className="tf">{row.tf}</td>
+                  <td>{row.pos}</td>
+                  <td>{row.sig}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <dl className="crypto-trade-why">
+          <div><dt>位置</dt><dd className="lv">{trade.keyLevelLabel}</dd></div>
+          <div><dt>信号</dt><dd>{signals.join(' · ') || '—'}</dd></div>
+        </dl>
+      )}
 
       <div className="crypto-trade-levels">
         {levels.map((l) => (
@@ -228,29 +238,23 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
         ))}
       </div>
 
-      {trade.origPlan && (
+      {trade.tranches?.length > 0 && (
         <div className="crypto-trade-compare">
           <table>
             <thead>
-              <tr><th>口径</th><th>时间</th><th className="num">进场</th><th className="num">止损</th><th className="num">结果</th></tr>
+              <tr><th>分批</th><th>时间</th><th className="num">入场</th><th className="num">结果</th></tr>
             </thead>
             <tbody>
-              <tr className="orig">
-                <td>原单</td>
-                <td>{trade.origPlan.dt.slice(5)}</td>
-                <td className="num">{px(trade.origPlan.entry)}</td>
-                <td className="num">{px(trade.origPlan.sl)}</td>
-                <td className="num" style={{ color: trade.origPlan.realizedR > 0 ? '#2dd4bf' : '#f87171' }}>
-                  {formatR(trade.origPlan.realizedR)}
-                </td>
-              </tr>
-              <tr className="new">
-                <td>新版</td>
-                <td>{trade.dt.slice(5)}</td>
-                <td className="num">{px(trade.entry)}</td>
-                <td className="num">{px(trade.sl)}</td>
-                <td className="num" style={{ color }}>{formatR(trade.realizedR)}</td>
-              </tr>
+              {trade.tranches.map((tr, i) => (
+                <tr key={`${tr.tag}-${i}`} className="new">
+                  <td><b>{tr.tag}</b> {Math.round(tr.w * 100)}%</td>
+                  <td>{tr.dt.slice(5)}</td>
+                  <td className="num">{px(tr.entry)}</td>
+                  <td className="num" style={{ color: tr.r > 0 ? '#2dd4bf' : '#f87171' }}>
+                    {tr.res} {formatR(tr.r)}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -258,11 +262,11 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
 
       <div className="crypto-trade-actions">
         <button type="button" className="crypto-trade-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-          {expanded ? '收起' : (trade.review ? '五段复盘与明细' : 'Buff 明细与复盘')}
+          {expanded ? '收起' : '复盘明细'}
         </button>
         {onJumpTimeframe && timeframe !== '15m' && canInspect15m && (
           <button type="button" className="crypto-trade-jump" onClick={() => onJumpTimeframe('15m')}>
-            看 15m 入场 →
+            看 15m A/B/C →
           </button>
         )}
         {onJumpTimeframe && timeframe !== '4h' && (
@@ -274,42 +278,17 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
 
       {expanded && (
         <div className="crypto-trade-expanded">
-          {trade.review ? (
-            <div className="crypto-trade-review">
-              {trade.review.tf4hSummary && <p className="crypto-trade-note">{trade.review.tf4hSummary}</p>}
-              {[
-                ['4H 主窗口', trade.review.tf4h],
-                ['1H 参考窗', trade.review.tf1h],
-                ['15m 进场窗', trade.review.tf15m],
-              ].map(([secTitle, items]) => items?.length > 0 && (
-                <div key={secTitle} className="crypto-trade-rev-sec">
-                  <h6>{secTitle}</h6>
-                  <ul>
-                    {items.map((it, idx) => (
-                      <li key={`${secTitle}-${idx}`} className={it.status || ''}>
-                        {it.text}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-              {trade.review.conclusion && (
-                <p className="crypto-trade-note"><b>结论：</b>{trade.review.conclusion}</p>
-              )}
-            </div>
-          ) : (
-            <>
-              <ul className="crypto-trade-buffs">
-                {trade.buffs.map((b) => (
-                  <li key={`${b.tf}-${b.name}`} className={b.hit ? 'hit' : 'miss'}>
-                    <i>{b.hit ? '✓' : '–'}</i>
-                    <b>{b.tf} {b.name}</b>
-                    <span>{b.detail}</span>
-                  </li>
-                ))}
-              </ul>
-              <p className="crypto-trade-note">{trade.note}</p>
-            </>
+          {trade.origPlan && (
+            <p className="crypto-trade-note">
+              原单：{trade.origPlan.dt.slice(5)} @ {px(trade.origPlan.entry)}（{formatR(trade.origPlan.realizedR)}）
+              {trade.singleNewR != null ? ` · 优化单笔 ${formatR(trade.singleNewR)}` : ''}
+            </p>
+          )}
+          {trade.review?.conclusion && (
+            <p className="crypto-trade-note"><b>结论：</b>{trade.review.conclusion}</p>
+          )}
+          {!trade.review && (
+            <p className="crypto-trade-note">{trade.note}</p>
           )}
           {trade.exitDt && <p className="crypto-trade-note">离场 {trade.exitDt} @ {px(trade.exitPrice)}</p>}
         </div>

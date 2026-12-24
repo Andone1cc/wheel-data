@@ -24,7 +24,9 @@ for (const t of REVIEW_ARCHIVE) {
   const near = (a, b, what) => assert.ok(Math.abs(a - b) <= 0.03, `新版 ${t.id} ${what}: ${a} != ${b}`);
   near(((t.t1 - t.entry) * dir) / risk, t.rr1, 'rr1');
   near(((t.t2 - t.entry) * dir) / risk, t.rr2, 'rr2');
-  near({ WIN_T2: 0.5 * t.rr1 + 0.5 * t.rr2, WIN_T1_BE: 0.5 * t.rr1, LOSS_SL: -1 }[t.status], t.realizedR, 'realizedR');
+  assert.ok(Array.isArray(t.tranches) && t.tranches.length > 0, `新版 ${t.id} 缺少 A/B/C 批次`);
+  const weightedR = t.tranches.reduce((s, tr) => s + tr.w * tr.r, 0);
+  near(weightedR, t.realizedR, 'realizedR(A25/B25/C50)');
   assert.equal(t.bar4hTime, Math.floor(t.ts / 14400) * 14400, `新版 ${t.id} bar4hTime`);
   for (const tf of ['4h', '1h', '15m']) {
     const rel = t.charts?.[tf];

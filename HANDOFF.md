@@ -3,15 +3,16 @@
 最后更新：2026-12-24 · Gemini
 
 ## 刚完成
-- **图表改标「新版」24 笔优化入场点 + 点击标记查看 4H / 1H / 15m 复盘图**（经用户确认：仅将 75 张 WebP 复盘图放进 `public/trade-charts/` 随 Vercel 上线，不提交原始回测目录、不改 `src/cryptoBacktestArchive.js`、不改实时扫描引擎和策略手册）：
-  - `src/cryptoReviewArchive.js`：从 Claude 逐单复盘 `review.html` 提取「新版」24 笔优化入场归档（T01–T25 中去掉不开的 T03/T13/T20，T08/T11 各拆为 ①② 两笔，20 胜 4 负 +57.62R），24/24 已核对全部落在真实 OKX 4H K 线内；原归档 `src/cryptoBacktestArchive.js` 原样保留不动。
-  - `public/trade-charts/`：提取 75 张高清 WebP 复盘图（T01–T25 各 4H / 1H / 15m，总计约 2.83 MB）；`server.js` 补齐 `.webp` MIME 类型。
-  - `src/CryptoTradeCard.jsx` & `src/styles.css`：点击图上开单标记后，详情卡内嵌 `4H / 1H / 15m` 复盘图切换与「三图大图」全屏灯箱（支持三图同屏、单图放大、`Esc`/方向键切换），同时展示「原单 vs 新版」对比表与可展开的五段复盘明细（4H/1H/15m/结论）。
-  - `src/cryptoQuant.js`：`buildSymbolTradeRecords` 新增可选 `options.archiveTrades`，图表传入新版 24 笔归档，实时扫描器和服务端 Redis 存档完全不受影响。
-  - `check-trades.mjs`：新增新版 24 笔数值自洽 + 75 张 WebP 复盘图文件存在性校验。
-- **修复 IC / IM 股指期货看板偶发 `signal timed out`**：`api/data.js` 去掉 `/api/cn-futures` 实时期货与历史日线的串行超时叠加（东财单合约快照与新浪并发兜底、历史日线全并发 + Redis 兜底 6.5s 总预算、单源超时收紧至 2.8s–3s）；`src/CnFuturesBasisPanel.jsx` 超时放宽到 22s 并增加 1 次静默重试和错误条「立即重试」按钮。
-- **之前已完成**：1H/15m 同步标注开单点 + 「看 15m 入场 →」/「← 回 4H」跨周期跳转、逐根 15m 扫描与 `swingBlockUntil` 修复、服务器 Redis 开单存档（`/api/crypto-trades` + 每日 4 次 Cron）。
-- **验证通过**：`npm run check`、`npm run build`、桌面端浏览器实测（新版 24 笔 + 实时单标注、卡片 4H/1H/15m 切图、三图同屏灯箱、单图放大、五段复盘展开，0 控制台报错）。
+- **极简三周期位置与信号表（4H / 1H / 15m）+ 分批进场（A25 / B25 / C50）+ 15m A/B/C 标点 + 1H 双顶保留**：
+  - `src/cryptoReviewArchive.js`：按新逻辑重跑优化版 25 单（剔除不开的 T03/T13/T20 及孤立 4H EMA21 的 T21，保留 23 笔：顺势 A 级清晰 1.0% / 顺势 B 级与逆势达标 0.5%，A25 破15m21 / B25 破颈线 / C50 1H过21，19 胜 4 负 `+40.12R / +287.6U`，均亏 `-0.50R`），每笔内置精简 `4H / 1H / 15m` 位置信号表与 `tranches` 分批记录，保留全部 75 张 4H/1H/15m WebP 复盘图。
+  - `src/cryptoQuant.js`：`detect15mPattern` 新增 `necklineBreak`（B 批破颈线），`analyzeSingleTimeframe` 新增 `pattern1h` 保留 1H 双顶/双底检测（不改动实时扫描器逻辑）。
+  - `src/CryptoKlinePanel.jsx` & `src/styles.css`：
+    - 15m 图同步标出实时形态的 `A·破21` / `B·破颈`（同根 `AB·破21破颈`）/ `C·1H过21`，以及归档单的 `Txx·A / B / C` 分批点；
+    - 1H 图保留 `1H双顶 / 1H双底` 折线与标注，选单时同时标出 `C·过21`；
+    - 下方精简为左右双卡：左卡「三周期位置与信号（4H / 1H / 15m 表格，零废话）」，右卡「分批进场 A25/B25/C50 与 SL/T1/T2 速览」，移除冗余第三张叠 Buff 卡。
+  - `src/CryptoTradeCard.jsx`：保持 4H/1H/15m 复盘图与「三图大图」全屏灯箱不变，下方精简为 3 行 `4H/1H/15m` 位置信号表 + `A/B/C` 分批进场表。
+- **修复 IC / IM 股指期货看板偶发 `signal timed out`**：`api/data.js` 去掉 `/api/cn-futures` 实时期货与历史日线的串行超时叠加；`src/CnFuturesBasisPanel.jsx` 超时放宽到 22s + 自动重试 1 次 + 「立即重试」按钮。
+- **验证通过**：`npm run check`（原单 25 笔 + 分批 23 笔 A25/B25/C50 + 75 张图 + 18 个实时信号无未来函数/无重绘 + 15 笔存档稳定）、`npm run build`、桌面端浏览器实测 0 控制台报错。
 
 ## 未验证
 - 手机端手指左右滑动未实测。

@@ -560,12 +560,37 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
   if (doubleBottom) visualPatterns.push(doubleBottom);
   else if (doubleTop) visualPatterns.push(doubleTop);
 
+  // B 批触发：15m 形态右极点之后首次收盘有效突破/跌破颈线
+  let necklineBreak = null;
+  const activePat = visualPatterns[0] || null;
+  if (activePat && Number.isFinite(activePat.neckline)) {
+    const isBottom = activePat.type === 'DOUBLE_BOTTOM';
+    const startIdx = (isBottom ? activePat.l2?.index : activePat.h2?.index) ?? -1;
+    if (startIdx >= 0) {
+      for (let i = startIdx; i < candles.length; i += 1) {
+        const cur = candles[i];
+        if (isBottom ? cur.close > activePat.neckline : cur.close < activePat.neckline) {
+          necklineBreak = {
+            side: isBottom ? 'LONG' : 'SHORT',
+            index: i,
+            time: cur.time,
+            price: cur.close,
+            neckline: activePat.neckline,
+            barsAgo: candles.length - 1 - i,
+          };
+          break;
+        }
+      }
+    }
+  }
+
   return {
     doubleBottom,
     doubleTop,
     bullRetest,
     bearRetest,
     emaCross,
+    necklineBreak,
     bullDivergence,
     bearDivergence,
     visualPatterns,
@@ -642,6 +667,7 @@ export function analyzeSingleTimeframe(candles, tfKey) {
   const isBearCandle = latest.close < latest.open || (prev && prev.close < prev.open && latest.close <= prev.open);
 
   const pattern15m = tfKey === '15m' ? detect15mPattern(candles, ema21, osc) : null;
+  const pattern1h = tfKey === '1h' ? detect15mPattern(candles, ema21, osc) : null;
 
   return {
     tfKey,
@@ -671,6 +697,7 @@ export function analyzeSingleTimeframe(candles, tfKey) {
     isBullCandle,
     isBearCandle,
     pattern15m,
+    pattern1h,
   };
 }
 

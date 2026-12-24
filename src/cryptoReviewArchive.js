@@ -1,10 +1,11 @@
-// BTC 2026年10–12月「新版优化入场」24 笔复盘归档（由 Claude 逐单复盘 review.html 提取）
-// 说明：不修改 cryptoBacktestArchive.js 中的原单 T01–T25 历史归档；本文件专用于图表新版标注与 4H/1H/15m 复盘图展示。
+// BTC 2026年10–12月「优化分批 A25/B25/C50」23 笔复盘归档（剔除不开的 T03/T13/T20 及孤立 EMA21 的 T21）
+// 说明：不修改 cryptoBacktestArchive.js 中的原单 T01–T25；本文件专用于图表标注、15m A/B/C 标点与 4H/1H/15m 复盘图展示。
 
 export const BTC_REVIEW_DROPPED_NOTES = [
-  { id: 'T03', side: 'LONG', reason: '不开：两个低点只隔半小时，价格也没收回 EMA200。', charts: { '4h': '/trade-charts/T03-4h.webp', '1h': '/trade-charts/T03-1h.webp', '15m': '/trade-charts/T03-15m.webp' } },
-  { id: 'T13', side: 'SHORT', reason: '抢跑，T1 只有 0.95R，不开；等到 T14 那次再进。', charts: { '4h': '/trade-charts/T13-4h.webp', '1h': '/trade-charts/T13-1h.webp', '15m': '/trade-charts/T13-15m.webp' } },
-  { id: 'T20', side: 'LONG', reason: '不开：止损放 4H 外后 T1 只有 0.83R（注：复盘中另保留 0.5% 例外小仓记录）。', charts: { '4h': '/trade-charts/T20-4h.webp', '1h': '/trade-charts/T20-1h.webp', '15m': '/trade-charts/T20-15m.webp' } },
+  { id: 'T03', side: 'LONG', reason: '不开：两底仅隔半小时，未收回 EMA200。' },
+  { id: 'T13', side: 'SHORT', reason: '不开：抢跑，T1 仅 0.95R。' },
+  { id: 'T20', side: 'LONG', reason: '不开：止损放 4H 外后 T1 仅 0.83R。' },
+  { id: 'T21', side: 'SHORT', reason: '不开：4H 仅碰孤立 EMA21，无硬水平结构位。' },
 ];
 
 export const BTC_REVIEW_ARCHIVE_TRADES = [
@@ -17,19 +18,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1790942400,
     "dt": "2026-10-02 22:15",
     "side": "SHORT",
-    "regime": "高位震荡",
-    "combo": "4H左侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "AB+C 分批(100%)",
     "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "9/22 4H前高压力 $87,399",
+    "sizingTag": "逆势 0.5%",
+    "keyLevelLabel": "箱体上沿 / 前高 86,888–87,249",
     "keyLevelPrice": 87399,
     "signals": [
-      "4H 高位震荡",
-      "4H RSI 71.1",
-      "4H 上影 56%",
-      "1H 右侧确认",
-      "15m 次高 LH",
-      "15m 破EMA21"
+      "逆势",
+      "超买",
+      "C批 23:45 过21",
+      "1H双顶",
+      "双顶",
+      "RSI 59→66",
+      "AB触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -77,23 +79,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(86459)"
       }
     ],
-    "entry": 86310,
-    "sl": 87440,
-    "t1": 84544,
+    "entry": 86310.0,
+    "sl": 87440.0,
+    "t1": 84544.0,
     "t1Label": "4H EMA21 ($84,544)",
-    "t2": 83169,
+    "t2": 83169.0,
     "t2Label": "10/01 4H前低 ($83,169)",
     "riskPct": 1.31,
     "rr1": 1.56,
     "rr2": 2.78,
     "status": "WIN_T1_BE",
-    "statusLabel": "T1止盈50% + 推保本出",
+    "statusLabel": "分批 T1 保本",
     "statusShort": "T1保本",
-    "realizedR": 0.78,
-    "t1Time": 1790956800,
+    "realizedR": 0.48,
+    "singleNewR": 0.78,
     "exitTime": 1791144000,
-    "exitDt": "2026-10-05 04:00",
-    "exitPrice": 86310,
+    "exitDt": "2026-10-05 06:00",
+    "exitPrice": 86310.0,
     "note": "和原单几乎同时触发，不用改。",
     "charts": {
       "4h": "/trade-charts/T01-4h.webp",
@@ -102,14 +104,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-02 22:00",
-      "entry": 86351,
-      "sl": 87460,
-      "t1": 84544,
+      "entry": 86351.0,
+      "sl": 87460.0,
+      "t1": 84544.0,
       "rr1": 1.63,
-      "t2": 83169,
+      "t2": 83169.0,
       "rr2": 2.87,
       "realizedR": 0.81
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体上沿 / 前高 86,888–87,249",
+        "sig": "逆势 · 超买"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 85,684",
+        "sig": "C批 23:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 86,378",
+        "sig": "双顶 · RSI 59→66 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1790950500,
+        "dt": "2026-10-02 22:15",
+        "entry": 86310.0,
+        "r": 0.78,
+        "res": "T1保本"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1790955900,
+        "dt": "2026-10-02 23:45",
+        "entry": 85330.1,
+        "r": 0.19,
+        "res": "T1保本"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏多：进场价在 EMA200（80,255）上方，做空是逆势；在箱体 82,852–86,888 里",
       "tf4h": [
@@ -190,19 +229,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1791158400,
     "dt": "2026-10-05 11:30",
     "side": "SHORT",
-    "regime": "高位震荡",
-    "combo": "4H右侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A+B+C 分批(100%)",
     "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "4H双顶压力区 $86,994–$87,238",
+    "sizingTag": "逆势 0.5%",
+    "keyLevelLabel": "箱体上沿 / 前高 86,888–87,249",
     "keyLevelPrice": 87000,
     "signals": [
-      "4H 高位震荡",
-      "4H RSI 69.0",
-      "4H 上影 49%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "逆势",
+      "超买",
+      "C批 12:45 过21",
+      "1H双顶",
+      "双顶",
+      "背离 79→73",
+      "A/B触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -250,23 +290,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(86125)"
       }
     ],
-    "entry": 86402,
-    "sl": 87225,
-    "t1": 83884,
+    "entry": 86402.0,
+    "sl": 87225.0,
+    "t1": 83884.0,
     "t1Label": "10/03 4H前低 ($83,884)",
-    "t2": 81000,
+    "t2": 81000.0,
     "t2Label": "4H EMA200防线 ($81,000)",
     "riskPct": 0.95,
     "rr1": 3.06,
-    "rr2": 6.56,
+    "rr2": 6.57,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 4.82,
-    "t1Time": 1791331200,
+    "realizedR": 2.93,
+    "singleNewR": 4.82,
     "exitTime": 1791460800,
-    "exitDt": "2026-10-08 20:00",
-    "exitPrice": 81000,
+    "exitDt": "2026-10-08 23:30",
+    "exitPrice": 81000.0,
     "note": "双顶后第一次跌破 15m 均线就进，早 11 小时。",
     "charts": {
       "4h": "/trade-charts/T02-4h.webp",
@@ -275,14 +315,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-05 22:30",
-      "entry": 85767,
-      "sl": 87190,
-      "t1": 83884,
+      "entry": 85767.0,
+      "sl": 87190.0,
+      "t1": 83884.0,
       "rr1": 1.32,
-      "t2": 81000,
+      "t2": 81000.0,
       "rr2": 3.35,
       "realizedR": 2.34
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体上沿 / 前高 86,888–87,249",
+        "sig": "逆势 · 超买"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 85,792",
+        "sig": "C批 12:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 86,158",
+        "sig": "双顶 · 背离 79→73 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1791171000,
+        "dt": "2026-10-05 11:30",
+        "entry": 86402.0,
+        "r": 4.81,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1791171900,
+        "dt": "2026-10-05 11:45",
+        "entry": 86092.2,
+        "r": 3.22,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1791175500,
+        "dt": "2026-10-05 12:45",
+        "entry": 85544.0,
+        "r": 1.85,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏多：进场价在 EMA200（80,913）上方，做空是逆势；在箱体 82,852–87,239 里",
       "tf4h": [
@@ -363,18 +449,19 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1791892800,
     "dt": "2026-10-13 23:45",
     "side": "SHORT",
-    "regime": "高位震荡",
-    "combo": "4H右侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A+C+B 分批(100%)",
     "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "4H区间前高 $84,147–$84,362",
+    "sizingTag": "逆势 0.5%",
+    "keyLevelLabel": "箱体上沿 83,499–84,178",
     "keyLevelPrice": 84166,
     "signals": [
-      "4H 高位震荡",
-      "4H 上影 60%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "逆势",
+      "C批 01:45 过21",
+      "1H双顶",
+      "次高",
+      "背离 67→57",
+      "A/B触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -422,23 +509,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(83461)"
       }
     ],
-    "entry": 83304,
-    "sl": 84383,
-    "t1": 81033,
+    "entry": 83304.0,
+    "sl": 84383.0,
+    "t1": 81033.0,
     "t1Label": "10/13 4H前低 ($81,033)",
-    "t2": 80400,
+    "t2": 80400.0,
     "t2Label": "10/09 4H强支撑 ($80,400)",
     "riskPct": 1.3,
     "rr1": 2.1,
     "rr2": 2.69,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 2.4,
-    "t1Time": 1792022400,
+    "realizedR": 1.99,
+    "singleNewR": 2.4,
     "exitTime": 1792022400,
-    "exitDt": "2026-10-15 08:00",
-    "exitPrice": 80400,
+    "exitDt": "2026-10-15 10:15",
+    "exitPrice": 80400.0,
     "note": "箱体上沿第一次触发就进，早 21 小时。",
     "charts": {
       "4h": "/trade-charts/T04-4h.webp",
@@ -447,14 +534,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-14 20:30",
-      "entry": 82843,
-      "sl": 84350,
-      "t1": 81033,
+      "entry": 82843.0,
+      "sl": 84350.0,
+      "t1": 81033.0,
       "rr1": 1.2,
-      "t2": 80400,
+      "t2": 80400.0,
       "rr2": 1.62,
       "realizedR": 1.41
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体上沿 83,499–84,178",
+        "sig": "逆势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 83,269",
+        "sig": "C批 01:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 83,083",
+        "sig": "次高 · 背离 67→57 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1791906300,
+        "dt": "2026-10-13 23:45",
+        "entry": 83304.0,
+        "r": 2.4,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1791913500,
+        "dt": "2026-10-14 01:45",
+        "entry": 83101.9,
+        "r": 1.86,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1791915300,
+        "dt": "2026-10-14 02:15",
+        "entry": 83082.1,
+        "r": 1.82,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏多：进场价在 EMA200（81,955）上方，做空是逆势；在箱体 80,351–84,178 里",
       "tf4h": [
@@ -547,19 +680,19 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1792166400,
     "dt": "2026-10-17 03:30",
     "side": "LONG",
-    "regime": "高位震荡",
-    "combo": "4H右侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A+B+C 分批(100%)",
     "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "4H EMA200 ($81,964)",
+    "sizingTag": "逆势 0.5%",
+    "keyLevelLabel": "箱体下沿 80,351–80,961",
     "keyLevelPrice": 81964,
     "signals": [
-      "4H 高位震荡",
-      "4H RSI 36.4",
-      "4H 下影 63%",
-      "1H 右侧确认",
-      "15m W底",
-      "15m 上EMA21"
+      "逆势",
+      "C批 15:45 过21",
+      "1H双底",
+      "双底",
+      "背离 27→40",
+      "A/B触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -607,23 +740,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "站上 15m EMA21(82159)"
       }
     ],
-    "entry": 81569,
-    "sl": 80546,
-    "t1": 83600,
+    "entry": 81569.0,
+    "sl": 80546.0,
+    "t1": 83600.0,
     "t1Label": "10/14 1H前高 ($83,600)",
-    "t2": 84150,
+    "t2": 84150.0,
     "t2Label": "10/14 4H箱体上沿 ($84,150)",
     "riskPct": 1.25,
     "rr1": 1.99,
     "rr2": 2.52,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 2.26,
-    "t1Time": 1792569600,
+    "realizedR": 1.88,
+    "singleNewR": 2.26,
     "exitTime": 1792584000,
-    "exitDt": "2026-10-21 20:00",
-    "exitPrice": 84150,
+    "exitDt": "2026-10-21 22:15",
+    "exitPrice": 84150.0,
     "note": "原位置不开（止损放 4H 外后 T1 只有约 0.5R）；等到箱体下沿双底再进，扭亏。",
     "charts": {
       "4h": "/trade-charts/T05-4h.webp",
@@ -632,14 +765,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-16 18:45",
-      "entry": 82215,
-      "sl": 81480,
-      "t1": 83600,
+      "entry": 82215.0,
+      "sl": 81480.0,
+      "t1": 83600.0,
       "rr1": 1.89,
-      "t2": 84150,
+      "t2": 84150.0,
       "rr2": 2.63,
-      "realizedR": -1
+      "realizedR": -1.0
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体下沿 80,351–80,961",
+        "sig": "逆势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 81,821",
+        "sig": "C批 15:45 过21 · 1H双底"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 81,772",
+        "sig": "双底 · 背离 27→40 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1792179000,
+        "dt": "2026-10-17 03:30",
+        "entry": 81569.0,
+        "r": 2.25,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1792188900,
+        "dt": "2026-10-17 06:15",
+        "entry": 81787.6,
+        "r": 1.68,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1792223100,
+        "dt": "2026-10-17 15:45",
+        "entry": 81740.2,
+        "r": 1.79,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（82,013）下方，做多是逆势；在箱体 79,725–84,178 里",
       "tf4h": [
@@ -732,18 +911,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1792598400,
     "dt": "2026-10-22 03:15",
     "side": "SHORT",
-    "regime": "震荡转空",
-    "combo": "4H左侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H前高压力带 $84,362–$84,900",
+    "regime": "4H 逆势",
+    "combo": "AB+C 分批(100%)",
+    "riskAcctPct": 0.5,
+    "sizingTag": "逆势 0.5%",
+    "keyLevelLabel": "前高 84,348",
     "keyLevelPrice": 84900,
     "signals": [
-      "4H 震荡转空",
-      "4H RSI 68.8",
-      "4H 上影 50%",
-      "15m M顶",
-      "15m 破EMA21"
+      "逆势",
+      "超买",
+      "C批 09:45 过21",
+      "1H双顶",
+      "双顶",
+      "RSI 72→69",
+      "AB触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -791,23 +972,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(84598)"
       }
     ],
-    "entry": 84300,
-    "sl": 85131,
-    "t1": 82740,
+    "entry": 84300.0,
+    "sl": 85131.0,
+    "t1": 82740.0,
     "t1Label": "4H EMA21 ($82,740)",
-    "t2": 80400,
+    "t2": 80400.0,
     "t2Label": "10/09 4H箱体下沿 ($80,400)",
     "riskPct": 0.99,
     "rr1": 1.88,
-    "rr2": 4.69,
+    "rr2": 4.7,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 3.29,
-    "t1Time": 1792627200,
-    "exitTime": 1792828800,
-    "exitDt": "2026-10-24 16:00",
-    "exitPrice": 80400,
+    "realizedR": 2.19,
+    "singleNewR": 3.29,
+    "exitTime": 1792843200,
+    "exitDt": "2026-10-24 22:15",
+    "exitPrice": 80400.0,
     "note": "早 3 小时进，但进得更低，少赚。",
     "charts": {
       "4h": "/trade-charts/T06-4h.webp",
@@ -816,14 +997,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-22 06:30",
-      "entry": 84536,
-      "sl": 85120,
-      "t1": 82740,
+      "entry": 84536.0,
+      "sl": 85120.0,
+      "t1": 82740.0,
       "rr1": 3.08,
-      "t2": 80400,
+      "t2": 80400.0,
       "rr2": 7.09,
       "realizedR": 5.08
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前高 84,348",
+        "sig": "逆势 · 超买"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 83,695",
+        "sig": "C批 09:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 84,347",
+        "sig": "双顶 · RSI 72→69 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1792610100,
+        "dt": "2026-10-22 03:15",
+        "entry": 84300.0,
+        "r": 3.29,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1792633500,
+        "dt": "2026-10-22 09:45",
+        "entry": 83415.6,
+        "r": 1.08,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏多：进场价在 EMA200（82,040）上方，做空是逆势；没有有效箱体",
       "tf4h": [
@@ -916,19 +1134,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1792987200,
     "dt": "2026-10-26 12:15",
     "side": "LONG",
-    "regime": "震荡筑底",
-    "combo": "4H左侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A+B+C 分批(100%)",
     "riskAcctPct": 0.5,
     "sizingTag": "逆势 0.5%",
-    "keyLevelLabel": "10/24 4H前低支撑 $79,220",
+    "keyLevelLabel": "箱体下沿 79,168–79,725",
     "keyLevelPrice": 79220,
     "signals": [
-      "4H 震荡筑底",
-      "4H RSI 31.7",
-      "4H 下影 79%",
-      "1H 右侧确认",
-      "15m W底",
-      "15m 上EMA21"
+      "逆势",
+      "超卖",
+      "C批 17:45 过21",
+      "1H双底",
+      "双底",
+      "RSI 34→34",
+      "A/B触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -976,23 +1195,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "站上 15m EMA21(80126)"
       }
     ],
-    "entry": 79891,
-    "sl": 79085,
-    "t1": 81800,
+    "entry": 79891.0,
+    "sl": 79085.0,
+    "t1": 81800.0,
     "t1Label": "4H EMA200 ($81,814)",
-    "t2": 83440,
+    "t2": 83440.0,
     "t2Label": "10/20 4H前高 ($83,440)",
     "riskPct": 1.01,
     "rr1": 2.37,
     "rr2": 4.4,
     "status": "WIN_T1_BE",
-    "statusLabel": "T1止盈50% + 推保本出",
+    "statusLabel": "分批 T1 保本",
     "statusShort": "T1保本",
-    "realizedR": 1.18,
-    "t1Time": 1793275200,
-    "exitTime": 1793304000,
-    "exitDt": "2026-10-30 04:00",
-    "exitPrice": 79891,
+    "realizedR": 0.75,
+    "singleNewR": 1.18,
+    "exitTime": 1793232000,
+    "exitDt": "2026-10-29 10:00",
+    "exitPrice": 79891.0,
     "note": "箱体下沿双底就进，早 5 小时。",
     "charts": {
       "4h": "/trade-charts/T07-4h.webp",
@@ -1001,14 +1220,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-26 17:15",
-      "entry": 80525,
-      "sl": 79150,
-      "t1": 81800,
+      "entry": 80525.0,
+      "sl": 79150.0,
+      "t1": 81800.0,
       "rr1": 0.93,
-      "t2": 83440,
+      "t2": 83440.0,
       "rr2": 2.12,
       "realizedR": 0.46
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体下沿 79,168–79,725",
+        "sig": "逆势 · 超卖"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 80,273",
+        "sig": "C批 17:45 过21 · 1H双底"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 79,919",
+        "sig": "双底 · RSI 34→34 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1792988100,
+        "dt": "2026-10-26 12:15",
+        "entry": 79891.0,
+        "r": 1.18,
+        "res": "T1保本"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1792989000,
+        "dt": "2026-10-26 12:30",
+        "entry": 80006.7,
+        "r": 0.97,
+        "res": "T1保本"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1793007900,
+        "dt": "2026-10-26 17:45",
+        "entry": 80543.0,
+        "r": 0.43,
+        "res": "T1保本"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（81,847）下方，做多是逆势；在箱体 79,168–84,876 里",
       "tf4h": [
@@ -1101,18 +1366,21 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793160000,
     "dt": "2026-10-28 13:30",
     "side": "SHORT",
-    "regime": "震荡转空",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H EMA200压制 ($81,640)",
+    "regime": "4H 顺势",
+    "combo": "AB 分批(50%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "箱体上沿 81,279–82,011",
     "keyLevelPrice": 81640,
     "signals": [
-      "4H 震荡转空",
-      "4H 上影 67%",
-      "1H 右侧确认",
-      "15m 次高 LH",
-      "15m 破EMA21"
+      "顺势",
+      "叠EMA200",
+      "长影线",
+      "C批未触发",
+      "1H双顶",
+      "双顶",
+      "背离 81→62",
+      "AB触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -1160,23 +1428,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(81234)"
       }
     ],
-    "entry": 80922,
-    "sl": 81523,
-    "t1": 79220,
+    "entry": 80922.0,
+    "sl": 81523.0,
+    "t1": 79220.0,
     "t1Label": "10/24 4H前低 ($79,220)",
-    "t2": 76800,
+    "t2": 76800.0,
     "t2Label": "跌破箱体等幅延伸 ($76,800)",
     "riskPct": 0.74,
     "rr1": 2.83,
     "rr2": 6.86,
     "status": "LOSS_SL",
-    "statusLabel": "触发止损 (SL)",
+    "statusLabel": "止损（仅成交50%）",
     "statusShort": "止损",
-    "realizedR": -1,
-    "t1Time": null,
+    "realizedR": -0.5,
+    "singleNewR": -1.0,
     "exitTime": 1793174400,
-    "exitDt": "2026-10-28 16:00",
-    "exitPrice": 81523,
+    "exitDt": "2026-10-28 16:30",
+    "exitPrice": 81523.0,
     "note": "先止损一次，再触发时进，赚回来。",
     "charts": {
       "4h": "/trade-charts/T08-4h.webp",
@@ -1185,14 +1453,42 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-29 08:15",
-      "entry": 81220,
-      "sl": 82020,
-      "t1": 79220,
+      "entry": 81220.0,
+      "sl": 82020.0,
+      "t1": 79220.0,
       "rr1": 2.5,
-      "t2": 76800,
+      "t2": 76800.0,
       "rr2": 5.52,
       "realizedR": 4.01
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体上沿 81,279–82,011",
+        "sig": "顺势 · 叠EMA200 · 长影线"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 80,677",
+        "sig": "C批未触发 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 81,347",
+        "sig": "双顶 · 背离 81→62 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1793165400,
+        "dt": "2026-10-28 13:30",
+        "entry": 80922.0,
+        "r": -1.0,
+        "res": "止损"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（81,664）下方，做空是顺势；在箱体 79,168–82,011 里",
       "tf4h": [
@@ -1291,18 +1587,21 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793188800,
     "dt": "2026-10-28 20:00",
     "side": "SHORT",
-    "regime": "震荡转空",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H EMA200压制 ($81,640)",
+    "regime": "4H 顺势",
+    "combo": "AB+C 分批(100%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "箱体上沿 81,279–82,011",
     "keyLevelPrice": 81640,
     "signals": [
-      "4H 震荡转空",
-      "4H 上影 67%",
-      "1H 右侧确认",
-      "15m 次高 LH",
-      "15m 破EMA21"
+      "顺势",
+      "叠EMA200",
+      "长影线",
+      "C批 20:45 过21",
+      "1H双顶",
+      "双顶",
+      "背离 81→62",
+      "AB触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -1350,23 +1649,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(81234)"
       }
     ],
-    "entry": 81294,
-    "sl": 82037,
-    "t1": 79220,
+    "entry": 81294.0,
+    "sl": 82037.0,
+    "t1": 79220.0,
     "t1Label": "10/24 4H前低 ($79,220)",
-    "t2": 76800,
+    "t2": 76800.0,
     "t2Label": "跌破箱体等幅延伸 ($76,800)",
     "riskPct": 0.91,
     "rr1": 2.79,
     "rr2": 6.05,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 4.42,
-    "t1Time": 1793304000,
+    "realizedR": 3.26,
+    "singleNewR": 4.42,
     "exitTime": 1793318400,
-    "exitDt": "2026-10-30 08:00",
-    "exitPrice": 76800,
+    "exitDt": "2026-10-30 08:30",
+    "exitPrice": 76800.0,
     "note": "先止损一次，再触发时进，赚回来。",
     "charts": {
       "4h": "/trade-charts/T08-4h.webp",
@@ -1375,14 +1674,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-29 08:15",
-      "entry": 81220,
-      "sl": 82020,
-      "t1": 79220,
+      "entry": 81220.0,
+      "sl": 82020.0,
+      "t1": 79220.0,
       "rr1": 2.5,
-      "t2": 76800,
+      "t2": 76800.0,
       "rr2": 5.52,
       "realizedR": 4.01
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体上沿 81,279–82,011",
+        "sig": "顺势 · 叠EMA200 · 长影线"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 80,941",
+        "sig": "C批 20:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 81,347",
+        "sig": "双顶 · 背离 81→62 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1793188800,
+        "dt": "2026-10-28 20:00",
+        "entry": 81294.0,
+        "r": 4.42,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1793191500,
+        "dt": "2026-10-28 20:45",
+        "entry": 80741.9,
+        "r": 2.11,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（81,664）下方，做空是顺势；在箱体 79,168–82,011 里",
       "tf4h": [
@@ -1481,19 +1817,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793390400,
     "dt": "2026-10-31 06:45",
     "side": "LONG",
-    "regime": "下跌中继反弹",
-    "combo": "4H左侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A+B+C 分批(100%)",
     "riskAcctPct": 0.5,
     "sizingTag": "逆势 0.5%",
-    "keyLevelLabel": "10/30–31 4H急跌双底 $76,265–$76,519",
+    "keyLevelLabel": "前低 76,472",
     "keyLevelPrice": 76265,
     "signals": [
-      "4H 下跌中继反弹",
-      "4H RSI 32.2",
-      "4H 下影 51%",
-      "1H 右侧确认",
-      "15m W底",
-      "15m 上EMA21"
+      "逆势",
+      "超卖",
+      "C批 17:45 过21",
+      "1H双底",
+      "次低",
+      "背离 31→39",
+      "A/B触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -1541,23 +1878,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "站上 15m EMA21(77434)"
       }
     ],
-    "entry": 76931,
-    "sl": 76031,
-    "t1": 78800,
+    "entry": 76931.0,
+    "sl": 76031.0,
+    "t1": 78800.0,
     "t1Label": "10/30 4H前高 ($78,802)",
-    "t2": 80400,
+    "t2": 80400.0,
     "t2Label": "4H跌破支阻互换 ($80,400)",
     "riskPct": 1.17,
     "rr1": 2.08,
     "rr2": 3.85,
     "status": "WIN_T1_BE",
-    "statusLabel": "T1止盈50% + 推保本出",
+    "statusLabel": "分批 T1 保本",
     "statusShort": "T1保本",
-    "realizedR": 1.04,
-    "t1Time": 1793577600,
+    "realizedR": 0.7,
+    "singleNewR": 1.04,
     "exitTime": 1793635200,
-    "exitDt": "2026-11-03 00:00",
-    "exitPrice": 76931,
+    "exitDt": "2026-11-03 01:45",
+    "exitPrice": 76931.0,
     "note": "回踩前低双底就进，早 14 小时。",
     "charts": {
       "4h": "/trade-charts/T09-4h.webp",
@@ -1566,14 +1903,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-10-31 20:30",
-      "entry": 77528,
-      "sl": 76100,
-      "t1": 78800,
+      "entry": 77528.0,
+      "sl": 76100.0,
+      "t1": 78800.0,
       "rr1": 0.89,
-      "t2": 80400,
+      "t2": 80400.0,
       "rr2": 2.01,
       "realizedR": 0.45
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前低 76,472",
+        "sig": "逆势 · 超卖"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 77,559",
+        "sig": "C批 17:45 过21 · 1H双底"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 77,106",
+        "sig": "次低 · 背离 31→39 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1793400300,
+        "dt": "2026-10-31 06:45",
+        "entry": 76931.0,
+        "r": 1.04,
+        "res": "T1保本"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1793402100,
+        "dt": "2026-10-31 07:15",
+        "entry": 77122.8,
+        "r": 0.77,
+        "res": "T1保本"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1793439900,
+        "dt": "2026-10-31 17:45",
+        "entry": 77421.1,
+        "r": 0.5,
+        "res": "T1保本"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（81,363）下方，做多是逆势；没有有效箱体",
       "tf4h": [
@@ -1666,19 +2049,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793822400,
     "dt": "2026-11-05 04:00",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H EMA200 ($80,434) + $80k支阻互换",
+    "regime": "4H 顺势",
+    "combo": "AB+C 分批(100%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "EMA200 80,428",
     "keyLevelPrice": 80434,
     "signals": [
-      "4H 下跌趋势",
-      "4H RSI 66.6",
-      "4H 上影 56%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "超买",
+      "长影线",
+      "C批 20:45 过21",
+      "次高",
+      "背离 79→69",
+      "AB触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -1726,23 +2110,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(80591)"
       }
     ],
-    "entry": 79952,
-    "sl": 81444,
-    "t1": 77600,
+    "entry": 79952.0,
+    "sl": 81444.0,
+    "t1": 77600.0,
     "t1Label": "11/02 4H前低 ($77,600)",
-    "t2": 75735,
+    "t2": 75735.0,
     "t2Label": "11/04 4H前低 ($75,735)",
     "riskPct": 1.87,
     "rr1": 1.58,
     "rr2": 2.83,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 2.2,
-    "t1Time": 1793880000,
+    "realizedR": 1.95,
+    "singleNewR": 2.2,
     "exitTime": 1793880000,
-    "exitDt": "2026-11-05 20:00",
-    "exitPrice": 75735,
+    "exitDt": "2026-11-05 23:45",
+    "exitPrice": 75735.0,
     "note": "早 8 小时进，价格更差，少赚。",
     "charts": {
       "4h": "/trade-charts/T10-4h.webp",
@@ -1751,14 +2135,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-05 11:45",
-      "entry": 80550,
-      "sl": 81420,
-      "t1": 77600,
+      "entry": 80550.0,
+      "sl": 81420.0,
+      "t1": 77600.0,
       "rr1": 3.39,
-      "t2": 75735,
+      "t2": 75735.0,
       "rr2": 5.53,
       "realizedR": 4.46
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "EMA200 80,428",
+        "sig": "顺势 · 超买 · 长影线"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 78,987",
+        "sig": "C批 20:45 过21"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 80,155",
+        "sig": "次高 · 背离 79→69 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1793822400,
+        "dt": "2026-11-05 04:00",
+        "entry": 79952.0,
+        "r": 2.2,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1793882700,
+        "dt": "2026-11-05 20:45",
+        "entry": 79670.9,
+        "r": 1.69,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（80,428）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -1857,19 +2278,21 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793923200,
     "dt": "2026-11-06 10:30",
     "side": "LONG",
-    "regime": "下跌趋势",
-    "combo": "4H左侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A 分批(25%)",
     "riskAcctPct": 0.5,
     "sizingTag": "逆势 0.5%",
-    "keyLevelLabel": "11/06 4H前低 $75,200 支撑",
+    "keyLevelLabel": "箱体下沿 75,511–76,260",
     "keyLevelPrice": 75200,
     "signals": [
-      "4H 下跌趋势",
-      "4H RSI 35.4",
-      "4H 下影 74%",
-      "1H 右侧确认",
-      "15m W底",
-      "15m 上EMA21"
+      "逆势",
+      "超卖",
+      "长影线",
+      "C批未触发",
+      "1H双底",
+      "次低",
+      "背离 28→45",
+      "A触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -1917,23 +2340,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "站上 15m EMA21(75844)"
       }
     ],
-    "entry": 76148,
-    "sl": 74918,
-    "t1": 77500,
+    "entry": 76148.0,
+    "sl": 74918.0,
+    "t1": 77500.0,
     "t1Label": "4H EMA21 ($77,619)",
-    "t2": 79500,
+    "t2": 79500.0,
     "t2Label": "4H支阻互换 ($79,500)",
     "riskPct": 1.62,
     "rr1": 1.1,
     "rr2": 2.73,
     "status": "LOSS_SL",
-    "statusLabel": "触发止损 (SL)",
+    "statusLabel": "止损（仅成交25%）",
     "statusShort": "止损",
-    "realizedR": -1,
-    "t1Time": null,
+    "realizedR": -0.25,
+    "singleNewR": -1.0,
     "exitTime": 1793966400,
-    "exitDt": "2026-11-06 20:00",
-    "exitPrice": 74918,
+    "exitDt": "2026-11-06 23:00",
+    "exitPrice": 74918.0,
     "note": "两次都止损：下跌趋势里抄底。",
     "charts": {
       "4h": "/trade-charts/T11-4h.webp",
@@ -1942,14 +2365,42 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-06 17:45",
-      "entry": 76178,
-      "sl": 75010,
-      "t1": 77500,
+      "entry": 76178.0,
+      "sl": 75010.0,
+      "t1": 77500.0,
       "rr1": 1.13,
-      "t2": 79500,
+      "t2": 79500.0,
       "rr2": 2.85,
-      "realizedR": -1
+      "realizedR": -1.0
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体下沿 75,511–76,260",
+        "sig": "逆势 · 超卖 · 长影线"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 77,315",
+        "sig": "C批未触发 · 1H双底"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 76,373",
+        "sig": "次低 · 背离 28→45 · A触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1793932200,
+        "dt": "2026-11-06 10:30",
+        "entry": 76148.0,
+        "r": -1.0,
+        "res": "止损"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（80,301）下方，做多是逆势；在箱体 75,511–81,787 里",
       "tf4h": [
@@ -2042,19 +2493,21 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793980800,
     "dt": "2026-11-07 01:00",
     "side": "LONG",
-    "regime": "下跌趋势",
-    "combo": "4H左侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "A+C 分批(75%)",
     "riskAcctPct": 0.5,
     "sizingTag": "逆势 0.5%",
-    "keyLevelLabel": "11/06 4H前低 $75,200 支撑",
+    "keyLevelLabel": "箱体下沿 75,511–76,260",
     "keyLevelPrice": 75200,
     "signals": [
-      "4H 下跌趋势",
-      "4H RSI 35.4",
-      "4H 下影 74%",
-      "1H 右侧确认",
-      "15m W底",
-      "15m 上EMA21"
+      "逆势",
+      "超卖",
+      "长影线",
+      "C批 13:45 过21",
+      "1H双底",
+      "次低",
+      "背离 28→45",
+      "A触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -2102,23 +2555,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "站上 15m EMA21(75844)"
       }
     ],
-    "entry": 75968,
-    "sl": 74576,
-    "t1": 77500,
+    "entry": 75968.0,
+    "sl": 74576.0,
+    "t1": 77500.0,
     "t1Label": "4H EMA21 ($77,619)",
-    "t2": 79500,
+    "t2": 79500.0,
     "t2Label": "4H支阻互换 ($79,500)",
     "riskPct": 1.83,
     "rr1": 1.1,
     "rr2": 2.54,
     "status": "LOSS_SL",
-    "statusLabel": "触发止损 (SL)",
+    "statusLabel": "止损（仅成交75%）",
     "statusShort": "止损",
-    "realizedR": -1,
-    "t1Time": null,
+    "realizedR": -0.75,
+    "singleNewR": -1.0,
     "exitTime": 1794168000,
-    "exitDt": "2026-11-09 04:00",
-    "exitPrice": 74576,
+    "exitDt": "2026-11-09 05:45",
+    "exitPrice": 74576.0,
     "note": "两次都止损：下跌趋势里抄底。",
     "charts": {
       "4h": "/trade-charts/T11-4h.webp",
@@ -2127,14 +2580,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-06 17:45",
-      "entry": 76178,
-      "sl": 75010,
-      "t1": 77500,
+      "entry": 76178.0,
+      "sl": 75010.0,
+      "t1": 77500.0,
       "rr1": 1.13,
-      "t2": 79500,
+      "t2": 79500.0,
       "rr2": 2.85,
-      "realizedR": -1
+      "realizedR": -1.0
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "箱体下沿 75,511–76,260",
+        "sig": "逆势 · 超卖 · 长影线"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 76,217",
+        "sig": "C批 13:45 过21 · 1H双底"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 76,373",
+        "sig": "次低 · 背离 28→45 · A触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1793984400,
+        "dt": "2026-11-07 01:00",
+        "entry": 75968.0,
+        "r": -1.0,
+        "res": "止损"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1794030300,
+        "dt": "2026-11-07 13:45",
+        "entry": 76034.6,
+        "r": -1.0,
+        "res": "止损"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（80,301）下方，做多是逆势；在箱体 75,511–81,787 里",
       "tf4h": [
@@ -2227,18 +2717,19 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1793995200,
     "dt": "2026-11-07 04:30",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H EMA21压制 ($76,887) + $76.2k前压",
+    "regime": "4H 顺势",
+    "combo": "A+C 分批(75%)",
+    "riskAcctPct": 0.5,
+    "sizingTag": "B级 0.5%",
+    "keyLevelLabel": "旧箱体下沿（支撑变压力） 76,260–76,472",
     "keyLevelPrice": 76251,
     "signals": [
-      "4H 下跌趋势",
-      "4H 上影 66%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "C批 04:30 过21",
+      "1H双顶",
+      "次高",
+      "RSI 64→51",
+      "A触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -2286,23 +2777,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(76063)"
       }
     ],
-    "entry": 75785,
-    "sl": 76629,
-    "t1": 74888,
+    "entry": 75785.0,
+    "sl": 76629.0,
+    "t1": 74888.0,
     "t1Label": "11/06 4H前低 ($74,888)",
-    "t2": 73500,
+    "t2": 73500.0,
     "t2Label": "箱体破位等幅延伸 ($73,500)",
     "riskPct": 1.11,
     "rr1": 1.06,
     "rr2": 2.71,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 1.89,
-    "t1Time": 1794168000,
+    "realizedR": 1.42,
+    "singleNewR": 1.89,
     "exitTime": 1794168000,
-    "exitDt": "2026-11-09 04:00",
-    "exitPrice": 73500,
+    "exitDt": "2026-11-09 05:45",
+    "exitPrice": 73500.0,
     "note": "早 13 个半小时进，价格更差，少赚。",
     "charts": {
       "4h": "/trade-charts/T12-4h.webp",
@@ -2311,14 +2802,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-07 18:00",
-      "entry": 76041,
-      "sl": 76450,
-      "t1": 74888,
+      "entry": 76041.0,
+      "sl": 76450.0,
+      "t1": 74888.0,
       "rr1": 2.82,
-      "t2": 73500,
+      "t2": 73500.0,
       "rr2": 6.21,
       "realizedR": 4.52
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "旧箱体下沿（支撑变压力） 76,260–76,472",
+        "sig": "顺势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 76,127",
+        "sig": "C批 04:30 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 74,800",
+        "sig": "次高 · RSI 64→51 · A触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1793997000,
+        "dt": "2026-11-07 04:30",
+        "entry": 75785.0,
+        "r": 1.89,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1793997000,
+        "dt": "2026-11-07 04:30",
+        "entry": 75785.0,
+        "r": 1.89,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（80,084）下方，做空是顺势；在箱体 75,253–81,787 里",
       "tf4h": [
@@ -2411,17 +2939,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1794427200,
     "dt": "2026-11-12 06:00",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H EMA21精准触碰 ($74,599)",
+    "regime": "4H 顺势",
+    "combo": "A+B+C 分批(100%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "前低（支撑变压力） 74,800",
     "keyLevelPrice": 74599,
     "signals": [
-      "4H 下跌趋势",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "叠EMA21",
+      "C批 06:45 过21",
+      "1H双顶",
+      "双顶",
+      "背离 69→54",
+      "A/B触发"
     ],
     "buffScore": 5,
     "buffTotal": 7,
@@ -2469,23 +3000,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(74396)"
       }
     ],
-    "entry": 74368,
-    "sl": 75013,
-    "t1": 72727,
+    "entry": 74368.0,
+    "sl": 75013.0,
+    "t1": 72727.0,
     "t1Label": "11/11 4H前低 ($72,727)",
-    "t2": 68500,
+    "t2": 68500.0,
     "t2Label": "趋势延伸/8月前低上方 ($68,500)",
     "riskPct": 0.87,
     "rr1": 2.54,
-    "rr2": 9.1,
+    "rr2": 9.09,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 5.82,
-    "t1Time": 1794484800,
-    "exitTime": 1794528000,
-    "exitDt": "2026-11-13 08:00",
-    "exitPrice": 68500,
+    "realizedR": 3.95,
+    "singleNewR": 5.82,
+    "exitTime": 1794542400,
+    "exitDt": "2026-11-13 13:00",
+    "exitPrice": 68500.0,
     "note": "同一个位置，早半小时进。",
     "charts": {
       "4h": "/trade-charts/T14-4h.webp",
@@ -2494,14 +3025,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-12 06:30",
-      "entry": 74088,
-      "sl": 75010,
-      "t1": 72727,
+      "entry": 74088.0,
+      "sl": 75010.0,
+      "t1": 72727.0,
       "rr1": 1.48,
-      "t2": 68500,
+      "t2": 68500.0,
       "rr2": 6.06,
       "realizedR": 3.77
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前低（支撑变压力） 74,800",
+        "sig": "顺势 · 叠EMA21"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 74,111",
+        "sig": "C批 06:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 74,154",
+        "sig": "双顶 · 背离 69→54 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1794434400,
+        "dt": "2026-11-12 06:00",
+        "entry": 74368.0,
+        "r": 5.82,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1794436200,
+        "dt": "2026-11-12 06:30",
+        "entry": 74087.9,
+        "r": 3.76,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1794437100,
+        "dt": "2026-11-12 06:45",
+        "entry": 73943.3,
+        "r": 3.11,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（78,735）下方，做空是顺势；在箱体 72,688–76,192 里",
       "tf4h": [
@@ -2600,17 +3177,21 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1794859200,
     "dt": "2026-11-17 07:45",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "11/15 4H前高压力 $66,134 / EMA21压制",
+    "regime": "4H 顺势",
+    "combo": "A+C+B 分批(100%)",
+    "riskAcctPct": 0.5,
+    "sizingTag": "B级 0.5%",
+    "keyLevelLabel": "前高 66,123",
     "keyLevelPrice": 66134,
     "signals": [
-      "4H 下跌趋势",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "叠EMA21",
+      "长影线",
+      "C批 07:45 过21",
+      "1H双顶",
+      "双顶",
+      "RSI 66→65",
+      "A/B触发"
     ],
     "buffScore": 5,
     "buffTotal": 7,
@@ -2658,23 +3239,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(64529)"
       }
     ],
-    "entry": 64846,
-    "sl": 65852,
-    "t1": 62000,
+    "entry": 64846.0,
+    "sl": 65852.0,
+    "t1": 62000.0,
     "t1Label": "11/15 4H前低 ($62,000)",
-    "t2": 59000,
+    "t2": 59000.0,
     "t2Label": "箱体破位延伸 ($59,000)",
     "riskPct": 1.55,
     "rr1": 2.83,
     "rr2": 5.81,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 4.32,
-    "t1Time": 1795118400,
+    "realizedR": 3.68,
+    "singleNewR": 4.32,
     "exitTime": 1795190400,
     "exitDt": "2026-11-21 00:00",
-    "exitPrice": 59000,
+    "exitPrice": 59000.0,
     "note": "原位置附近没有关键位，不开；等反抽到前高附近再进，扭亏。",
     "charts": {
       "4h": "/trade-charts/T15-4h.webp",
@@ -2683,14 +3264,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-16 20:00",
-      "entry": 64050,
-      "sl": 65260,
-      "t1": 62000,
+      "entry": 64050.0,
+      "sl": 65260.0,
+      "t1": 62000.0,
       "rr1": 1.69,
-      "t2": 59000,
+      "t2": 59000.0,
       "rr2": 4.17,
-      "realizedR": -1
+      "realizedR": -1.0
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前高 66,123",
+        "sig": "顺势 · 叠EMA21 · 长影线"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 64,905",
+        "sig": "C批 07:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 64,067",
+        "sig": "双顶 · RSI 66→65 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1794872700,
+        "dt": "2026-11-17 07:45",
+        "entry": 64846.0,
+        "r": 4.32,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1794872700,
+        "dt": "2026-11-17 07:45",
+        "entry": 64846.0,
+        "r": 4.32,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1794932100,
+        "dt": "2026-11-18 00:15",
+        "entry": 63903.1,
+        "r": 1.75,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（75,814）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -2783,17 +3410,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1795089600,
     "dt": "2026-11-19 21:30",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H EMA21 ($64,310) + 4H LH压力",
+    "regime": "4H 顺势",
+    "combo": "A+B+C 分批(100%)",
+    "riskAcctPct": 0.5,
+    "sizingTag": "B级 0.5%",
+    "keyLevelLabel": "旧箱体下沿（支撑变压力） 63,877–64,224",
     "keyLevelPrice": 64310,
     "signals": [
-      "4H 下跌趋势",
-      "1H 右侧确认",
-      "15m 平顶 M顶",
-      "15m 破EMA21"
+      "顺势",
+      "叠EMA21",
+      "C批 22:45 过21",
+      "1H双顶",
+      "双顶",
+      "RSI 63→58",
+      "A/B触发"
     ],
     "buffScore": 5,
     "buffTotal": 7,
@@ -2841,23 +3471,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(63798)"
       }
     ],
-    "entry": 63671,
-    "sl": 64559,
-    "t1": 62000,
+    "entry": 63671.0,
+    "sl": 64559.0,
+    "t1": 62000.0,
     "t1Label": "11/15 4H前低 ($62,000)",
-    "t2": 58300,
+    "t2": 58300.0,
     "t2Label": "$65.7k–$62k箱体等幅延伸 ($58,300)",
     "riskPct": 1.39,
     "rr1": 1.88,
-    "rr2": 6.05,
+    "rr2": 6.04,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 3.96,
-    "t1Time": 1795118400,
+    "realizedR": 3.54,
+    "singleNewR": 3.96,
     "exitTime": 1795190400,
-    "exitDt": "2026-11-21 00:00",
-    "exitPrice": 58300,
+    "exitDt": "2026-11-21 02:45",
+    "exitPrice": 58300.0,
     "note": "早 1 小时进，结果差不多。",
     "charts": {
       "4h": "/trade-charts/T16-4h.webp",
@@ -2866,14 +3496,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-19 22:45",
-      "entry": 63558,
-      "sl": 64350,
-      "t1": 62000,
+      "entry": 63558.0,
+      "sl": 64350.0,
+      "t1": 62000.0,
       "rr1": 1.97,
-      "t2": 58300,
+      "t2": 58300.0,
       "rr2": 6.64,
       "realizedR": 4.3
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "旧箱体下沿（支撑变压力） 63,877–64,224",
+        "sig": "顺势 · 叠EMA21"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 63,610",
+        "sig": "C批 22:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 63,559",
+        "sig": "双顶 · RSI 63→58 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1795095000,
+        "dt": "2026-11-19 21:30",
+        "entry": 63671.0,
+        "r": 3.97,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1795099500,
+        "dt": "2026-11-19 22:45",
+        "entry": 63558.0,
+        "r": 3.4,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1795099500,
+        "dt": "2026-11-19 22:45",
+        "entry": 63558.0,
+        "r": 3.4,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（74,077）下方，做空是顺势；在箱体 61,931–66,123 里",
       "tf4h": [
@@ -2966,18 +3642,18 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1795449600,
     "dt": "2026-11-24 00:45",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "11/15–19 4H支阻互换带 $62k–$64.6k",
+    "regime": "4H 顺势",
+    "combo": "AB+C 分批(100%)",
+    "riskAcctPct": 0.5,
+    "sizingTag": "B级 0.5%",
+    "keyLevelLabel": "旧箱体下沿（支撑变压力） 63,300–63,877",
     "keyLevelPrice": 64600,
     "signals": [
-      "4H 下跌趋势",
-      "4H 上影 59%",
-      "1H 右侧确认",
-      "15m 次高 LH",
-      "15m 破EMA21"
+      "顺势",
+      "C批 01:45 过21",
+      "次高",
+      "背离 81→64",
+      "AB触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -3025,23 +3701,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(61422)"
       }
     ],
-    "entry": 62158,
-    "sl": 64764,
-    "t1": 58768,
+    "entry": 62158.0,
+    "sl": 64764.0,
+    "t1": 58768.0,
     "t1Label": "11/22 4H前低 ($58,768)",
-    "t2": 55134,
+    "t2": 55134.0,
     "t2Label": "11/21 4H大前低 ($55,134)",
     "riskPct": 4.19,
     "rr1": 1.3,
     "rr2": 2.7,
     "status": "WIN_T1_BE",
-    "statusLabel": "T1止盈50% + 推保本出",
+    "statusLabel": "分批 T1 保本",
     "statusShort": "T1保本",
-    "realizedR": 0.65,
-    "t1Time": 1795579200,
+    "realizedR": 0.56,
+    "singleNewR": 0.65,
     "exitTime": 1795766400,
-    "exitDt": "2026-11-27 16:00",
-    "exitPrice": 62158,
+    "exitDt": "2026-11-27 16:15",
+    "exitPrice": 62158.0,
     "note": "早 7 小时进，但止损要放很远，少赚。",
     "charts": {
       "4h": "/trade-charts/T17-4h.webp",
@@ -3050,14 +3726,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-24 07:30",
-      "entry": 61179,
-      "sl": 62250,
-      "t1": 58768,
+      "entry": 61179.0,
+      "sl": 62250.0,
+      "t1": 58768.0,
       "rr1": 2.25,
-      "t2": 55134,
+      "t2": 55134.0,
       "rr2": 5.64,
       "realizedR": 1.13
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "旧箱体下沿（支撑变压力） 63,300–63,877",
+        "sig": "顺势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 61,710",
+        "sig": "C批 01:45 过21"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 62,586",
+        "sig": "次高 · 背离 81→64 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1795452300,
+        "dt": "2026-11-24 00:45",
+        "entry": 62158.0,
+        "r": 0.65,
+        "res": "T1保本"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1795455900,
+        "dt": "2026-11-24 01:45",
+        "entry": 61670.9,
+        "r": 0.47,
+        "res": "T1保本"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（71,074）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -3150,17 +3863,19 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1795752000,
     "dt": "2026-11-27 15:45",
     "side": "SHORT",
-    "regime": "下跌中继震荡",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H下降LH压力区 $62,234",
+    "regime": "4H 顺势",
+    "combo": "AB 分批(50%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "旧箱体下沿（支撑变压力） 61,931–62,009",
     "keyLevelPrice": 62234,
     "signals": [
-      "4H 下跌中继震荡",
-      "4H 上影 72%",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "C批未触发",
+      "1H双顶",
+      "双顶",
+      "背离 72→66",
+      "AB触发"
     ],
     "buffScore": 5,
     "buffTotal": 7,
@@ -3208,23 +3923,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(61649)"
       }
     ],
-    "entry": 61487,
-    "sl": 62177,
-    "t1": 59922,
+    "entry": 61487.0,
+    "sl": 62177.0,
+    "t1": 59922.0,
     "t1Label": "11/26 4H前低 ($59,922)",
-    "t2": 57300,
+    "t2": 57300.0,
     "t2Label": "11/25 4H前低 ($57,300)",
     "riskPct": 1.12,
     "rr1": 2.27,
     "rr2": 6.07,
-    "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
-    "statusShort": "T2全盈",
-    "realizedR": 4.17,
-    "t1Time": 1795780800,
-    "exitTime": 1796270400,
-    "exitDt": "2026-12-03 12:00",
-    "exitPrice": 57300,
+    "status": "LOSS_SL",
+    "statusLabel": "止损（仅成交50%）",
+    "statusShort": "止损",
+    "realizedR": -0.5,
+    "singleNewR": 4.17,
+    "exitTime": 1795766400,
+    "exitDt": "2026-11-27 16:15",
+    "exitPrice": 62177.0,
     "note": "第一次触发就进，早 4 个半小时。",
     "charts": {
       "4h": "/trade-charts/T18-4h.webp",
@@ -3233,14 +3948,42 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-11-27 20:15",
-      "entry": 61578,
-      "sl": 62420,
-      "t1": 59922,
+      "entry": 61578.0,
+      "sl": 62420.0,
+      "t1": 59922.0,
       "rr1": 1.97,
-      "t2": 57300,
+      "t2": 57300.0,
       "rr2": 5.08,
       "realizedR": 3.53
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "旧箱体下沿（支撑变压力） 61,931–62,009",
+        "sig": "顺势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 61,019",
+        "sig": "C批未触发 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 61,599",
+        "sig": "双顶 · 背离 72→66 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1795765500,
+        "dt": "2026-11-27 15:45",
+        "entry": 61487.0,
+        "r": -1.0,
+        "res": "止损"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（69,007）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -3333,17 +4076,19 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1796126400,
     "dt": "2026-12-01 21:30",
     "side": "SHORT",
-    "regime": "下跌趋势",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "4H箱体上沿LH压力 $61,500",
+    "regime": "4H 顺势",
+    "combo": "AB+C 分批(100%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "前高 61,620",
     "keyLevelPrice": 61500,
     "signals": [
-      "4H 下跌趋势",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "C批 04:45 过21",
+      "1H双顶",
+      "双顶",
+      "背离 72→62",
+      "AB触发"
     ],
     "buffScore": 5,
     "buffTotal": 7,
@@ -3391,23 +4136,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(60677)"
       }
     ],
-    "entry": 60877,
-    "sl": 61670,
-    "t1": 57873,
+    "entry": 60877.0,
+    "sl": 61670.0,
+    "t1": 57873.0,
     "t1Label": "12/01 4H前低 ($57,873)",
-    "t2": 55134,
+    "t2": 55134.0,
     "t2Label": "11/21 4H大前低 ($55,134)",
     "riskPct": 1.3,
     "rr1": 3.79,
-    "rr2": 7.24,
+    "rr2": 7.25,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 5.52,
-    "t1Time": 1796270400,
+    "realizedR": 4.44,
+    "singleNewR": 5.52,
     "exitTime": 1796284800,
-    "exitDt": "2026-12-03 16:00",
-    "exitPrice": 55134,
+    "exitDt": "2026-12-03 17:30",
+    "exitPrice": 55134.0,
     "note": "前高双顶就进，早 7 小时。",
     "charts": {
       "4h": "/trade-charts/T19-4h.webp",
@@ -3416,14 +4161,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-12-02 04:45",
-      "entry": 60484,
-      "sl": 61680,
-      "t1": 57873,
+      "entry": 60484.0,
+      "sl": 61680.0,
+      "t1": 57873.0,
       "rr1": 2.18,
-      "t2": 55134,
+      "t2": 55134.0,
       "rr2": 4.47,
       "realizedR": 3.33
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前高 61,620",
+        "sig": "顺势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 60,343",
+        "sig": "C批 04:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 61,126",
+        "sig": "双顶 · 背离 72→62 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1796131800,
+        "dt": "2026-12-01 21:30",
+        "entry": 60877.0,
+        "r": 5.52,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1796157900,
+        "dt": "2026-12-02 04:45",
+        "entry": 60484.1,
+        "r": 3.36,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（66,912）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -3508,190 +4290,6 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     }
   },
   {
-    "id": "T21",
-    "baseId": "T21",
-    "symbol": "BTC",
-    "source": "REVIEW",
-    "ts": 1796678100,
-    "bar4hTime": 1796673600,
-    "dt": "2026-12-08 05:15",
-    "side": "SHORT",
-    "regime": "底部宽幅震荡",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "4H EMA21 ($47,662) + $48.7k前压",
-    "keyLevelPrice": 47662,
-    "signals": [
-      "4H 底部宽幅震荡",
-      "4H 上影 59%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
-    ],
-    "buffScore": 6,
-    "buffTotal": 7,
-    "buffs": [
-      {
-        "tf": "4H",
-        "name": "位置",
-        "hit": true,
-        "detail": "4H EMA21 ($47,662) + $48.7k前压"
-      },
-      {
-        "tf": "4H",
-        "name": "极值",
-        "hit": false,
-        "detail": "RSI 46.5 / OSC +14.4"
-      },
-      {
-        "tf": "4H",
-        "name": "影线",
-        "hit": true,
-        "detail": "上影 59%"
-      },
-      {
-        "tf": "1H",
-        "name": "右侧",
-        "hit": true,
-        "detail": "跌破 1H EMA21(47302)"
-      },
-      {
-        "tf": "1H",
-        "name": "空间",
-        "hit": true,
-        "detail": "T1=0.90R / T2=3.05R"
-      },
-      {
-        "tf": "15m",
-        "name": "形态",
-        "hit": true,
-        "detail": "15m M顶 ($48,272 → $48,086) 破 EMA21"
-      },
-      {
-        "tf": "15m",
-        "name": "均线",
-        "hit": true,
-        "detail": "跌破 15m EMA21(47615)"
-      }
-    ],
-    "entry": 47546,
-    "sl": 48893,
-    "t1": 46058,
-    "t1Label": "12/07 4H前低 ($46,058)",
-    "t2": 43420,
-    "t2Label": "12/06 4H前低 ($43,420)",
-    "riskPct": 2.83,
-    "rr1": 1.1,
-    "rr2": 3.06,
-    "status": "LOSS_SL",
-    "statusLabel": "触发止损 (SL)",
-    "statusShort": "止损",
-    "realizedR": -1,
-    "t1Time": null,
-    "exitTime": 1796803200,
-    "exitDt": "2026-12-09 16:00",
-    "exitPrice": 48893,
-    "note": "早 3 小时进，照样止损：大反弹里做空。",
-    "charts": {
-      "4h": "/trade-charts/T21-4h.webp",
-      "15m": "/trade-charts/T21-15m.webp",
-      "1h": "/trade-charts/T21-1h.webp"
-    },
-    "origPlan": {
-      "dt": "2026-12-08 08:15",
-      "entry": 47170,
-      "sl": 48400,
-      "t1": 46058,
-      "rr1": 0.9,
-      "t2": 43420,
-      "rr2": 3.05,
-      "realizedR": -1
-    },
-    "review": {
-      "tf4hSummary": "大方向偏空：进场价在 EMA200（61,690）下方，做空是顺势；没有有效箱体",
-      "tf4h": [
-        {
-          "title": "EMA21",
-          "status": "pass",
-          "statusText": "成立",
-          "text": "EMA21 47,680，反抽到 47,840 成立 必须"
-        },
-        {
-          "title": "超买",
-          "status": "fail",
-          "statusText": "不成立",
-          "text": "超买 近 6 根 RSI 最高 46.5（门槛 62），震荡 +14.4 不成立 加分"
-        },
-        {
-          "title": "长上影",
-          "status": "pass",
-          "statusText": "成立",
-          "text": "长上影 12-07 16:00 那根 59%，影线清楚 成立 加分"
-        },
-        {
-          "title": "通道",
-          "status": "doubt",
-          "statusText": "存疑",
-          "text": "通道 只有红带，红带 45,720–46,800，中性 存疑 观察"
-        },
-        {
-          "title": "指标标签",
-          "status": "fail",
-          "statusText": "不成立",
-          "text": "指标标签 24 小时内没有 不成立 观察"
-        },
-        {
-          "title": "第三方超买",
-          "status": "pass",
-          "statusText": "成立",
-          "text": "第三方超买 24 小时内有 成立 观察"
-        }
-      ],
-      "tf1h": [
-        {
-          "title": "1H EMA21",
-          "status": "fail",
-          "statusText": "不成立",
-          "text": "1H EMA21 47,180，还没跌破 不成立 参考"
-        },
-        {
-          "title": "高点降低",
-          "status": "fail",
-          "statusText": "不成立",
-          "text": "高点降低 48,077 → 48,256 不成立 参考"
-        }
-      ],
-      "tf15m": [
-        {
-          "title": "颈线",
-          "status": "fail",
-          "statusText": "不成立",
-          "text": "颈线 46,041，还没跌破 不成立 参考"
-        },
-        {
-          "title": "次高",
-          "status": "pass",
-          "statusText": "成立",
-          "text": "次高 48,728 → 47,840，RSI 62 → 53 成立 必须"
-        },
-        {
-          "title": "收破 EMA21",
-          "status": "edge",
-          "statusText": "压线",
-          "text": "收破 EMA21 收 47,546，EMA21 47,550，几乎贴线 压线 必须"
-        },
-        {
-          "title": "没追在超卖",
-          "status": "pass",
-          "statusText": "成立",
-          "text": "没追在超卖 RSI 51，震荡 -9 成立 参考"
-        }
-      ],
-      "conclusion": "早 3 小时进，照样止损：大反弹里做空。"
-    }
-  },
-  {
     "id": "T22",
     "baseId": "T22",
     "symbol": "BTC",
@@ -3700,19 +4298,18 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1796832000,
     "dt": "2026-12-10 03:15",
     "side": "SHORT",
-    "regime": "下跌趋势反抽",
-    "combo": "4H左侧 + 15m右侧",
-    "riskAcctPct": 1,
-    "sizingTag": "顺势 1.0%",
-    "keyLevelLabel": "12/03 4H平台支阻互换 $50,847",
+    "regime": "4H 顺势",
+    "combo": "AB+C 分批(100%)",
+    "riskAcctPct": 0.5,
+    "sizingTag": "B级 0.5%",
+    "keyLevelLabel": "前低（支撑变压力） 50,810",
     "keyLevelPrice": 50847,
     "signals": [
-      "4H 下跌趋势反抽",
-      "4H RSI 61.7",
-      "4H 上影 53%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "C批 09:45 过21",
+      "双顶",
+      "背离 81→70",
+      "AB触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -3760,23 +4357,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(50052)"
       }
     ],
-    "entry": 49635,
-    "sl": 51225,
-    "t1": 47500,
+    "entry": 49635.0,
+    "sl": 51225.0,
+    "t1": 47500.0,
     "t1Label": "4H EMA21回踩位 ($47,500)",
-    "t2": 46201,
+    "t2": 46201.0,
     "t2Label": "12/09 4H前低 ($46,201)",
     "riskPct": 3.2,
     "rr1": 1.34,
     "rr2": 2.16,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 1.75,
-    "t1Time": 1796889600,
-    "exitTime": 1796961600,
-    "exitDt": "2026-12-11 12:00",
-    "exitPrice": 46201,
+    "realizedR": 1.29,
+    "singleNewR": 1.75,
+    "exitTime": 1796990400,
+    "exitDt": "2026-12-11 22:30",
+    "exitPrice": 46201.0,
     "note": "第一次触发就进，早 6 小时。",
     "charts": {
       "4h": "/trade-charts/T22-4h.webp",
@@ -3785,14 +4382,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-12-10 09:15",
-      "entry": 49532,
-      "sl": 51260,
-      "t1": 47500,
+      "entry": 49532.0,
+      "sl": 51260.0,
+      "t1": 47500.0,
       "rr1": 1.18,
-      "t2": 46201,
+      "t2": 46201.0,
       "rr2": 1.93,
       "realizedR": 1.55
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前低（支撑变压力） 50,810",
+        "sig": "顺势"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 49,153",
+        "sig": "C批 09:45 过21"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 50,356",
+        "sig": "双顶 · 背离 81→70 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1796843700,
+        "dt": "2026-12-10 03:15",
+        "entry": 49635.0,
+        "r": 1.75,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1796867100,
+        "dt": "2026-12-10 09:45",
+        "entry": 48840.8,
+        "r": 0.83,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（60,247）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -3885,18 +4519,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1797148800,
     "dt": "2026-12-13 17:00",
     "side": "SHORT",
-    "regime": "低位箱体震荡",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "12/07–13 4H双顶压力 $48,748–$48,764",
+    "regime": "4H 顺势",
+    "combo": "A+B+C 分批(100%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "前高 48,747",
     "keyLevelPrice": 48764,
     "signals": [
-      "4H 低位箱体震荡",
-      "4H 上影 51%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "超买",
+      "C批 18:45 过21",
+      "1H双顶",
+      "双顶",
+      "背离 76→71",
+      "A/B触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -3944,23 +4580,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(48252)"
       }
     ],
-    "entry": 48231,
-    "sl": 48880,
-    "t1": 45650,
+    "entry": 48231.0,
+    "sl": 48880.0,
+    "t1": 45650.0,
     "t1Label": "12/11 4H前低 ($45,650)",
-    "t2": 42550,
+    "t2": 42550.0,
     "t2Label": "箱体等幅延伸/12/06支撑 ($42,550)",
     "riskPct": 1.35,
     "rr1": 3.98,
     "rr2": 8.75,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 6.36,
-    "t1Time": 1797278400,
+    "realizedR": 4.26,
+    "singleNewR": 6.36,
     "exitTime": 1797436800,
-    "exitDt": "2026-12-17 00:00",
-    "exitPrice": 42550,
+    "exitDt": "2026-12-17 00:30",
+    "exitPrice": 42550.0,
     "note": "前高双顶就进，早 1 小时。",
     "charts": {
       "4h": "/trade-charts/T23-4h.webp",
@@ -3969,14 +4605,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-12-13 18:15",
-      "entry": 47816,
-      "sl": 48920,
-      "t1": 45650,
+      "entry": 47816.0,
+      "sl": 48920.0,
+      "t1": 45650.0,
       "rr1": 1.96,
-      "t2": 42550,
+      "t2": 42550.0,
       "rr2": 4.77,
       "realizedR": 3.37
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "前高 48,747",
+        "sig": "顺势 · 超买"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 47,988",
+        "sig": "C批 18:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 48,096",
+        "sig": "双顶 · 背离 76→71 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1797152400,
+        "dt": "2026-12-13 17:00",
+        "entry": 48231.0,
+        "r": 6.37,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1797156000,
+        "dt": "2026-12-13 18:00",
+        "entry": 48054.6,
+        "r": 4.79,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1797158700,
+        "dt": "2026-12-13 18:45",
+        "entry": 47667.7,
+        "r": 2.94,
+        "res": "T2全盈"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（57,771）下方，做空是顺势；没有有效箱体",
       "tf4h": [
@@ -4069,18 +4751,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1797436800,
     "dt": "2026-12-17 03:00",
     "side": "LONG",
-    "regime": "低位箱体震荡",
-    "combo": "4H左侧 + 15m右侧",
+    "regime": "4H 逆势",
+    "combo": "AB+C 分批(100%)",
     "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "12/06 4H底部需求区 $42,000–$42,543",
+    "sizingTag": "逆势 0.5%",
+    "keyLevelLabel": "12-06 起涨区 42,000–42,520",
     "keyLevelPrice": 42512,
     "signals": [
-      "4H 低位箱体震荡",
-      "4H RSI 29.7",
-      "1H 右侧确认",
-      "15m 平底 W底",
-      "15m 上EMA21"
+      "逆势",
+      "超卖",
+      "C批 05:45 过21",
+      "1H双底",
+      "双底",
+      "背离 24→31",
+      "AB触发"
     ],
     "buffScore": 6,
     "buffTotal": 7,
@@ -4128,23 +4812,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "站上 15m EMA21(43537)"
       }
     ],
-    "entry": 43381,
-    "sl": 42339,
-    "t1": 46185,
+    "entry": 43381.0,
+    "sl": 42339.0,
+    "t1": 46185.0,
     "t1Label": "12/15 4H前高 ($46,185)",
-    "t2": 48748,
+    "t2": 48748.0,
     "t2Label": "12/13 4H箱体上沿 ($48,748)",
     "riskPct": 2.4,
     "rr1": 2.69,
     "rr2": 5.15,
     "status": "WIN_T2",
-    "statusLabel": "双目标全盈 (T1+T2)",
+    "statusLabel": "分批 T2 全盈",
     "statusShort": "T2全盈",
-    "realizedR": 3.92,
-    "t1Time": 1797508800,
+    "realizedR": 2.3,
+    "singleNewR": 3.92,
     "exitTime": 1797969600,
-    "exitDt": "2026-12-23 04:00",
-    "exitPrice": 48748,
+    "exitDt": "2026-12-23 06:00",
+    "exitPrice": 48748.0,
     "note": "双底后不等 1H 就进，早 2 小时。",
     "charts": {
       "4h": "/trade-charts/T24-4h.webp",
@@ -4153,14 +4837,51 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-12-17 05:15",
-      "entry": 43959,
-      "sl": 42350,
-      "t1": 46185,
+      "entry": 43959.0,
+      "sl": 42350.0,
+      "t1": 46185.0,
       "rr1": 1.38,
-      "t2": 48748,
+      "t2": 48748.0,
       "rr2": 2.98,
       "realizedR": 0.69
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "12-06 起涨区 42,000–42,520",
+        "sig": "逆势 · 超卖"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 43,921",
+        "sig": "C批 05:45 过21 · 1H双底"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 43,125",
+        "sig": "双底 · 背离 24→31 · AB触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "AB",
+        "w": 0.5,
+        "ts": 1797447600,
+        "dt": "2026-12-17 03:00",
+        "entry": 43381.0,
+        "r": 3.92,
+        "res": "T2全盈"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1797457500,
+        "dt": "2026-12-17 05:45",
+        "entry": 43960.4,
+        "r": 0.69,
+        "res": "T1保本"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（55,600）下方，做多是逆势；没有有效箱体",
       "tf4h": [
@@ -4253,19 +4974,20 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     "bar4hTime": 1797667200,
     "dt": "2026-12-19 18:15",
     "side": "SHORT",
-    "regime": "低位箱体震荡",
-    "combo": "4H右侧 + 15m右侧",
-    "riskAcctPct": 0.5,
-    "sizingTag": "震荡 0.5%",
-    "keyLevelLabel": "4H箱体上沿压力 $47,478",
+    "regime": "4H 顺势",
+    "combo": "A+B+C 分批(100%)",
+    "riskAcctPct": 1.0,
+    "sizingTag": "A级 1.0%",
+    "keyLevelLabel": "旧箱体下沿（支撑变压力） 47,364–47,407",
     "keyLevelPrice": 47478,
     "signals": [
-      "4H 低位箱体震荡",
-      "4H RSI 62.0",
-      "4H 上影 59%",
-      "1H 右侧确认",
-      "15m M顶",
-      "15m 破EMA21"
+      "顺势",
+      "超买",
+      "C批 10:45 过21",
+      "1H双顶",
+      "次高",
+      "背离 67→52",
+      "A/B触发"
     ],
     "buffScore": 7,
     "buffTotal": 7,
@@ -4313,23 +5035,23 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
         "detail": "跌破 15m EMA21(47087)"
       }
     ],
-    "entry": 46981,
-    "sl": 47612,
-    "t1": 45883,
+    "entry": 46981.0,
+    "sl": 47612.0,
+    "t1": 45883.0,
     "t1Label": "4H EMA21 ($45,883)",
-    "t2": 43826,
+    "t2": 43826.0,
     "t2Label": "12/18 4H前低 ($43,826)",
     "riskPct": 1.34,
     "rr1": 1.74,
-    "rr2": 5,
+    "rr2": 5.0,
     "status": "WIN_T1_BE",
-    "statusLabel": "T1止盈50% + 推保本出",
+    "statusLabel": "分批 T1 保本",
     "statusShort": "T1保本",
-    "realizedR": 0.87,
-    "t1Time": 1797768000,
+    "realizedR": 0.55,
+    "singleNewR": 0.87,
     "exitTime": 1797782400,
-    "exitDt": "2026-12-21 00:00",
-    "exitPrice": 46981,
+    "exitDt": "2026-12-21 02:45",
+    "exitPrice": 46981.0,
     "note": "改成第一次触发就进，比上次复核的 08:00 早 14 小时，少赚 0.18R。",
     "charts": {
       "4h": "/trade-charts/T25-4h.webp",
@@ -4338,14 +5060,60 @@ export const BTC_REVIEW_ARCHIVE_TRADES = [
     },
     "origPlan": {
       "dt": "2026-12-20 02:00",
-      "entry": 46741,
-      "sl": 47620,
-      "t1": 45883,
+      "entry": 46741.0,
+      "sl": 47620.0,
+      "t1": 45883.0,
       "rr1": 0.98,
-      "t2": 43826,
+      "t2": 43826.0,
       "rr2": 3.32,
       "realizedR": 0.49
     },
+    "tfTable": [
+      {
+        "tf": "4H",
+        "pos": "旧箱体下沿（支撑变压力） 47,364–47,407",
+        "sig": "顺势 · 超买"
+      },
+      {
+        "tf": "1H",
+        "pos": "EMA21 46,402",
+        "sig": "C批 10:45 过21 · 1H双顶"
+      },
+      {
+        "tf": "15m",
+        "pos": "颈线 46,833",
+        "sig": "次高 · 背离 67→52 · A/B触发"
+      }
+    ],
+    "tranches": [
+      {
+        "tag": "A",
+        "w": 0.25,
+        "ts": 1797675300,
+        "dt": "2026-12-19 18:15",
+        "entry": 46981.0,
+        "r": 0.87,
+        "res": "T1保本"
+      },
+      {
+        "tag": "B",
+        "w": 0.25,
+        "ts": 1797700500,
+        "dt": "2026-12-20 01:15",
+        "entry": 46768.4,
+        "r": 0.52,
+        "res": "T1保本"
+      },
+      {
+        "tag": "C",
+        "w": 0.5,
+        "ts": 1797734700,
+        "dt": "2026-12-20 10:45",
+        "entry": 46647.3,
+        "r": 0.4,
+        "res": "T1保本"
+      }
+    ],
     "review": {
       "tf4hSummary": "大方向偏空：进场价在 EMA200（54,084）下方，做空是顺势；没有有效箱体",
       "tf4h": [

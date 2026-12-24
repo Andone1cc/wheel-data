@@ -732,9 +732,11 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         });
       }
 
-      // 15m 活跃双底/双顶折线 + 次低HL/次高LH + EMA21 触发箭头
-      if (timeframe === '15m' && activeTfObj.pattern15m) {
-        const p15 = activeTfObj.pattern15m;
+      // 15m（含 A 破21 / B 破颈线 / C 1H过21）与 1H（保留双顶/双底）活跃形态折线与标注
+      const activePatObj = timeframe === '15m' ? activeTfObj.pattern15m : (timeframe === '1h' ? activeTfObj.pattern1h : null);
+      if (activePatObj) {
+        const pObj = activePatObj;
+        const is1h = timeframe === '1h';
         const toStrictSeriesPoints = (rawPts) => {
           const out = [];
           for (const pt of rawPts) {
@@ -746,7 +748,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           return out;
         };
 
-        const pat = p15.visualPatterns?.[0] || null;
+        const pat = pObj.visualPatterns?.[0] || null;
         if (pat) {
           const isBottom = pat.type === 'DOUBLE_BOTTOM';
           const mainColor = isBottom ? '#2dd4bf' : '#fb923c';
@@ -762,7 +764,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           if (pts.length >= 3) {
             const patSeries = chart.addSeries(LineSeries, {
               color: mainColor,
-              lineWidth: 2.5,
+              lineWidth: is1h ? 2 : 2.5,
               lineStyle: LineStyle.Solid,
               priceLineVisible: false,
               lastValueVisible: false,
@@ -790,29 +792,81 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           }
 
           if (isBottom) {
-            upsertMarker({ time: pat.l1.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: 'W底①', priority: 4 });
-            upsertMarker({ time: pat.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: pat.aboveEma21 ? 'W底②·上21' : 'W底②', priority: 5 });
+            upsertMarker({ time: pat.l1.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: is1h ? '1H双底①' : 'W底①', priority: 4 });
+            upsertMarker({ time: pat.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: is1h ? '1H双底②' : 'W底②', priority: 5 });
           } else {
-            upsertMarker({ time: pat.h1.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: 'M顶①', priority: 4 });
-            upsertMarker({ time: pat.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: pat.belowEma21 ? 'M顶②·破21' : 'M顶②', priority: 5 });
+            upsertMarker({ time: pat.h1.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: is1h ? '1H双顶①' : 'M顶①', priority: 4 });
+            upsertMarker({ time: pat.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: is1h ? '1H双顶②' : 'M顶②', priority: 5 });
           }
-        } else if (p15.bullRetest) {
-          upsertMarker({ time: p15.bullRetest.l1.time, position: 'belowBar', color: '#3dd68c', shape: 'circle', text: '前低', priority: 3 });
-          upsertMarker({ time: p15.bullRetest.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: p15.bullRetest.aboveEma21 ? '次低HL·上21' : '次低HL', priority: 4 });
-        } else if (p15.bearRetest) {
-          upsertMarker({ time: p15.bearRetest.h1.time, position: 'aboveBar', color: '#f87171', shape: 'circle', text: '前高', priority: 3 });
-          upsertMarker({ time: p15.bearRetest.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: p15.bearRetest.belowEma21 ? '次高LH·破21' : '次高LH', priority: 4 });
+        } else if (!is1h && pObj.bullRetest) {
+          upsertMarker({ time: pObj.bullRetest.l1.time, position: 'belowBar', color: '#3dd68c', shape: 'circle', text: '前低', priority: 3 });
+          upsertMarker({ time: pObj.bullRetest.l2.time, position: 'belowBar', color: '#2dd4bf', shape: 'arrowUp', text: '次低HL', priority: 4 });
+        } else if (!is1h && pObj.bearRetest) {
+          upsertMarker({ time: pObj.bearRetest.h1.time, position: 'aboveBar', color: '#f87171', shape: 'circle', text: '前高', priority: 3 });
+          upsertMarker({ time: pObj.bearRetest.h2.time, position: 'aboveBar', color: '#fb923c', shape: 'arrowDown', text: '次高LH', priority: 4 });
         }
 
-        if (p15.emaCross) {
-          upsertMarker({
-            time: p15.emaCross.time,
-            position: p15.emaCross.side === 'LONG' ? 'belowBar' : 'aboveBar',
-            color: p15.emaCross.side === 'LONG' ? '#3dd68c' : '#f87171',
-            shape: p15.emaCross.side === 'LONG' ? 'arrowUp' : 'arrowDown',
-            text: p15.emaCross.side === 'LONG' ? '上21触发' : '破21触发',
-            priority: 5,
-          });
+        // 15m 实时 A / B / C 标注：A=破15m21，B=破颈线（同根合为 AB），C=1H收破1H21
+        if (!is1h) {
+          const aCross = pObj.emaCross;
+          const bBreak = pObj.necklineBreak;
+          const sameAB = Boolean(aCross && bBreak && aCross.time === bBreak.time && aCross.side === bBreak.side);
+          if (sameAB) {
+            upsertMarker({
+              time: aCross.time,
+              position: aCross.side === 'LONG' ? 'belowBar' : 'aboveBar',
+              color: aCross.side === 'LONG' ? '#3dd68c' : '#f87171',
+              shape: aCross.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+              text: 'AB·破21破颈',
+              priority: 6,
+            });
+          } else {
+            if (aCross) {
+              upsertMarker({
+                time: aCross.time,
+                position: aCross.side === 'LONG' ? 'belowBar' : 'aboveBar',
+                color: aCross.side === 'LONG' ? '#3dd68c' : '#f87171',
+                shape: aCross.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+                text: aCross.side === 'LONG' ? 'A·上21' : 'A·破21',
+                priority: 5,
+              });
+            }
+            if (bBreak) {
+              upsertMarker({
+                time: bBreak.time,
+                position: bBreak.side === 'LONG' ? 'belowBar' : 'aboveBar',
+                color: bBreak.side === 'LONG' ? '#2dd4bf' : '#fb923c',
+                shape: bBreak.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+                text: 'B·破颈',
+                priority: 5,
+              });
+            }
+          }
+
+          // C 批：A 触发后首次 1H 收盘过 1H EMA21
+          const tf1h = activeAnalysis?.tf?.['1h'];
+          if (aCross && tf1h?.candles?.length && tf1h?.ema21?.length) {
+            const e1Map = new Map(tf1h.ema21.map((x) => [x.time, x.value]));
+            const cBar1h = tf1h.candles.find((b) => {
+              if (b.time + 3600 < aCross.time + 900 || b.time + 3600 > aCross.time + 24 * 3600) return false;
+              const ev = e1Map.get(b.time);
+              if (ev == null) return false;
+              return aCross.side === 'LONG' ? b.close > ev : b.close < ev;
+            });
+            if (cBar1h) {
+              const c15Time = cBar1h.time + 2700; // 1H 收盘对应的最后一根 15m 开盘时间
+              if (c15Time >= displayStartTime && c15Time <= latestCandle.time) {
+                upsertMarker({
+                  time: c15Time,
+                  position: aCross.side === 'LONG' ? 'belowBar' : 'aboveBar',
+                  color: '#f5b731',
+                  shape: 'circle',
+                  text: 'C·1H过21',
+                  priority: 5,
+                });
+              }
+            }
+          }
         }
       }
     }
@@ -1138,24 +1192,65 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       .filter((x) => x.barTime != null && barByTime.has(x.barTime));
     const latestTime = bars[bars.length - 1].time;
 
-    // 图上只标编号，盈亏看颜色、明细看卡片；两单太近时后一单只留箭头
+    // 图上只标编号，盈亏看颜色、明细看卡片；15m 上同步标出各笔的 A / B / C 分批点
     const LABEL_WIDTH = 28;
     const buildMarkers = () => {
       const spacing = chart.timeScale().options().barSpacing;
       const lastLabelAt = {};
-      const list = trades.map(({ trade: t, barTime }) => {
+      const list = [];
+      trades.forEach(({ trade: t, barTime }) => {
         const isSel = t.id === selectedTrade?.id;
         const gap = ((barTime - (lastLabelAt[t.side] ?? -Infinity)) / tradeTfSec) * spacing;
         const showId = isSel || gap >= LABEL_WIDTH;
         if (showId) lastLabelAt[t.side] = barTime;
-        return {
-          time: barTime,
-          position: t.side === 'SHORT' ? 'aboveBar' : 'belowBar',
-          shape: t.side === 'SHORT' ? 'arrowDown' : 'arrowUp',
-          color: TRADE_COLORS[tradeTone(t)],
-          size: isSel ? 2 : 1.2,
-          text: showId ? t.id : '',
-        };
+        const pos = t.side === 'SHORT' ? 'aboveBar' : 'belowBar';
+        const shp = t.side === 'SHORT' ? 'arrowDown' : 'arrowUp';
+        const col = TRADE_COLORS[tradeTone(t)];
+
+        if (timeframe === '15m' && Array.isArray(t.tranches) && t.tranches.length > 0) {
+          const byBar = new Map();
+          t.tranches.forEach((tr) => {
+            const trBt = Math.floor(tr.ts / 900) * 900;
+            if (!barByTime.has(trBt)) return;
+            const prev = byBar.get(trBt);
+            byBar.set(trBt, prev ? `${prev}+${tr.tag}` : tr.tag);
+          });
+          let first = true;
+          byBar.forEach((tags, trBt) => {
+            list.push({
+              time: trBt,
+              position: pos,
+              shape: first ? shp : 'circle',
+              color: tags.includes('C') && !tags.includes('A') ? '#f5b731' : col,
+              size: isSel ? 1.8 : 1.1,
+              text: first ? `${t.id}·${tags}` : tags,
+            });
+            first = false;
+          });
+        } else {
+          list.push({
+            time: barTime,
+            position: pos,
+            shape: shp,
+            color: col,
+            size: isSel ? 2 : 1.2,
+            text: showId ? t.id : '',
+          });
+          if (timeframe === '1h' && isSel && Array.isArray(t.tranches)) {
+            const cTr = t.tranches.find((tr) => tr.tag === 'C');
+            const cBt = cTr ? Math.floor(cTr.ts / 3600) * 3600 : null;
+            if (cBt && cBt !== barTime && barByTime.has(cBt)) {
+              list.push({
+                time: cBt,
+                position: pos,
+                shape: 'circle',
+                color: '#f5b731',
+                size: 1.1,
+                text: 'C·过21',
+              });
+            }
+          }
+        }
       });
       const selExitBt = selectedTrade ? tradeExitBarTime(selectedTrade, tradeTfSec) : null;
       if (selExitBt && barByTime.has(selExitBt)) {
@@ -1615,284 +1710,206 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         )}
       </div>
 
-      {/* AI 交易建议 & 止盈止损 / 下单控仓中心（双卡） */}
-      {activeAnalysis && activeEval && activePlan && sizing && (
-        <div className="crypto-ai-grid">
-          {/* 左卡：AI 交易决策 + 顺逆势分档 + 四道下单硬门禁 */}
-          <div className="glass-card opt-section-card crypto-ai-card">
-            <div className="opt-section-head" style={{ marginBottom: 10 }}>
-              <div>
+      {/* 下方双卡：三周期位置与信号表（4H / 1H / 15m） + 分批控仓（A25 / B25 / C50） */}
+      {activeAnalysis && activeEval && activePlan && sizing && (() => {
+        const tf4 = activeAnalysis.tf?.['4h'];
+        const tf1 = activeAnalysis.tf?.['1h'];
+        const tf15m = activeAnalysis.tf?.['15m'];
+        const isShort = activeSide === 'SHORT';
+        const px = (v) => (Number.isFinite(v) ? formatCryptoPrice(v, symbol) : '—');
+        const pct = (v) => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : '');
+
+        // 4H 方向、硬位置（剔除孤立 EMA21）与共振信号
+        const trend4h = tf4?.aboveEma200 ? 'LONG' : 'SHORT';
+        const isTrend = (isShort && trend4h === 'SHORT') || (!isShort && trend4h === 'LONG');
+        const matched = activeEval.matchedLevel;
+        const isIsolatedEma21 = Boolean(matched && /EMA21/i.test(matched.label || '') && !/前高|前低|箱体|压力|支撑|EMA200/.test(matched.label || ''));
+        const hardLevels4h = (activeAnalysis.overlayLevels || []).filter((lv) => lv.id !== '4h-ema21');
+        const nearestHard = isShort
+          ? hardLevels4h.filter((lv) => lv.price >= activeAnalysis.spot * 0.99).slice(-1)[0] || hardLevels4h[0]
+          : hardLevels4h.filter((lv) => lv.price <= activeAnalysis.spot * 1.01)[0] || hardLevels4h[hardLevels4h.length - 1];
+        const pos4h = matched && !isIsolatedEma21
+          ? `★ ${matched.label} ${px(matched.price)} (${pct(matched.distPct)})`
+          : isIsolatedEma21
+            ? `⛔ 仅孤立 4H EMA21 ${px(matched.price)}`
+            : nearestHard
+              ? `未到位 · 近 ${nearestHard.label.replace(/\s*\(.*\)$/, '')} ${px(nearestHard.price)} (${pct(nearestHard.distPct)})`
+              : '未到 4H 硬位置';
+
+        const sig4hList = [isTrend ? '顺势' : '逆势(0.5%档)'];
+        const ob4Hit = isShort ? (tf4?.maxOscRecent >= 28 || (tf4?.lastOsc?.rsi ?? 50) >= 62) : (tf4?.minOscRecent <= -28 || (tf4?.lastOsc?.rsi ?? 50) <= 38);
+        if (ob4Hit) sig4hList.push(isShort ? '4H超买' : '4H超卖');
+        const wick4 = (tf4?.wicks || []).find((w) => w.barsAgo <= 4 && (isShort ? w.side === 'BEAR' : w.side === 'BULL'));
+        if (wick4) sig4hList.push(isShort ? `长上影 ${wick4.wickPct}%` : `长下影 ${wick4.wickPct}%`);
+        if (tf4?.lastEma200 && Math.abs(activeAnalysis.spot - tf4.lastEma200) / tf4.lastEma200 <= 0.015) sig4hList.push('靠EMA200');
+
+        // 1H 位置与信号（C 批 1H 过 EMA21 + 保留 1H 双顶/双底）
+        const e1 = tf1?.lastEma21;
+        const e1Dist = e1 ? ((activeAnalysis.spot - e1) / e1) * 100 : null;
+        const cHit = isShort ? (e1 != null && !tf1.aboveEma21) : (e1 != null && tf1.aboveEma21);
+        const p1h = tf1?.pattern1h;
+        const h1Pat = isShort ? p1h?.doubleTop : p1h?.doubleBottom;
+        const pos1h = e1 ? `EMA21 ${px(e1)} (${pct(e1Dist)})` : '—';
+        const sig1hList = [cHit ? `C批 ✓ 已${isShort ? '跌破' : '站上'}21` : `C批 待${isShort ? '跌破' : '站上'}21`];
+        if (h1Pat) sig1hList.push(isShort ? '1H双顶 ✓' : '1H双底 ✓');
+        else if (isShort ? tf1?.lowerHigh : tf1?.higherLow) sig1hList.push(isShort ? '1H次高LH' : '1H次低HL');
+
+        // 15m 位置与信号（双顶/次高 + A 破 EMA21 + B 破颈线 + 极值背离）
+        const p15 = tf15m?.pattern15m;
+        const pat15 = isShort ? (p15?.doubleTop || p15?.bearRetest) : (p15?.doubleBottom || p15?.bullRetest);
+        const e15 = tf15m?.lastEma21;
+        const aHit = Boolean(p15?.emaCross && p15.emaCross.side === activeSide && p15.emaCross.barsAgo <= 12);
+        const bHit = Boolean(p15?.necklineBreak && p15.necklineBreak.side === activeSide);
+        const pos15Parts = [];
+        if (e15) pos15Parts.push(`EMA21 ${px(e15)}`);
+        if (pat15?.neckline) pos15Parts.push(`颈线 ${px(pat15.neckline)}`);
+        const pos15 = pos15Parts.join(' · ') || '—';
+
+        const sig15List = [];
+        if (isShort && p15?.doubleTop) sig15List.push('M顶');
+        else if (!isShort && p15?.doubleBottom) sig15List.push('W底');
+        else if (isShort && p15?.bearRetest) sig15List.push('次高LH');
+        else if (!isShort && p15?.bullRetest) sig15List.push('次低HL');
+        else sig15List.push('无明确形态');
+        sig15List.push(aHit ? `A批 ✓ ${isShort ? '破21' : '上21'}` : 'A批 待破21');
+        if (pat15?.neckline) sig15List.push(bHit ? 'B批 ✓ 破颈线' : 'B批 待破颈线');
+        if (isShort ? p15?.bearDivergence : p15?.bullDivergence) sig15List.push(isShort ? '顶背离' : '底背离');
+
+        // 清晰度定档（顺势清晰 1.0% / 顺势普通或逆势达标 0.5% / 不符合 0%）
+        const clarityHits = [
+          isShort ? p15?.bearDivergence : p15?.bullDivergence,
+          ob4Hit || (isShort ? (tf15m?.maxOscRecent >= 28) : (tf15m?.minOscRecent <= -28)),
+          sig4hList.length >= 2,
+        ].filter(Boolean).length;
+        const posOk = Boolean(matched && !isIsolatedEma21);
+        const rrOk = sizing.rr1 >= 1.0 && sizing.rr2 >= 1.6;
+        const canGradeA = posOk && rrOk && isTrend && clarityHits >= 2 && sizing.rr1 >= 1.5;
+        const planRiskPct = !posOk || !rrOk ? 0 : (canGradeA ? 1.0 : 0.5);
+        const tierLabel = !posOk
+          ? (isIsolatedEma21 ? '0% 孤立EMA21不开' : '0% 未到4H硬位')
+          : !rrOk
+            ? '0% 空间不足'
+            : canGradeA
+              ? 'A级 1.0%（结构清晰）'
+              : isTrend
+                ? 'B级 0.5%（顺势普通）'
+                : '逆势 0.5%（达标可做）';
+        const batchRiskPct = planRiskPct > 0 ? planRiskPct : effectiveRiskPct;
+        const totalRiskU = (accountEquity * batchRiskPct) / 100;
+        const totalNotionalU = sizing.riskDistPct > 0 ? totalRiskU / (sizing.riskDistPct / 100) : 0;
+
+        const batchRows = [
+          { tag: 'A', w: 0.25, cond: `15m 收${isShort ? '破' : '站上'} EMA21`, hit: aHit },
+          { tag: 'B', w: 0.25, cond: `15m 收${isShort ? '破' : '突破'}颈线（同根合并AB）`, hit: bHit },
+          { tag: 'C', w: 0.50, cond: `1H 收${isShort ? '破' : '站上'} 1H EMA21`, hit: cHit },
+        ];
+
+        return (
+          <div className="crypto-ai-grid">
+            {/* 左卡：极简三周期位置与信号表（4H / 1H / 15m） */}
+            <div className="glass-card opt-section-card crypto-ai-card">
+              <div className="opt-section-head" style={{ marginBottom: 10 }}>
                 <div className="opt-section-title">
                   <span className="opt-section-bar" style={{ background: toneColor(activeEval.actionTone) }} />
-                  <span>AI 交易建议 &amp; 下单控制（{symbol}）</span>
+                  <span>{symbol} 三周期位置与信号</span>
                   <span
                     className="crypto-ai-pill"
                     style={{ background: toneBg(activeEval.actionTone), color: toneColor(activeEval.actionTone) }}
                   >
-                    {activeEval.actionBadge}
+                    {tierLabel}
                   </span>
                 </div>
-                <div className="opt-section-desc">
-                  4H 大结构：<b>{activeAnalysis.marketRegime.label}</b>（{activeAnalysis.marketRegime.summary}）
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {chipBtn(buffTab === 'AUTO', () => setBuffTab('AUTO'), 'AI 推荐', 'v-auto')}
-                {chipBtn(buffTab === 'LONG', () => setBuffTab('LONG'), `做多 (${activeAnalysis.longCount}/7)`, 'v-long')}
-                {chipBtn(buffTab === 'SHORT', () => setBuffTab('SHORT'), `做空 (${activeAnalysis.shortCount}/7)`, 'v-short')}
-              </div>
-            </div>
-
-            <div
-              className="crypto-ai-verdict"
-              style={{
-                borderColor: `${toneColor(activeEval.actionTone)}44`,
-                background: `${toneColor(activeEval.actionTone)}0c`,
-              }}
-            >
-              <div className="crypto-ai-headline">{activeEval.headline}</div>
-              <div className="crypto-ai-sub">
-                <span>方向归类：<b>{activeEval.sideCn} · {activeEval.alignmentLabel}</b></span>
-                <span>·</span>
-                <span>仓位依据：{activeEval.riskReason}</span>
-              </div>
-            </div>
-
-            {/* 四道硬门禁检查表 */}
-            <div className="crypto-gates-grid">
-              {activeEval.gates.map((g) => (
-                <div key={g.id} className={`crypto-gate-item${g.pass ? ' pass' : ' fail'}`}>
-                  <div className="crypto-gate-head">
-                    <span>{g.pass ? '✅' : '⛔'}</span>
-                    <strong>{g.label}</strong>
-                  </div>
-                  <div className="crypto-gate-detail">{g.detail}</div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* 右卡：以损定仓资金控制 + 双档止损 / 分批止盈执行单 */}
-          <div className="glass-card opt-section-card crypto-ai-card">
-            <div className="opt-section-head" style={{ marginBottom: 10 }}>
-              <div className="opt-section-title">
-                <span className="opt-section-bar" style={{ background: activePlan.side === 'SHORT' ? '#f87171' : '#3dd68c' }} />
-                <span>止盈止损 &amp; 以损定仓控制</span>
-                <span className="crypto-ai-pill" style={{ background: 'rgba(148,163,184,0.12)', color: 'var(--dim)' }}>
-                  {activePlan.side === 'SHORT' ? '空单预案' : '多单预案'}
-                </span>
-              </div>
-              <div className="crypto-sizer-controls">
-                <label className="crypto-equity-input">
-                  <span>本金</span>
-                  <input
-                    type="number"
-                    min="50"
-                    step="100"
-                    value={accountEquity}
-                    onChange={(e) => updateEquity(e.target.value)}
-                  />
-                  <span>U</span>
-                </label>
-                <div style={{ display: 'inline-flex', gap: 4 }}>
-                  {chipBtn(stopTier === 'PRIMARY', () => setStopTier('PRIMARY'), '主档SL', 'sl-pri')}
-                  {chipBtn(stopTier === 'WIDE', () => setStopTier('WIDE'), '宽档防扫', 'sl-wide')}
-                </div>
-              </div>
-            </div>
-
-            {/* 核心风控指标 4 宫格 */}
-            <div className="crypto-sizer-kpis">
-              <div className="crypto-sizer-kpi">
-                <span>单笔风险配比</span>
-                <strong style={{ color: activeEval.riskPctOfAccount > 0 ? toneColor(activeEval.actionTone) : '#f5b731' }}>
-                  {activeEval.riskPctOfAccount > 0
-                    ? `${activeEval.riskPctOfAccount.toFixed(1)}%`
-                    : activeEval.plannedRiskPct > 0
-                      ? `0% (预案 ${activeEval.plannedRiskPct.toFixed(1)}%)`
-                      : '0% (禁单)'}
-                </strong>
-                <small>{activeEval.alignment === 'TREND_ALIGNED' ? '顺势满档 1.0%' : '震荡/逆势上限 0.5%'}</small>
-              </div>
-              <div className="crypto-sizer-kpi">
-                <span>最大止损额</span>
-                <strong style={{ color: '#f87171' }}>
-                  {effectiveRiskPct > 0 ? `${sizing.riskAmountU.toFixed(1)} U` : '0.0 U'}
-                </strong>
-                <small>止损距 {sizing.riskDistPct.toFixed(2)}%</small>
-              </div>
-              <div className="crypto-sizer-kpi">
-                <span>建议开仓仓位</span>
-                <strong style={{ color: 'var(--ink)' }}>
-                  {effectiveRiskPct > 0 ? `${Math.round(sizing.notionalU).toLocaleString('en-US')} U` : '0 U'}
-                </strong>
-                <small>
-                  {effectiveRiskPct > 0 ? `${formatQty(sizing.qty)} ${symbol} · ${sizing.effectiveLeverage.toFixed(2)}x` : '等待门禁通过'}
-                </small>
-              </div>
-              <div className="crypto-sizer-kpi">
-                <span>分批全盈预期</span>
-                <strong style={{ color: '#3dd68c' }}>
-                  {effectiveRiskPct > 0 ? `+${sizing.estProfitFullU.toFixed(1)} U` : `R:R ${sizing.rr1.toFixed(2)} / ${sizing.rr2.toFixed(2)}`}
-                </strong>
-                <small>T1 {sizing.rr1.toFixed(2)}R · T2 {sizing.rr2.toFixed(2)}R</small>
-              </div>
-            </div>
-
-            {/* 止损 / T1 / T2 执行价格清单 */}
-            <div className="crypto-exec-rows">
-              <div className="crypto-exec-row">
-                <span className="crypto-exec-tag sl">止损 SL</span>
-                <div className="crypto-exec-body">
-                  <strong>
-                    {formatCryptoPrice(activeStopPrice, symbol)}
-                    <span className="crypto-exec-sub">（{activeStopLabel} · 距现价 {sizing.riskDistPct.toFixed(2)}%）</span>
-                  </strong>
-                  <small>
-                    {stopTier === 'PRIMARY'
-                      ? `宽档防扫备选：${formatCryptoPrice(activePlan.wideStopLoss, symbol)} (${activePlan.wideStopLabel} · ${activePlan.wideRiskPct.toFixed(2)}%)`
-                      : `主档结构备选：${formatCryptoPrice(activePlan.stopLoss, symbol)} (${activePlan.stopLabel} · ${activePlan.riskPct.toFixed(2)}%)`}
-                  </small>
-                </div>
-              </div>
-              <div className="crypto-exec-row">
-                <span className="crypto-exec-tag t1">一目标 T1</span>
-                <div className="crypto-exec-body">
-                  <strong>
-                    {formatCryptoPrice(activePlan.target1, symbol)}
-                    <span className="crypto-exec-sub">（{activePlan.t1Label} · R:R {sizing.rr1.toFixed(2)}）</span>
-                  </strong>
-                  <small>{activeEval.tpManagement.t1Action}</small>
-                </div>
-              </div>
-              <div className="crypto-exec-row">
-                <span className="crypto-exec-tag t2">二目标 T2</span>
-                <div className="crypto-exec-body">
-                  <strong>
-                    {formatCryptoPrice(activePlan.target2, symbol)}
-                    <span className="crypto-exec-sub">（{activePlan.t2Label} · R:R {sizing.rr2.toFixed(2)}）</span>
-                  </strong>
-                  <small>{activeEval.tpManagement.t2Action}</small>
-                </div>
-              </div>
-            </div>
-
-            <div className="crypto-redline-foot">
-              <div><b>🔁 持仓遇反向信号：</b>{activeEval.tpManagement.reverseRule}</div>
-              <div><b>🚫 加仓红线：</b>已过 T1 禁中途加仓 · 新单距 T1 盈亏比 &lt; 1.0R 拒单 · 0.5% 逆势/震荡单不补仓。</div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 下方：极简叠 Buff 速览（关键位置 / 最近关键位 / 关键信号 / 已叠 Buff） */}
-      {activeAnalysis && activeEval && (() => {
-        const hitBuffs = activeBuffList.filter((b) => b.hit);
-        const missBuffs = activeBuffList.filter((b) => !b.hit);
-        const keySignals = (activeAnalysis.keySignalsSummary || []).filter((s) => s.kind !== 'POS');
-        const levels = activeAnalysis.overlayLevels || []; // 已按价格从高到低排序
-        const nearLevels = [
-          ['上方', levels.filter((lv) => lv.price > activeAnalysis.spot).slice(-2).reverse(), '#f87171'],
-          ['下方', levels.filter((lv) => lv.price <= activeAnalysis.spot).slice(0, 2), '#3dd68c'],
-        ].filter(([, list]) => list.length);
-        const stripTf = (text, tf) => String(text || '').replace(new RegExp(`^${tf}\\s*`, 'i'), '');
-        return (
-          <div>
-            {/* 极简叠 Buff 速览 */}
-            <div className="glass-card opt-section-card crypto-buff-compact-card">
-              <div className="opt-section-head" style={{ marginBottom: 12 }}>
-                <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: toneColor(activeEval.actionTone) }} />
-                  <span>{symbol} 叠 Buff（{hitBuffs.length}/7）</span>
-                </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {chipBtn(activeSide === 'LONG', () => setBuffTab('LONG'), `做多 ${activeAnalysis.longCount}/7`, 'b-long')}
-                  {chipBtn(activeSide === 'SHORT', () => setBuffTab('SHORT'), `做空 ${activeAnalysis.shortCount}/7`, 'b-short')}
+                  {chipBtn(buffTab === 'AUTO', () => setBuffTab('AUTO'), 'AI推荐', 'v-auto')}
+                  {chipBtn(buffTab === 'LONG', () => setBuffTab('LONG'), '做多', 'v-long')}
+                  {chipBtn(buffTab === 'SHORT', () => setBuffTab('SHORT'), '做空', 'v-short')}
                 </div>
               </div>
 
-              <div className="crypto-brief-rows">
-                <div className="crypto-brief-row">
-                  <span className="crypto-brief-k">关键位置</span>
-                  <div className="crypto-brief-v">
-                    {activeEval.matchedLevel ? (
-                      <span className="crypto-brief-pos hit">
-                        ★ {activeEval.matchedLevel.label} <b>{formatCryptoPrice(activeEval.matchedLevel.price, symbol)}</b>
-                        <em>（{activeEval.matchedLevel.distPct >= 0 ? '+' : ''}{activeEval.matchedLevel.distPct.toFixed(2)}%）</em>
-                      </span>
-                    ) : (
-                      <span className="crypto-brief-pos">
-                        未到 4H 关键位
-                      </span>
-                    )}
+              <div className="crypto-tf-summary-wrap">
+                <table className="crypto-tf-summary-table">
+                  <thead>
+                    <tr><th>周期</th><th>位置</th><th>信号</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td className="tf">4H</td>
+                      <td className={posOk ? 'hit' : ''}>{pos4h}</td>
+                      <td>{sig4hList.join(' · ')}</td>
+                    </tr>
+                    <tr>
+                      <td className="tf">1H</td>
+                      <td>{pos1h}</td>
+                      <td className={cHit ? 'hit' : ''}>{sig1hList.join(' · ')}</td>
+                    </tr>
+                    <tr>
+                      <td className="tf">15m</td>
+                      <td>{pos15}</td>
+                      <td className={aHit || bHit ? 'hit' : ''}>{sig15List.join(' · ')}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="crypto-tier-inline" style={{ marginTop: 10 }}>
+                <span><b style={{ color: '#3dd68c' }}>1.0%</b> 顺势+硬位+清晰(T1≥1.5R)</span>
+                <span><b style={{ color: '#f5b731' }}>0.5%</b> 顺势普通 / 逆势达标</span>
+                <span><b style={{ color: '#f87171' }}>0%</b> 孤立EMA21 / T1&lt;1R</span>
+              </div>
+            </div>
+
+            {/* 右卡：分批进场（A25 / B25 / C50）& 止盈止损 */}
+            <div className="glass-card opt-section-card crypto-ai-card">
+              <div className="opt-section-head" style={{ marginBottom: 10 }}>
+                <div className="opt-section-title">
+                  <span className="opt-section-bar" style={{ background: activePlan.side === 'SHORT' ? '#f87171' : '#3dd68c' }} />
+                  <span>分批进场（A25 / B25 / C50）</span>
+                  <span className="crypto-ai-pill" style={{ background: 'rgba(148,163,184,0.12)', color: 'var(--dim)' }}>
+                    {activePlan.side === 'SHORT' ? '空单' : '多单'}
+                  </span>
+                </div>
+                <div className="crypto-sizer-controls">
+                  <label className="crypto-equity-input">
+                    <span>本金</span>
+                    <input
+                      type="number"
+                      min="50"
+                      step="100"
+                      value={accountEquity}
+                      onChange={(e) => updateEquity(e.target.value)}
+                    />
+                    <span>U</span>
+                  </label>
+                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                    {chipBtn(stopTier === 'PRIMARY', () => setStopTier('PRIMARY'), '主档SL', 'sl-pri')}
+                    {chipBtn(stopTier === 'WIDE', () => setStopTier('WIDE'), '宽档', 'sl-wide')}
                   </div>
                 </div>
+              </div>
 
-                <div className="crypto-brief-row">
-                  <span className="crypto-brief-k">最近关键位</span>
-                  <div className="crypto-brief-v crypto-near-levels">
-                    {nearLevels.map(([dir, list, color]) => (
-                      <span key={dir}>
-                        <i style={{ color }}>{dir}</i>
-                        {list.map((lv) => (
-                          <span key={lv.id}>{lv.label.replace(/\s*\(.*\)$/, '')} <b>{formatCryptoPrice(lv.price, symbol)}</b> <em>{lv.distPct >= 0 ? '+' : ''}{lv.distPct.toFixed(2)}%</em></span>
-                        ))}
-                      </span>
+              <div className="crypto-tf-summary-wrap">
+                <table className="crypto-tf-summary-table">
+                  <thead>
+                    <tr><th>批次</th><th>触发条件</th><th>状态</th><th className="num">风险</th><th className="num">仓位</th></tr>
+                  </thead>
+                  <tbody>
+                    {batchRows.map((b) => (
+                      <tr key={b.tag}>
+                        <td className="tf">{b.tag} {Math.round(b.w * 100)}%</td>
+                        <td>{b.cond}</td>
+                        <td className={b.hit ? 'hit' : ''}>{b.hit ? '已触发' : '等待'}</td>
+                        <td className="num">{batchRiskPct > 0 ? `${(totalRiskU * b.w).toFixed(1)}U` : '—'}</td>
+                        <td className="num">{batchRiskPct > 0 ? `${Math.round(totalNotionalU * b.w).toLocaleString('en-US')}U` : '—'}</td>
+                      </tr>
                     ))}
-                  </div>
-                </div>
-
-                <div className="crypto-brief-row">
-                  <span className="crypto-brief-k">关键信号</span>
-                  <div className="crypto-brief-v crypto-brief-tags">
-                    {keySignals.length > 0 ? keySignals.map((sig, idx) => (
-                      <span
-                        key={`${sig.kind}-${idx}`}
-                        className="crypto-brief-tag"
-                        style={{
-                          background: toneBg(sig.tone),
-                          color: toneColor(sig.tone),
-                          borderColor: `${toneColor(sig.tone)}40`,
-                        }}
-                      >
-                        <b>{sig.tf}</b>{stripTf(sig.label, sig.tf)}
-                      </span>
-                    )) : <span style={{ fontSize: 12, color: 'var(--faint)' }}>暂无明确信号</span>}
-                  </div>
-                </div>
-
-                <div className="crypto-brief-row">
-                  <span className="crypto-brief-k">已叠 ({hitBuffs.length}/7)</span>
-                  <div className="crypto-brief-v crypto-brief-tags">
-                    {hitBuffs.length > 0 ? hitBuffs.map((b) => (
-                      <span key={b.id} className="crypto-brief-buff hit" title={b.detail}>
-                        <i className={`tf-${b.tf.toLowerCase()}`}>{b.tf}</i>
-                        <span>{stripTf(b.short || b.title, b.tf)}</span>
-                      </span>
-                    )) : <span style={{ fontSize: 12, color: 'var(--faint)' }}>0 项命中</span>}
-                  </div>
-                </div>
-
-                {missBuffs.length > 0 && (
-                  <div className="crypto-brief-row">
-                    <span className="crypto-brief-k">缺 ({missBuffs.length}/7)</span>
-                    <div className="crypto-brief-v crypto-brief-tags">
-                      {missBuffs.map((b) => (
-                        <span key={b.id} className="crypto-brief-buff miss" title={b.detail}>
-                          <i className={`tf-${b.tf.toLowerCase()}`}>{b.tf}</i>
-                          <span>{stripTf(b.short || b.title, b.tf)}</span>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                  </tbody>
+                </table>
               </div>
 
-              {/* 极简分仓红线速记条 */}
-              <div className="crypto-tier-inline">
-                <span><b style={{ color: '#3dd68c' }}>1.0%</b> 顺4H主趋势(≥5/7)</span>
-                <span><b style={{ color: '#f5b731' }}>0.5%</b> 震荡 / 逆势双保</span>
-                <span><b style={{ color: '#f87171' }}>0.0%</b> 未到位 / T1&lt;1R / V反</span>
+              <div className="crypto-plan-strip">
+                <div><span>SL</span><b style={{ color: '#f87171' }}>{px(activeStopPrice)}</b><small>-{sizing.riskDistPct.toFixed(2)}%</small></div>
+                <div><span>T1</span><b style={{ color: '#2dd4bf' }}>{px(activePlan.target1)}</b><small>{sizing.rr1.toFixed(2)}R · 减半推保本</small></div>
+                <div><span>T2</span><b style={{ color: '#3dd68c' }}>{px(activePlan.target2)}</b><small>{sizing.rr2.toFixed(2)}R · 全平</small></div>
               </div>
             </div>
           </div>

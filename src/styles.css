@@ -2650,6 +2650,88 @@ select{-webkit-appearance:none;appearance:none}
 }
 .crypto-trade-compare tr.new td { color: var(--ink); font-weight: 600; }
 .crypto-trade-compare .num { text-align: right; font-family: 'IBM Plex Mono', monospace; }
+.crypto-trade-tftable {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.crypto-trade-tftable table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.crypto-trade-tftable th {
+  text-align: left;
+  color: var(--faint);
+  font-weight: 500;
+  padding: 2px 4px;
+}
+.crypto-trade-tftable td {
+  padding: 3px 4px;
+  color: var(--ink);
+  vertical-align: top;
+  border-top: 1px solid rgba(148, 163, 184, .1);
+}
+.crypto-trade-tftable td.tf {
+  width: 34px;
+  font-weight: 600;
+  color: #2dd4bf;
+  white-space: nowrap;
+}
+[data-theme="light"] .crypto-trade-tftable td.tf { color: #0f766e; }
+
+.crypto-tf-summary-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.crypto-tf-summary-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.crypto-tf-summary-table th {
+  text-align: left;
+  padding: 6px 10px;
+  color: var(--faint);
+  font-weight: 500;
+  font-size: 11.5px;
+  background: rgba(148, 163, 184, .06);
+}
+.crypto-tf-summary-table td {
+  padding: 7px 10px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+}
+.crypto-tf-summary-table td.tf {
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.crypto-tf-summary-table td.hit { color: #2dd4bf; font-weight: 600; }
+[data-theme="light"] .crypto-tf-summary-table td.hit { color: #0f766e; }
+.crypto-tf-summary-table .num { text-align: right; font-family: 'IBM Plex Mono', monospace; color: var(--ink); }
+
+.crypto-plan-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.crypto-plan-strip > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(148, 163, 184, .04);
+}
+.crypto-plan-strip span { font-size: 11px; color: var(--faint); }
+.crypto-plan-strip b { font-size: 13px; font-family: 'IBM Plex Mono', monospace; }
+.crypto-plan-strip small { font-size: 11px; color: var(--dim); }
 .crypto-trade-rev-sec { margin-top: 8px; }
 .crypto-trade-rev-sec h6 { margin: 0 0 3px; font-size: 11px; color: var(--ink); font-weight: 600; }
 .crypto-trade-rev-sec ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: 11px; }
