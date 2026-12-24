@@ -4332,7 +4332,7 @@ module.exports = async function handler(req, res) {
 
       const qtSpotTask = fetch(`https://qt.gtimg.cn/q=${PRODUCTS.map((p) => p.indexCode).join(',')}`, {
         headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT },
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(3000),
       })
         .then((r) => (r.ok ? r.text() : ''))
         .catch(() => '');
@@ -4340,6 +4340,7 @@ module.exports = async function handler(req, res) {
       const fetchLiveEmFutures = async () => {
         const emHeaders = { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT };
         const map = new Map();
+        const sinaMap = new Map();
         const ingestItem = (item) => {
           const dm = String(item?.dm || '').toUpperCase();
           if (/^(IC|IM|IF|IH)\d{4}$/.test(dm) && (Number(item?.p) > 0 || Number(item?.rp) > 0)) {
@@ -4347,38 +4348,52 @@ module.exports = async function handler(req, res) {
           }
         };
 
-        // 源 1：东财中金所全量列表（最多尝试 2 次，防单次偶发抖动）
-        for (let attempt = 0; attempt < 2 && map.size < 12; attempt += 1) {
-          try {
-            const j = await fetch('https://futsseapi.eastmoney.com/list/220?orderBy=ccl&sort=desc&pageSize=80&pageIndex=0', {
-              headers: emHeaders,
-              signal: AbortSignal.timeout(attempt === 0 ? 4500 : 5000),
-            }).then((r) => (r.ok ? r.json() : null));
-            for (const item of j?.list || []) ingestItem(item);
-          } catch {}
-        }
-        if (map.size >= 12) return { map, source: 'em-list' };
+        // 源 1：东财中金所全量列表（单次 3s，避免串行重试拉长首屏耗时）
+        try {
+          const j = await fetch('https://futsseapi.eastmoney.com/list/220?orderBy=ccl&sort=desc&pageSize=80&pageIndex=0', {
+            headers: emHeaders,
+            signal: AbortSignal.timeout(3000),
+          }).then((r) => (r.ok ? r.json() : null));
+          for (const item of j?.list || []) ingestItem(item);
+        } catch {}
+        if (map.size >= 12) return { map, sinaMap, source: 'em-list' };
 
-        // 源 2：东财单合约静态快照接口（futsseapi /static/220_<code>_qt），仅补缺失合约
+        // 源 2 & 3 并发：东财单合约快照 + 新浪 hq.sinajs.cn 同时兜底（最坏耗时从 ~18s 降到 ~6s）
         const needed = PRODUCTS.flatMap((p) => activeMonths.map((am) => `${p.code}${am.month.slice(2)}`))
           .filter((code) => !map.has(code));
-        if (needed.length) {
-          const settled = await Promise.all(
-            needed.map((code) =>
-              fetch(`https://futsseapi.eastmoney.com/static/220_${encodeURIComponent(code)}_qt`, {
-                headers: emHeaders,
-                signal: AbortSignal.timeout(4000),
-              })
-                .then((r) => (r.ok ? r.json() : null))
-                .then((j) => j?.qt || null)
-                .catch(() => null)
-            )
-          );
-          for (const qt of settled) if (qt) ingestItem(qt);
-        }
-        if (map.size >= 12) return { map, source: 'em-static' };
+        const sinaKeys = [
+          ...PRODUCTS.map((p) => p.indexCode),
+          ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
+        ];
+        const [staticSettled, sinaRaw] = await Promise.all([
+          needed.length
+            ? Promise.all(
+                needed.map((code) =>
+                  fetch(`https://futsseapi.eastmoney.com/static/220_${encodeURIComponent(code)}_qt`, {
+                    headers: emHeaders,
+                    signal: AbortSignal.timeout(2800),
+                  })
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((j) => j?.qt || null)
+                    .catch(() => null)
+                )
+              )
+            : Promise.resolve([]),
+          fetch(`https://hq.sinajs.cn/list=${sinaKeys.join(',')}`, {
+            headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
+            signal: AbortSignal.timeout(2800),
+          }).then((r) => (r.ok ? r.text() : '')).catch(() => ''),
+        ]);
 
-        return { map, source: map.size > 0 ? 'em-partial' : 'em-empty' };
+        for (const qt of staticSettled) if (qt) ingestItem(qt);
+        for (const line of String(sinaRaw || '').split('\n')) {
+          const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
+          if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
+        }
+        if (map.size >= 12) return { map, sinaMap, source: 'em-static' };
+        if (sinaMap.size >= 12) return { map, sinaMap, source: map.size > 0 ? 'em-partial+sina' : 'sina-hq' };
+
+        return { map, sinaMap, source: map.size > 0 ? 'em-partial' : 'em-empty' };
       };
       const emFutTask = fetchLiveEmFutures();
 
@@ -4387,7 +4402,7 @@ module.exports = async function handler(req, res) {
         try {
           const j = await fetch(
             `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(p.indexCode)},day,,,460,qfq`,
-            { headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+            { headers: { Referer: 'https://gu.qq.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3000) }
           ).then((r) => (r.ok ? r.json() : null));
           const rows = j?.data?.[p.indexCode]?.day || j?.data?.[p.indexCode]?.qfqday || [];
           const bars = [];
@@ -4414,7 +4429,7 @@ module.exports = async function handler(req, res) {
         try {
           const arr = await fetch(
             `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${encodeURIComponent(p.indexCode)}&scale=240&ma=no&datalen=460`,
-            { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+            { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3000) }
           ).then((r) => (r.ok ? r.json() : []));
           const bars = [];
           if (Array.isArray(arr)) {
@@ -4442,7 +4457,7 @@ module.exports = async function handler(req, res) {
         try {
           const j = await fetch(
             `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.${p.indexLabel}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=460`,
-            { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+            { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3000) }
           ).then((r) => (r.ok ? r.json() : null));
           const bars = [];
           for (const line of j?.data?.klines || []) {
@@ -4473,7 +4488,7 @@ module.exports = async function handler(req, res) {
         try {
           const txt = await fetch(
             `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(spec.contract)}`,
-            { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+            { headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3000) }
           ).then((r) => (r.ok ? r.text() : ''));
           const m = txt.match(/\[[\s\S]*\]/);
           const arr = m ? JSON.parse(m[0]) : [];
@@ -4486,7 +4501,7 @@ module.exports = async function handler(req, res) {
         try {
           const j = await fetch(
             `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=220.${encodeURIComponent(spec.contract)}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&end=20500101&lmt=125`,
-            { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
+            { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3000) }
           ).then((r) => (r.ok ? r.json() : null));
           const rows = (j?.data?.klines || []).map((line) => {
             const parts = String(line).split(',');
@@ -4524,7 +4539,7 @@ module.exports = async function handler(req, res) {
               try {
                 const raw = await Promise.race([
                   redisGet(redisUrl, redisToken, REDIS_HIST_KEY),
-                  new Promise((resolve) => setTimeout(() => resolve(null), 2200)),
+                  new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
                 ]);
                 if (raw) {
                   const parsed = JSON.parse(raw);
@@ -4567,16 +4582,30 @@ module.exports = async function handler(req, res) {
                 expiry: thirdFriday(am.month),
               }))
             );
-            // 分两波（主力 IM/IC 先拉，IF/IH 后拉）降低对新浪单源的瞬时并发冲击
-            const primarySpecs = futHistSpecs.filter((s) => s.product === 'IM' || s.product === 'IC');
-            const secondarySpecs = futHistSpecs.filter((s) => s.product !== 'IM' && s.product !== 'IC');
 
-            const [spotEntries, futWave1] = await Promise.all([
+            // 全部历史请求并发拉取；若存在 Redis 兜底则加 6.5s 总预算，防止上游抖动拖死整个接口
+            const liveHistPromise = Promise.all([
               Promise.all(PRODUCTS.map((p) => fetchSpotHistOne(p))),
-              Promise.all(primarySpecs.map((spec) => fetchFutHistOne(spec))),
+              Promise.all(futHistSpecs.map((spec) => fetchFutHistOne(spec))),
             ]);
-            const futWave2 = await Promise.all(secondarySpecs.map((spec) => fetchFutHistOne(spec)));
-            const futEntries = [...futWave1, ...futWave2];
+            const liveResult = redisFallback
+              ? await Promise.race([
+                  liveHistPromise,
+                  new Promise((resolve) => setTimeout(() => resolve(null), 6500)),
+                ])
+              : await liveHistPromise;
+
+            if (!liveResult && redisFallback) {
+              const meta = { cacheHit: 'redis-budget-fb', savedDate: redisFallback.savedDate };
+              return {
+                spotHistMap: redisFallback.spotHistMap,
+                spotBarsMap: redisFallback.spotBarsMap,
+                futHistMap: redisFallback.futHistMap,
+                histMeta: meta,
+              };
+            }
+
+            const [spotEntries, futEntries] = liveResult;
 
             const sMap = new Map();
             const sBarsMap = new Map();
@@ -4632,7 +4661,7 @@ module.exports = async function handler(req, res) {
                 });
                 await Promise.race([
                   redisSet(redisUrl, redisToken, REDIS_HIST_KEY, serialized).catch(() => false),
-                  new Promise((resolve) => setTimeout(resolve, 1200)),
+                  new Promise((resolve) => setTimeout(resolve, 700)),
                 ]);
               }
             }
@@ -4647,25 +4676,8 @@ module.exports = async function handler(req, res) {
         if (m && m[2]) qtMap.set(m[1], m[2].split('~'));
       }
       const emMap = emFutRes?.map instanceof Map ? emFutRes.map : new Map();
+      const sinaMap = emFutRes?.sinaMap instanceof Map ? emFutRes.sinaMap : new Map();
       let liveFutSource = emFutRes?.source || 'em-empty';
-
-      // 源 3：若东财实时接口均未拿齐，回退新浪 hq.sinajs.cn
-      const sinaMap = new Map();
-      if (emMap.size < 12) {
-        const sinaKeys = [
-          ...PRODUCTS.map((p) => p.indexCode),
-          ...PRODUCTS.flatMap((p) => activeMonths.map((am) => `CFF_RE_${p.code}${am.month.slice(2)}`)),
-        ];
-        const sinaRaw = await fetch(`https://hq.sinajs.cn/list=${sinaKeys.join(',')}`, {
-          headers: { Referer: 'https://finance.sina.com.cn/', 'User-Agent': BROWSER_USER_AGENT },
-          signal: AbortSignal.timeout(3000),
-        }).then((r) => (r.ok ? r.text() : '')).catch(() => '');
-        for (const line of String(sinaRaw || '').split('\n')) {
-          const m = line.match(/hq_str_([^=]+)="([^"]*)"/);
-          if (m && m[2]) sinaMap.set(m[1], m[2].split(','));
-        }
-        if (sinaMap.size >= 12) liveFutSource = emMap.size > 0 ? `${liveFutSource}+sina` : 'sina-hq';
-      }
 
       // 源 4：内存 / Redis 当日实时期货快照兜底（防止收盘后或云端瞬时抖动丢数据）
       const redisUrlLive = process.env.UPSTASH_REDIS_REST_URL;

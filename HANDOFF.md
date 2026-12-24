@@ -9,6 +9,7 @@
   - `src/CryptoTradeCard.jsx` & `src/styles.css`：点击图上开单标记后，详情卡内嵌 `4H / 1H / 15m` 复盘图切换与「三图大图」全屏灯箱（支持三图同屏、单图放大、`Esc`/方向键切换），同时展示「原单 vs 新版」对比表与可展开的五段复盘明细（4H/1H/15m/结论）。
   - `src/cryptoQuant.js`：`buildSymbolTradeRecords` 新增可选 `options.archiveTrades`，图表传入新版 24 笔归档，实时扫描器和服务端 Redis 存档完全不受影响。
   - `check-trades.mjs`：新增新版 24 笔数值自洽 + 75 张 WebP 复盘图文件存在性校验。
+- **修复 IC / IM 股指期货看板偶发 `signal timed out`**：`api/data.js` 去掉 `/api/cn-futures` 实时期货与历史日线的串行超时叠加（东财单合约快照与新浪并发兜底、历史日线全并发 + Redis 兜底 6.5s 总预算、单源超时收紧至 2.8s–3s）；`src/CnFuturesBasisPanel.jsx` 超时放宽到 22s 并增加 1 次静默重试和错误条「立即重试」按钮。
 - **之前已完成**：1H/15m 同步标注开单点 + 「看 15m 入场 →」/「← 回 4H」跨周期跳转、逐根 15m 扫描与 `swingBlockUntil` 修复、服务器 Redis 开单存档（`/api/crypto-trades` + 每日 4 次 Cron）。
 - **验证通过**：`npm run check`、`npm run build`、桌面端浏览器实测（新版 24 笔 + 实时单标注、卡片 4H/1H/15m 切图、三图同屏灯箱、单图放大、五段复盘展开，0 控制台报错）。
 

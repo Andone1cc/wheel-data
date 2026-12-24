@@ -1003,13 +1003,24 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
     setError('');
     try {
       const base = getApiBase();
-      const res = await fetch(`${base}/api/cn-futures${force ? '?refresh=1' : ''}`, {
-        cache: force ? 'no-store' : 'default',
-        signal: AbortSignal.timeout(15000),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json?.products) throw new Error(json?.error || `HTTP ${res.status}`);
-      setData(json);
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const res = await fetch(`${base}/api/cn-futures${force && attempt === 0 ? '?refresh=1' : ''}`, {
+            cache: force ? 'no-store' : 'default',
+            signal: AbortSignal.timeout(22000),
+          });
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok || !json?.products) throw new Error(json?.error || `HTTP ${res.status}`);
+          setData(json);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+      if (lastErr) throw lastErr;
     } catch (e) {
       setError(`股指期货贴水数据拉取失败：${e.message}`);
     } finally {
@@ -1278,8 +1289,16 @@ export default function CnFuturesBasisPanel({ active = true, theme = 'dark' }) {
       </div>
 
       {error && (
-        <div style={{ padding: '10px 14px', borderRadius: 10, background: 'rgba(248,113,113,0.12)', border: '1px solid rgba(248,113,113,0.35)', color: '#f87171', fontSize: 12 }}>
-          {error}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '10px 14px', borderRadius: 10, background: 'rgba(248,113,113,0.12)', border: '1px solid rgba(248,113,113,0.35)', color: '#f87171', fontSize: 12 }}>
+          <span>{error}</span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => loadData(true)}
+            style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(248,113,113,0.45)', background: 'rgba(248,113,113,0.14)', color: '#fca5a5', fontSize: 12, cursor: 'pointer', flexShrink: 0 }}
+          >
+            {loading ? '重试中…' : '立即重试'}
+          </button>
         </div>
       )}
 
