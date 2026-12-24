@@ -22,6 +22,7 @@ import {
 } from './cryptoQuant.js';
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
 import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
+import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
@@ -170,6 +171,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [serverTrades, setServerTrades] = useState({}); // { [sym]: 存档 | null(不可用) }，未返回前为 undefined
   const [selectedTradeId, setSelectedTradeId] = useState(null);
   const [showRecords, setShowRecords] = useState(false);
+  const [btcArchiveMode, setBtcArchiveMode] = useState('CAUSAL'); // CAUSAL (严格因果56笔) | REVIEW (复盘案例23笔+75图)
   const [layersOpen, setLayersOpen] = useState(false);
   const [cardDock, setCardDock] = useState('right');
   const [viewMoved, setViewMoved] = useState(false); // 视野离开默认位置时显示「回到最新」
@@ -373,18 +375,21 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const activeAnalysis = analysisMap[symbol] || null;
   const activeTfObj = activeAnalysis?.tf?.[timeframe] || null;
 
-  // 4H / 1H / 15m 开单记录 = 新版优化 24 笔复盘归档 + 服务器存档实时单；存档不可用时退回「本机记录 + 浏览器扫描」
+  // 4H / 1H / 15m 开单记录 = 历史归档（BTC 默认严格因果 56 笔，可一键切「复盘案例 23 笔」看 75 张图）+ 服务器存档实时单
   const serverRecord = serverTrades[symbol];
   const tradeRecords = useMemo(() => {
     if (!activePayload?._deepLoaded || !activePayload.timeframes) return null;
     const useLocal = serverRecord === null;
+    const btcArchive = btcArchiveMode === 'REVIEW'
+      ? BTC_REVIEW_ARCHIVE_TRADES
+      : (CAUSAL_ARCHIVE_BY_SYMBOL.BTC || BTC_REVIEW_ARCHIVE_TRADES);
     return buildSymbolTradeRecords(
       activePayload.timeframes,
       symbol,
       useLocal ? liveTrades : (serverRecord?.trades || []),
-      { scan: useLocal, ...(symbol === 'BTC' ? { archiveTrades: BTC_REVIEW_ARCHIVE_TRADES } : {}) }
+      { scan: useLocal, ...(symbol === 'BTC' ? { archiveTrades: btcArchive } : {}) }
     );
-  }, [activePayload, symbol, liveTrades, serverRecord]);
+  }, [activePayload, symbol, liveTrades, serverRecord, btcArchiveMode]);
 
   useEffect(() => {
     const fresh = tradeRecords?.newLiveSignals;
@@ -1703,6 +1708,14 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             savedTitle={serverRecord?.error || (serverRecord ? '新单与止盈止损结果由服务器记录，换设备也一致' : '服务器存档暂不可用')}
             recordsOpen={showRecords}
             onToggleRecords={() => setShowRecords((v) => !v)}
+            archiveSwitch={symbol === 'BTC' ? {
+              value: btcArchiveMode,
+              onChange: (mode) => { setBtcArchiveMode(mode); setSelectedTradeId(null); },
+              options: [
+                { key: 'CAUSAL', label: `严格因果 ${CAUSAL_ARCHIVE_BY_SYMBOL.BTC?.length || 56}`, title: '2026-10-01 至 12-20 逐根 15m 盲扫（零后验，与其余 6 标的同口径）' },
+                { key: 'REVIEW', label: `复盘案例 ${BTC_REVIEW_ARCHIVE_TRADES.length}`, title: '精选 23 笔标准形态复盘案例（含 75 张 4H/1H/15m 复盘图）' },
+              ],
+            } : null}
           />
         )}
         {tradesOn && showRecords && tradeRecords && (

@@ -23,8 +23,8 @@ export function formatR(r) {
 const tradePnlU = (trade) => trade.realizedR * (trade.riskAcctPct >= 1 ? 10 : 5);
 const signed = (n) => `${n > 0 ? '+' : ''}${n.toFixed(1)}`;
 
-/** 图表下方一行：绩效、上一单 / 下一单、全部记录 */
-export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, recordsOpen, onToggleRecords }) {
+/** 图表下方一行：绩效、口径切换（BTC）、上一单 / 下一单、全部记录 */
+export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, recordsOpen, onToggleRecords, archiveSwitch }) {
   return (
     <div className="crypto-trade-bar">
       <div className="crypto-trade-stats">
@@ -39,6 +39,23 @@ export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, re
         {saved && <span className="crypto-trade-src" title={savedTitle}>{saved}</span>}
       </div>
       <div className="crypto-trade-nav">
+        {archiveSwitch && (
+          <div className="crypto-archive-switch" role="tablist" aria-label="BTC 历史归档口径">
+            {archiveSwitch.options.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                role="tab"
+                aria-selected={archiveSwitch.value === opt.key}
+                className={archiveSwitch.value === opt.key ? 'active' : ''}
+                onClick={() => archiveSwitch.onChange(opt.key)}
+                title={opt.title}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
         <button type="button" onClick={() => onStep(-1)} aria-label="上一单">‹</button>
         <span className="crypto-trade-cur">{selectedId || '选单'}</span>
         <button type="button" onClick={() => onStep(1)} aria-label="下一单">›</button>

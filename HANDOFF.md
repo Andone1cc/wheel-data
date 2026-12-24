@@ -11,12 +11,13 @@
       2. 逆势单收紧为必须 **「4H 超买/超卖 + 15m 极值区强背离」双满足**才自动开 `0.5%`；
       3. 顺势清晰 A 级 `1.0%`（`clarityHits ≥ 2`）、顺势普通 B 级 `0.5%`；
       4. 非 BTC 6 个标的自动接入 `CAUSAL_ARCHIVE_BY_SYMBOL`（截止时间 `CAUSAL_ARCHIVE_CUTOFF_TS = 1797782400`，与 BTC `2026-12-20 00:00 UTC+8` 对齐；其中极个别截止前开仓但仍持仓中的单如 XAU T58 自动按最新 K 线续算，已平单永久定格）。
-    - `src/cryptoCausalArchive.js`（新增）：用生产扫描器 `scanLiveForwardTrades` 逐根 15m 收盘生成 `ETH / SOL / HYPE / BNB / XAU / XAG` 2026-10-01 ~ 12-20 共 **331 笔**严格因果前向归档（零未来函数、零后验），挂到各币种 4H/1H/15m 图表（卡片显示 `· 因果前向` 标签与完整 `4H/1H/15m` 精简表、`A/B/C` 分批明细）。
-    - `api/data.js` & `src/CryptoKlinePanel.jsx` & `AGENTS.md`：Redis 存档键升版至 `wheel_crypto_trades_v3_<币>`（本地 `crypto_trades_v3_<币>.json`，前端缓存 `whl-crypto-live-trades-v3`，旧版 `v1` / `v2` 完整保留不覆盖）；底部策略卡同步更新为「固定 1.50R 平半推保本 / 固定 2.00R 全平」和「逆势(4H极值+15m背离)」。
+    - `src/cryptoCausalArchive.js`：用生产扫描器 `scanLiveForwardTrades` 逐根 15m 收盘生成全部 7 标的（`BTC / ETH / SOL / HYPE / BNB / XAU / XAG`）2026-10-01 ~ 12-20 共 **387 笔**严格因果前向归档（BTC 56 笔 + 其余 6 标的 331 笔，零未来函数、零后验），卡片带 `· 因果前向` 标签与完整 `4H/1H/15m` 精简表、`A/B/C` 分批明细。
+    - `src/CryptoKlinePanel.jsx` & `src/CryptoTradeCard.jsx` & `src/styles.css`：BTC 统计条右侧新增 **`严格因果 56 / 复盘案例 23`** 分段切换开关（默认看严格因果，7 标的口径完全统一；一键切「复盘案例 23」随时查看精选案例与 75 张三周期复盘图）；非 BTC 标的隐藏该开关。
+    - `api/data.js` & `AGENTS.md`：Redis 存档键升版至 `wheel_crypto_trades_v3_<币>`（本地 `crypto_trades_v3_<币>.json`，前端缓存 `whl-crypto-live-trades-v3`，旧版 `v1` / `v2` 完整保留不覆盖）；底部策略卡同步更新为「固定 1.50R 平半推保本 / 固定 2.00R 全平」和「逆势(4H极值+15m背离)」。
   - **7 标的 10–12 月严格因果全量表现（v3，10-01 ~ 12-24，397 笔已平，100% 零后验）**：
     - 合计 **`+55.23R / +412.7U`**（1,000U 基准；10,000U 基准 **`+4,127.0U`**），胜率 **`47.6%`**，7/7 标的 U 收益全部为正，单币最大回撤仅 `1.75%–3.54%`；
     - 分档：`A级 1.0%` 124 笔胜率 **`54.8%`**（`+27.50R`）、`B级 0.5%` 213 笔胜率 **`48.8%`**（`+34.52R`）、`逆势 0.5%` 60 笔（`-7.29R`）。
-  - **验证通过**：`npm run check`（原档 25 笔 + BTC 新版优化 23 笔 + 6 标的因果归档 331 笔全部固定 1.5R/2.0R 自洽 + 11 个合成实时信号无未来函数/无重绘 + 10 笔存档定格）、`npm run build`、浏览器实测 BTC/ETH/XAG 0 控制台报错且无 `undefined`。
+  - **验证通过**：`npm run check`（原档 25 笔 + BTC 复盘案例 23 笔 + 7 标的因果归档 387 笔全部固定 1.5R/2.0R 自洽 + 11 个合成实时信号无未来函数/无重绘 + 10 笔存档定格）、`npm run build`、浏览器实测 BTC 切换开关、T25 复盘图及 ETH/XAG 0 控制台报错。
 
 ## 未验证
 - 手机端手指左右滑动未实测。
