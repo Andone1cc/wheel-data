@@ -21,6 +21,7 @@ import {
   pricePrecision,
 } from './cryptoQuant.js';
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
+import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
@@ -372,7 +373,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const activeAnalysis = analysisMap[symbol] || null;
   const activeTfObj = activeAnalysis?.tf?.[timeframe] || null;
 
-  // 4H 开单记录 = 回测归档 + 服务器存档；存档不可用时退回「本机记录 + 浏览器扫描」
+  // 4H / 1H / 15m 开单记录 = 新版优化 24 笔复盘归档 + 服务器存档实时单；存档不可用时退回「本机记录 + 浏览器扫描」
   const serverRecord = serverTrades[symbol];
   const tradeRecords = useMemo(() => {
     if (!activePayload?._deepLoaded || !activePayload.timeframes) return null;
@@ -381,7 +382,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       activePayload.timeframes,
       symbol,
       useLocal ? liveTrades : (serverRecord?.trades || []),
-      { scan: useLocal }
+      { scan: useLocal, archiveTrades: BTC_REVIEW_ARCHIVE_TRADES }
     );
   }, [activePayload, symbol, liveTrades, serverRecord]);
 

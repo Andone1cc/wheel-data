@@ -1974,8 +1974,10 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
     };
   }
 
-  // 1) BTC 2026年10–12月已验证回测归档（统计始终算全部；图上只画得出已加载 K 线范围内的）
-  const archive = symbol === 'BTC' ? BTC_VERIFIED_ARCHIVE_TRADES : [];
+  // 1) BTC 2026年10–12月复盘归档（默认原归档；图表可传入新版优化归档；统计始终算全部）
+  const archive = symbol === 'BTC'
+    ? (Array.isArray(options.archiveTrades) ? options.archiveTrades : BTC_VERIFIED_ARCHIVE_TRADES)
+    : [];
 
   // 2) 已存档的实时信号：已平仓的原样保留，未平仓的按最新 K 线续算
   const persistedForSym = (Array.isArray(persistedLiveSignals) ? persistedLiveSignals : [])

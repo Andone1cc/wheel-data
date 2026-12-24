@@ -2568,6 +2568,204 @@ select{-webkit-appearance:none;appearance:none}
 .crypto-trade-jump { color: #2dd4bf; text-decoration: none; font-weight: 500; }
 .crypto-trade-jump:hover { text-decoration: underline; }
 [data-theme="light"] .crypto-trade-jump { color: #0f766e; }
+.crypto-trade-card.has-charts {
+  top: 26px;
+  width: 356px;
+  max-height: calc(100% - 44px);
+}
+.crypto-trade-charts {
+  margin-top: 6px;
+}
+.crypto-trade-chart-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+.crypto-trade-chart-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+.crypto-trade-chart-tabs button,
+.crypto-trade-zoom-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.crypto-trade-chart-tabs button[aria-selected="true"] {
+  border-color: rgba(45, 212, 191, .6);
+  background: rgba(45, 212, 191, .14);
+  color: #2dd4bf;
+}
+[data-theme="light"] .crypto-trade-chart-tabs button[aria-selected="true"] {
+  color: #0f766e;
+  border-color: #0f766e;
+}
+.crypto-trade-zoom-btn { color: var(--ink); }
+.crypto-trade-zoom-btn:hover { border-color: #2dd4bf; color: #2dd4bf; }
+.crypto-trade-thumb {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0b111d;
+  cursor: zoom-in;
+}
+.crypto-trade-thumb:hover { border-color: #2dd4bf; }
+.crypto-trade-thumb img {
+  display: block;
+  width: 100%;
+  max-height: 205px;
+  object-fit: contain;
+  margin: 0 auto;
+}
+.crypto-trade-compare {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.crypto-trade-compare table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.crypto-trade-compare th {
+  text-align: left;
+  color: var(--faint);
+  font-weight: 500;
+  padding: 2px 4px;
+}
+.crypto-trade-compare td {
+  padding: 3px 4px;
+  color: var(--dim);
+}
+.crypto-trade-compare tr.new td { color: var(--ink); font-weight: 600; }
+.crypto-trade-compare .num { text-align: right; font-family: 'IBM Plex Mono', monospace; }
+.crypto-trade-rev-sec { margin-top: 8px; }
+.crypto-trade-rev-sec h6 { margin: 0 0 3px; font-size: 11px; color: var(--ink); font-weight: 600; }
+.crypto-trade-rev-sec ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: 11px; }
+.crypto-trade-rev-sec li.fail { opacity: .62; }
+.crypto-trade-rev-sec li.pass { color: var(--ink); }
+
+.crypto-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(6, 10, 18, .86);
+  backdrop-filter: blur(4px);
+}
+.crypto-lightbox-inner {
+  width: min(1400px, 100%);
+  max-height: 94vh;
+  overflow: auto;
+  padding: 14px 16px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, .24);
+  background: #0d1524;
+  color: #e2e8f0;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+}
+.crypto-lightbox-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 12px;
+}
+.crypto-lightbox-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 14px;
+}
+.crypto-lightbox-title small { color: #94a3b8; font-size: 12px; }
+.crypto-lightbox-tabs {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.crypto-lightbox-tabs button {
+  padding: 4px 11px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, .25);
+  background: rgba(15, 23, 42, .8);
+  color: #cbd5e1;
+  font-size: 12px;
+  cursor: pointer;
+}
+.crypto-lightbox-tabs button[aria-selected="true"] {
+  border-color: #2dd4bf;
+  background: rgba(45, 212, 191, .16);
+  color: #2dd4bf;
+  font-weight: 600;
+}
+.crypto-lightbox-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, .25);
+  background: none;
+  color: #cbd5e1;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.crypto-lightbox-close:hover { border-color: #f87171; color: #f87171; }
+.crypto-lightbox-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.crypto-lightbox-grid figure {
+  margin: 0;
+  border: 1px solid rgba(148, 163, 184, .2);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0b111d;
+  cursor: zoom-in;
+}
+.crypto-lightbox-grid figure:hover { border-color: #2dd4bf; }
+.crypto-lightbox-grid figcaption {
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+  border-bottom: 1px solid rgba(148, 163, 184, .14);
+}
+.crypto-lightbox-grid img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+.crypto-lightbox-single {
+  display: flex;
+  justify-content: center;
+}
+.crypto-lightbox-single img {
+  display: block;
+  max-width: min(1080px, 100%);
+  max-height: calc(94vh - 82px);
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+}
+@media (max-width: 980px) {
+  .crypto-lightbox-grid { grid-template-columns: 1fr; }
+}
 .crypto-trade-buffs { list-style: none; margin: 4px 0 0; padding: 0; }
 .crypto-trade-buffs li { display: grid; grid-template-columns: 12px 62px 1fr; gap: 5px; font-size: 11.5px; }
 .crypto-trade-buffs i { font-style: normal; color: #2dd4bf; }
@@ -2597,6 +2795,7 @@ select{-webkit-appearance:none;appearance:none}
 @media (max-width: 760px) {
   .crypto-chart-legend .ohl { display: none; }
   .crypto-trade-card,
+  .crypto-trade-card.has-charts,
   .crypto-trade-card.dock-left,
   .crypto-trade-card.dock-right {
     position: static;

@@ -1,10 +1,12 @@
 // 开单记录自检：npm run check
 // 1) 归档 T01–T25 数值自洽；2) 实时扫描不看未来、不重绘。使用合成 K 线，不联网。
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF } from './src/cryptoBacktestArchive.js';
+import { BTC_REVIEW_ARCHIVE_TRADES as REVIEW_ARCHIVE } from './src/cryptoReviewArchive.js';
 import { buildSymbolTradeRecords, scanLiveForwardTrades } from './src/cryptoQuant.js';
 
-// ── 1. 归档 ──
+// ── 1. 归档（原单 T01–T25 + 新版优化 24 笔 + 4H/1H/15m 复盘图）──
 for (const t of ARCHIVE) {
   const dir = t.side === 'LONG' ? 1 : -1;
   const risk = Math.abs(t.entry - t.sl);
@@ -15,6 +17,19 @@ for (const t of ARCHIVE) {
   assert.equal(t.bar4hTime, Math.floor(t.ts / 14400) * 14400, `${t.id} bar4hTime`);
   assert.equal(t.buffs.filter((b) => b.hit).length, t.buffScore, `${t.id} buffScore`);
   assert.ok(t.rr1 >= 1.5 || t.rr2 >= 1.6, `${t.id} 空间不足：手册要求 T1 ≥ 1.5R 或 T2 ≥ 1.6R`);
+}
+for (const t of REVIEW_ARCHIVE) {
+  const dir = t.side === 'LONG' ? 1 : -1;
+  const risk = Math.abs(t.entry - t.sl);
+  const near = (a, b, what) => assert.ok(Math.abs(a - b) <= 0.03, `新版 ${t.id} ${what}: ${a} != ${b}`);
+  near(((t.t1 - t.entry) * dir) / risk, t.rr1, 'rr1');
+  near(((t.t2 - t.entry) * dir) / risk, t.rr2, 'rr2');
+  near({ WIN_T2: 0.5 * t.rr1 + 0.5 * t.rr2, WIN_T1_BE: 0.5 * t.rr1, LOSS_SL: -1 }[t.status], t.realizedR, 'realizedR');
+  assert.equal(t.bar4hTime, Math.floor(t.ts / 14400) * 14400, `新版 ${t.id} bar4hTime`);
+  for (const tf of ['4h', '1h', '15m']) {
+    const rel = t.charts?.[tf];
+    assert.ok(rel && fs.existsSync(`./public${rel}`), `新版 ${t.id} 缺少 ${tf} 复盘图: ${rel}`);
+  }
 }
 
 // ── 2. 合成行情（固定随机种子）──

@@ -1,16 +1,16 @@
 # 当前进度
 
-最后更新：2026-12-23 · Gemini
+最后更新：2026-12-24 · Gemini
 
 ## 刚完成
-- **1H / 15m 同步标注开单点 + 跨周期一键跳转**：
-  - `src/CryptoKlinePanel.jsx`：`4H` / `1H` / `15m` 三个周期均支持开单箭头、盈亏区间着色与悬浮详情卡（`图层` 菜单中均可开关 `开单记录`；15m 避让宽度缩为 2 根以保留附近 M/W 形态标注）。
-  - `src/CryptoTradeCard.jsx`：4H / 1H 详情卡在 15m 历史覆盖范围内新增「看 15m 入场 →」按钮，一键切到 15m 并居中定位到该单精确入场 K 线；1H / 15m 详情卡提供「← 回 4H」返回；在 15m/1H 展开「全部记录」点击更早的历史单（如 T08）时自动切回 4H 定位。
-- **实时扫描器改为逐根已收盘 15m 扫描 + 修复冷却时间前视偏差**：
-  - `src/cryptoQuant.js`：`scanLiveForwardTrades` 去掉每小时只在 `:45` 检查的限制，改为每根已收盘 15m 依次判断，新单入场时间精确到真正触发的那一根（已存档旧单如线上 Redis 里的 `N01` 保持原样不覆盖）；同时用二分/逆向扫描优化 `higherTfAsOf`。
-  - 修复 `swingBlockUntil` 使用向下取整的 4H `exitTime` 导致的冷却提前解封问题，改为按 `exitDt` 解析精确 15m 离场时间戳，保证逐根扫描与事后重扫完全一致。
-- **验证通过**：`npm run check`（归档 25 笔自洽 + 4 组 18 个实时信号无未来函数/无重绘 + 15 笔平仓存档稳定）、`npm run build`、桌面端浏览器实测（4H→15m 跳转、15m→4H 返回、1H 标注、15m 全部记录跳 T08，0 控制台报错）。
-- **已上线基础能力**：服务器 Redis 开单存档（`/api/crypto-trades` + 每日 4 次 Cron）、T01–T25 全量实盘 OKX 4H 对齐（25/25）、默认 4H 整洁布局与全部记录表。
+- **图表改标「新版」24 笔优化入场点 + 点击标记查看 4H / 1H / 15m 复盘图**（经用户确认：仅将 75 张 WebP 复盘图放进 `public/trade-charts/` 随 Vercel 上线，不提交原始回测目录、不改 `src/cryptoBacktestArchive.js`、不改实时扫描引擎和策略手册）：
+  - `src/cryptoReviewArchive.js`：从 Claude 逐单复盘 `review.html` 提取「新版」24 笔优化入场归档（T01–T25 中去掉不开的 T03/T13/T20，T08/T11 各拆为 ①② 两笔，20 胜 4 负 +57.62R），24/24 已核对全部落在真实 OKX 4H K 线内；原归档 `src/cryptoBacktestArchive.js` 原样保留不动。
+  - `public/trade-charts/`：提取 75 张高清 WebP 复盘图（T01–T25 各 4H / 1H / 15m，总计约 2.83 MB）；`server.js` 补齐 `.webp` MIME 类型。
+  - `src/CryptoTradeCard.jsx` & `src/styles.css`：点击图上开单标记后，详情卡内嵌 `4H / 1H / 15m` 复盘图切换与「三图大图」全屏灯箱（支持三图同屏、单图放大、`Esc`/方向键切换），同时展示「原单 vs 新版」对比表与可展开的五段复盘明细（4H/1H/15m/结论）。
+  - `src/cryptoQuant.js`：`buildSymbolTradeRecords` 新增可选 `options.archiveTrades`，图表传入新版 24 笔归档，实时扫描器和服务端 Redis 存档完全不受影响。
+  - `check-trades.mjs`：新增新版 24 笔数值自洽 + 75 张 WebP 复盘图文件存在性校验。
+- **之前已完成**：1H/15m 同步标注开单点 + 「看 15m 入场 →」/「← 回 4H」跨周期跳转、逐根 15m 扫描与 `swingBlockUntil` 修复、服务器 Redis 开单存档（`/api/crypto-trades` + 每日 4 次 Cron）。
+- **验证通过**：`npm run check`、`npm run build`、桌面端浏览器实测（新版 24 笔 + 实时单标注、卡片 4H/1H/15m 切图、三图同屏灯箱、单图放大、五段复盘展开，0 控制台报错）。
 
 ## 未验证
 - 手机端手指左右滑动未实测。

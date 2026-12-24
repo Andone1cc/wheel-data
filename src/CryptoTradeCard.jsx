@@ -1,7 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { formatCryptoPrice } from './cryptoQuant.js';
 
 export const TRADE_COLORS = { win: '#2dd4bf', loss: '#f87171', open: '#f5b731' };
+
+const CHART_TFS = [
+  { key: '4h', label: '4H' },
+  { key: '1h', label: '1H' },
+  { key: '15m', label: '15m' },
+];
 
 export function tradeTone(trade) {
   if (trade.status === 'OPEN' || trade.status === 'OPEN_T1') return 'open';
@@ -72,14 +79,81 @@ export function TradeRecordList({ trades, symbol, selectedId, onPick }) {
   );
 }
 
-/** 点击进场点后的详情卡：默认只看结论，Buff 明细与复盘折叠 */
+/** 全屏灯箱：支持三图同屏（4H / 1H / 15m）或单图放大 */
+function TradeChartLightbox({ trade, mode, onChangeMode, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        const order = ['all', '4h', '1h', '15m'];
+        const cur = order.indexOf(mode);
+        const step = e.key === 'ArrowRight' ? 1 : -1;
+        onChangeMode(order[(cur + step + order.length) % order.length]);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [mode, onChangeMode, onClose]);
+
+  const isShort = trade.side === 'SHORT';
+  const color = TRADE_COLORS[tradeTone(trade)];
+  const modal = (
+    <div className="crypto-lightbox" role="dialog" aria-modal="true" aria-label={`${trade.id} 4H/1H/15m 复盘图`} onClick={onClose}>
+      <div className="crypto-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+        <div className="crypto-lightbox-head">
+          <div className="crypto-lightbox-title">
+            <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '做空' : '做多'}</strong>
+            <span style={{ color }}>{trade.statusShort} {formatR(trade.realizedR)}</span>
+            <small>{trade.dt} (UTC+8)</small>
+          </div>
+          <div className="crypto-lightbox-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected={mode === 'all'} onClick={() => onChangeMode('all')}>三图同屏</button>
+            {CHART_TFS.map((tf) => (
+              <button key={tf.key} type="button" role="tab" aria-selected={mode === tf.key} onClick={() => onChangeMode(tf.key)}>
+                {tf.label}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="crypto-lightbox-close" onClick={onClose} aria-label="关闭大图">×</button>
+        </div>
+
+        {mode === 'all' ? (
+          <div className="crypto-lightbox-grid">
+            {CHART_TFS.map((tf) => (
+              <figure key={tf.key} onClick={() => onChangeMode(tf.key)} title={`点击放大 ${tf.label}`}>
+                <figcaption>{tf.label}</figcaption>
+                <img src={trade.charts[tf.key]} alt={`${trade.id} ${tf.label} 复盘图`} />
+              </figure>
+            ))}
+          </div>
+        ) : (
+          <div className="crypto-lightbox-single">
+            <img src={trade.charts[mode]} alt={`${trade.id} ${mode.toUpperCase()} 复盘图`} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+  return typeof document !== 'undefined' ? createPortal(modal, document.body) : null;
+}
+
+/** 点击进场点后的详情卡：内嵌 4H/1H/15m 复盘图 + 原单/新版对比 + 复盘与 Buff 明细 */
 export default function CryptoTradeCard({ trade, symbol, dock = 'right', timeframe = '4h', canInspect15m = false, onJumpTimeframe, onClose }) {
   const [expanded, setExpanded] = useState(false);
+  const [imgTf, setImgTf] = useState(timeframe === '1h' || timeframe === '15m' ? timeframe : '4h');
+  const [lightboxMode, setLightboxMode] = useState(null); // null | 'all' | '4h' | '1h' | '15m'
+
+  useEffect(() => {
+    setImgTf(timeframe === '1h' || timeframe === '15m' ? timeframe : '4h');
+    setLightboxMode(null);
+  }, [trade?.id, timeframe]);
+
   if (!trade) return null;
   const isShort = trade.side === 'SHORT';
   const color = TRADE_COLORS[tradeTone(trade)];
   const px = (v) => formatCryptoPrice(v, symbol);
   const pnlU = tradePnlU(trade);
+  const hasCharts = Boolean(trade.charts?.['4h'] && trade.charts?.['1h'] && trade.charts?.['15m']);
   const signals = (trade.signals || []).filter((x) => !x.includes(trade.regime));
   const levels = [
     { k: '进场', v: trade.entry, note: trade.sizingTag },
@@ -89,24 +163,59 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
   ];
 
   return (
-    <aside className={`crypto-trade-card dock-${dock}`} aria-label={`开单详情 ${trade.id}`}>
+    <aside className={`crypto-trade-card dock-${dock}${hasCharts ? ' has-charts' : ''}`} aria-label={`开单详情 ${trade.id}`}>
       <header>
         <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '做空' : '做多'}</strong>
         <span style={{ color }}>{trade.statusShort} {formatR(trade.realizedR)} ({signed(pnlU)}U)</span>
         <button type="button" onClick={onClose} aria-label="关闭详情">×</button>
       </header>
-      <div className="crypto-trade-meta">{trade.dt} · {trade.regime}</div>
+      <div className="crypto-trade-meta">
+        {trade.dt} · {trade.regime}{trade.source === 'REVIEW' ? ' · 新版优化' : ''}
+      </div>
+
+      {hasCharts && (
+        <div className="crypto-trade-charts">
+          <div className="crypto-trade-chart-bar">
+            <div className="crypto-trade-chart-tabs" role="tablist" aria-label="三周期复盘图">
+              {CHART_TFS.map((tf) => (
+                <button
+                  key={tf.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={imgTf === tf.key}
+                  onClick={() => setImgTf(tf.key)}
+                >
+                  {tf.label}
+                </button>
+              ))}
+            </div>
+            <button type="button" className="crypto-trade-zoom-btn" onClick={() => setLightboxMode('all')}>
+              三图大图
+            </button>
+          </div>
+          <button
+            type="button"
+            className="crypto-trade-thumb"
+            onClick={() => setLightboxMode(imgTf)}
+            title="点击放大复盘图"
+          >
+            <img src={trade.charts[imgTf]} alt={`${trade.id} ${imgTf.toUpperCase()} 复盘图`} loading="eager" />
+          </button>
+        </div>
+      )}
 
       <dl className="crypto-trade-why">
         <div><dt>位置</dt><dd className="lv">{trade.keyLevelLabel}</dd></div>
         <div><dt>信号</dt><dd>{signals.join(' · ') || '—'}</dd></div>
-        <div>
-          <dt>Buff</dt>
-          <dd>
-            <b>{trade.buffScore}/{trade.buffTotal}</b>
-            {trade.buffScore < trade.buffTotal && ` 缺 ${trade.buffs.filter((b) => !b.hit).map((b) => `${b.tf} ${b.name}`).join('、')}`}
-          </dd>
-        </div>
+        {!trade.origPlan && (
+          <div>
+            <dt>Buff</dt>
+            <dd>
+              <b>{trade.buffScore}/{trade.buffTotal}</b>
+              {trade.buffScore < trade.buffTotal && ` 缺 ${trade.buffs.filter((b) => !b.hit).map((b) => `${b.tf} ${b.name}`).join('、')}`}
+            </dd>
+          </div>
+        )}
       </dl>
 
       <div className="crypto-trade-levels">
@@ -119,9 +228,37 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
         ))}
       </div>
 
+      {trade.origPlan && (
+        <div className="crypto-trade-compare">
+          <table>
+            <thead>
+              <tr><th>口径</th><th>时间</th><th className="num">进场</th><th className="num">止损</th><th className="num">结果</th></tr>
+            </thead>
+            <tbody>
+              <tr className="orig">
+                <td>原单</td>
+                <td>{trade.origPlan.dt.slice(5)}</td>
+                <td className="num">{px(trade.origPlan.entry)}</td>
+                <td className="num">{px(trade.origPlan.sl)}</td>
+                <td className="num" style={{ color: trade.origPlan.realizedR > 0 ? '#2dd4bf' : '#f87171' }}>
+                  {formatR(trade.origPlan.realizedR)}
+                </td>
+              </tr>
+              <tr className="new">
+                <td>新版</td>
+                <td>{trade.dt.slice(5)}</td>
+                <td className="num">{px(trade.entry)}</td>
+                <td className="num">{px(trade.sl)}</td>
+                <td className="num" style={{ color }}>{formatR(trade.realizedR)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <div className="crypto-trade-actions">
         <button type="button" className="crypto-trade-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-          {expanded ? '收起' : 'Buff 明细与复盘'}
+          {expanded ? '收起' : (trade.review ? '五段复盘与明细' : 'Buff 明细与复盘')}
         </button>
         {onJumpTimeframe && timeframe !== '15m' && canInspect15m && (
           <button type="button" className="crypto-trade-jump" onClick={() => onJumpTimeframe('15m')}>
@@ -134,20 +271,57 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
           </button>
         )}
       </div>
+
       {expanded && (
-        <>
-          <ul className="crypto-trade-buffs">
-            {trade.buffs.map((b) => (
-              <li key={`${b.tf}-${b.name}`} className={b.hit ? 'hit' : 'miss'}>
-                <i>{b.hit ? '✓' : '–'}</i>
-                <b>{b.tf} {b.name}</b>
-                <span>{b.detail}</span>
-              </li>
-            ))}
-          </ul>
-          <p className="crypto-trade-note">{trade.note}</p>
+        <div className="crypto-trade-expanded">
+          {trade.review ? (
+            <div className="crypto-trade-review">
+              {trade.review.tf4hSummary && <p className="crypto-trade-note">{trade.review.tf4hSummary}</p>}
+              {[
+                ['4H 主窗口', trade.review.tf4h],
+                ['1H 参考窗', trade.review.tf1h],
+                ['15m 进场窗', trade.review.tf15m],
+              ].map(([secTitle, items]) => items?.length > 0 && (
+                <div key={secTitle} className="crypto-trade-rev-sec">
+                  <h6>{secTitle}</h6>
+                  <ul>
+                    {items.map((it, idx) => (
+                      <li key={`${secTitle}-${idx}`} className={it.status || ''}>
+                        {it.text}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+              {trade.review.conclusion && (
+                <p className="crypto-trade-note"><b>结论：</b>{trade.review.conclusion}</p>
+              )}
+            </div>
+          ) : (
+            <>
+              <ul className="crypto-trade-buffs">
+                {trade.buffs.map((b) => (
+                  <li key={`${b.tf}-${b.name}`} className={b.hit ? 'hit' : 'miss'}>
+                    <i>{b.hit ? '✓' : '–'}</i>
+                    <b>{b.tf} {b.name}</b>
+                    <span>{b.detail}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="crypto-trade-note">{trade.note}</p>
+            </>
+          )}
           {trade.exitDt && <p className="crypto-trade-note">离场 {trade.exitDt} @ {px(trade.exitPrice)}</p>}
-        </>
+        </div>
+      )}
+
+      {hasCharts && lightboxMode && (
+        <TradeChartLightbox
+          trade={trade}
+          mode={lightboxMode}
+          onChangeMode={setLightboxMode}
+          onClose={() => setLightboxMode(null)}
+        />
       )}
     </aside>
   );
