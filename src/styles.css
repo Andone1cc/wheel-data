@@ -2382,6 +2382,25 @@ select{-webkit-appearance:none;appearance:none}
 .crypto-tf-seg button:hover { color: var(--ink); }
 .crypto-tf-seg button[aria-selected="true"] { background: rgba(245, 183, 49, .16); color: #f5b731; }
 [data-theme="light"] .crypto-tf-seg button[aria-selected="true"] { color: #b45309; }
+.crypto-chart-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.crypto-chart-refresh:hover:not(:disabled) { color: var(--ink); border-color: var(--dim); }
+.crypto-chart-refresh:disabled { opacity: .55; cursor: not-allowed; }
+.crypto-chart-refresh .crypto-refresh-icon { display: inline-block; font-size: 13px; line-height: 1; }
+.crypto-chart-refresh.is-loading .crypto-refresh-icon { animation: crypto-spin .85s linear infinite; }
+@keyframes crypto-spin { to { transform: rotate(360deg); } }
 .crypto-layers { position: relative; }
 .crypto-layers > button {
   height: 30px;

@@ -225,8 +225,14 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     setError('');
     setLoadingSym(clean);
     try {
-      const payload = await fetchCryptoKlines(clean, ['4h', '1h', '15m', '5m'], refresh, 800);
+      const [payload, serverData] = await Promise.all([
+        fetchCryptoKlines(clean, ['4h', '1h', '15m', '5m'], refresh, 800),
+        refresh ? fetchServerTrades(clean) : Promise.resolve(undefined),
+      ]);
       setDataMap((prev) => ({ ...prev, [clean]: { ...payload, _deepLoaded: true } }));
+      if (refresh && serverData) {
+        setServerTrades((prev) => ({ ...prev, [clean]: serverData }));
+      }
     } catch (e) {
       setError(`${clean} K 线加载失败：${e.message}`);
     } finally {
@@ -1638,6 +1644,17 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
 
           <div className="crypto-chart-tools">
+            <button
+              type="button"
+              className={`crypto-chart-refresh${loadingSym === symbol ? ' is-loading' : ''}`}
+              onClick={() => loadSymbol(symbol, true)}
+              disabled={Boolean(loadingSym)}
+              title={`强制刷新 ${symbol} 实时 K 线与开单存档`}
+              aria-label={`刷新 ${symbol} 图表`}
+            >
+              <span className="crypto-refresh-icon" aria-hidden="true">↻</span>
+              <span>{loadingSym === symbol ? '刷新中' : '刷新'}</span>
+            </button>
             <div className="crypto-layers" ref={layersRef}>
               <button type="button" aria-expanded={layersOpen} onClick={() => setLayersOpen((v) => !v)}>图层</button>
               {layersOpen && (
