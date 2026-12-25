@@ -3,6 +3,10 @@
 最后更新：2026-12-25 · Gemini
 
 ## 刚完成
+- **修复美股股票「Wheel 净成本」计算（纳入全部买回/Roll 期权费用与历史卖股盈亏）**：
+  - **原因**：原 `calcStockWheelCost` 仅扣除当前持仓对应的接货 Put 权利金与接货后卖 Call，遗漏了非接货已平仓 Put（如主动买回/Roll 平仓费用、到期归零收益）及历史卖出股票的已实现盈亏，且 `StockRow` 传入的是过滤掉股票卖出的 `usOptionClosed`，导致如 `SOXL` 显示 `$60.06/股` 而真实综合回本价应为 `$79.48/股`。
+  - **改动**：`src/App.jsx` 更新 `calcStockWheelCost`、`StockRow`、`StocksTableHeader`、`StocksSummary`，改由完整 `closed` 汇总该标的**全部已平仓期权净盈亏（含买回/Roll）+ 全部历史卖股盈亏**折算真实回本价（保留无对应接货 Put 记录的手工仓位兜底，现金成本与浮盈口径不变以避免重复计算），同步修正期权策略推荐页的 Covered Call 防卖飞校准，并在股票持仓顶部增加「Wheel 综合净成本」汇总。
+  - 验证通过：`npm run check`、`npm run build`，已用线上 7 只持仓美股全量对账。
 - **虚拟币主图工具栏新增「↻ 刷新」按钮并同步刷新服务器开单存档**：
   - `src/CryptoKlinePanel.jsx` & `src/styles.css`：在主图工具栏 `.crypto-chart-tools`（「图层」按钮左侧）新增与「图层」同风格（30px 高、加载旋转动画）的「↻ 刷新」按钮，点击强制拉取当前币种 4H/1H/15m/5m 最新 K 线（`refresh=1`），并在 `loadSymbol(..., true)` 中并发调用 `/api/crypto-trades` 同步更新服务器开单存档与时间戳（顶部「↻ 刷新 <币种>」按钮亦同步受益）。
   - 验证通过：`npm run check`、`npm run build`。

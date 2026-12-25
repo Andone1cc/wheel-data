@@ -5064,26 +5064,45 @@ function ClosedRow({c,commPerSide,onDelete,onUpdateExpiryReview,positions=[],clo
 /* ══ 股票仓位组件 ══════════════════════════════════════ */
 const STOCK_TABLE_GRID='3px 124px 118px 108px 176px 1fr 118px 124px 96px';
 
-function calcStockWheelCost(stock,closedOptions=[],openPositions=[],commPerSide=DEFAULT_COMM){
+function calcStockWheelCost(stock,closedRecords=[],openPositions=[],commPerSide=DEFAULT_COMM){
   const shares=Math.max(0,num(stock?.shares));
   const ticker=String(stock?.ticker||'').trim().toUpperCase();
   const cashCost=usStockCashCost(stock);
-  const putNetCost=finitePrice(stock?.netCostPerShare)??cashCost;
-  const putDiscountPerShare=Math.max(0,cashCost-putNetCost);
-  const acqDate=String(stock?.acquireDate||'').slice(0,10);
+  const storedNetCost=finitePrice(stock?.netCostPerShare);
+  const records=(Array.isArray(closedRecords)?closedRecords:[]).filter(
+    c=>c&&String(c.ticker||'').trim().toUpperCase()===ticker
+  );
 
-  // 本轮持股周期内（接货/买入日及之后）所有非行权交割的已平仓卖 Call 净盈亏
-  const realizedCalls=(Array.isArray(closedOptions)?closedOptions:[]).filter(c=>{
-    if(!c||c.assetType==='stock'||c.type!=='C'||c.closeType==='assigned')return false;
-    if(String(c.ticker||'').trim().toUpperCase()!==ticker)return false;
-    if(!acqDate)return true;
-    const openDate=String(c.openDate||'').slice(0,10);
-    const closeDate=String(c.closeDate||'').slice(0,10);
-    return (openDate&&openDate>=acqDate)||(closeDate&&closeDate>=acqDate);
-  });
-  const realizedCcPnl=realizedCalls.reduce((sum,c)=>sum+calcClosed(c,commPerSide).profit,0);
-  const realizedCcPerShare=shares>0?realizedCcPnl/shares:0;
-  const wheelNetCost=shares>0?putNetCost-realizedCcPerShare:putNetCost;
+  // 1) 该标的「全部已平仓期权」净盈亏：包含接货 Put、到期归零、主动买回/Roll 费用及全部已平仓 Call
+  const closedOptions=records.filter(c=>c.assetType!=='stock');
+  const assignedPuts=closedOptions.filter(c=>c.type==='P'&&c.closeType==='assigned');
+  const buybackOptions=closedOptions.filter(c=>c.closeType==='manual'||c.closeType==='roll');
+  const closedPuts=closedOptions.filter(c=>c.type==='P');
+  const closedCalls=closedOptions.filter(c=>c.type==='C');
+
+  const assignedPutPnl=assignedPuts.reduce((sum,c)=>sum+calcClosed(c,commPerSide).profit,0);
+  const buybackOptPnl=buybackOptions.reduce((sum,c)=>sum+calcClosed(c,commPerSide).profit,0);
+  const realizedPutPnlFromRecords=closedPuts.reduce((sum,c)=>sum+calcClosed(c,commPerSide).profit,0);
+  const realizedCallPnl=closedCalls.reduce((sum,c)=>sum+calcClosed(c,commPerSide).profit,0);
+
+  // 兜底：若为手工录入的接货仓位（closed 中无对应接货 Put 记录，但保留了 netCostPerShare），保留其 Put 摊薄
+  const fallbackPutPnl=assignedPuts.length===0&&storedNetCost!=null&&storedNetCost<cashCost
+    ?(cashCost-storedNetCost)*shares
+    :0;
+  const realizedPutPnl=realizedPutPnlFromRecords+fallbackPutPnl;
+  const realizedOptionPnl=realizedPutPnl+realizedCallPnl;
+
+  // 2) 该标的「全部已平仓股票」已实现盈亏（按现金成本核算，与接货 Put 权利金不重复）
+  const closedStocks=records.filter(c=>c.assetType==='stock');
+  const realizedStockPnl=closedStocks.reduce((sum,c)=>sum+calcUsStockClosed(c).profit,0);
+  const realizedStockShares=closedStocks.reduce((sum,c)=>sum+Math.max(1,num(c.closeShares??c.shares,1)),0);
+
+  // 3) Wheel 综合净成本（真实回本价）：现金成本 − (全部已平仓期权净盈亏 + 历史卖股盈亏) / 当前持股数
+  const totalRealizedPnl=realizedOptionPnl+realizedStockPnl;
+  const realizedOptionPerShare=shares>0?realizedOptionPnl/shares:0;
+  const realizedStockPerShare=shares>0?realizedStockPnl/shares:0;
+  const totalDiscountPerShare=shares>0?totalRealizedPnl/shares:0;
+  const wheelNetCost=shares>0?cashCost-totalDiscountPerShare:cashCost;
 
   // 当前在途卖 Call（未平仓/未到期，仅作到期归零参考，不提前计入正式净成本）
   const openCalls=(Array.isArray(openPositions)?openPositions:[]).filter(p=>
@@ -5096,20 +5115,30 @@ function calcStockWheelCost(stock,closedOptions=[],openPositions=[],commPerSide=
   const openCcPerShare=shares>0?openCcNetPrem/shares:0;
   const projectedWithOpenCc=shares>0?wheelNetCost-openCcPerShare:wheelNetCost;
 
-  const totalDiscountPerShare=cashCost-wheelNetCost;
   return{
     cashCost,
-    putNetCost,
-    putDiscountPerShare,
-    realizedCcCount:realizedCalls.length,
-    realizedCcPnl,
-    realizedCcPerShare,
+    assignedPutCount:assignedPuts.length,
+    assignedPutPnl,
+    buybackOptCount:buybackOptions.length,
+    buybackOptPnl,
+    realizedPutCount:closedPuts.length,
+    realizedPutPnl,
+    realizedCallCount:closedCalls.length,
+    realizedCallPnl,
+    realizedOptionCount:closedOptions.length,
+    realizedOptionPnl,
+    realizedOptionPerShare,
+    realizedStockCount:closedStocks.length,
+    realizedStockShares,
+    realizedStockPnl,
+    realizedStockPerShare,
+    totalRealizedPnl,
     wheelNetCost,
     openCcCount:openCalls.length,
     openCcNetPrem,
     projectedWithOpenCc,
     totalDiscountPerShare,
-    hasAdjustment:Math.abs(totalDiscountPerShare)>0.005||openCalls.length>0,
+    hasAdjustment:Math.abs(totalDiscountPerShare)>0.005||openCalls.length>0||closedOptions.length>0||closedStocks.length>0,
   };
 }
 
@@ -5125,15 +5154,29 @@ function StockRow({s,closedOptions,openPositions,commPerSide,onUpdatePrice,onClo
   const unrealizedPct=unrealized!=null?(unrealized/costBasis)*100:null;
   const wheel=calcStockWheelCost(s,closedOptions,openPositions,commPerSide);
   const aboveWheel=currentPrice!=null&&wheel.wheelNetCost!=null&&currentPrice>=wheel.wheelNetCost;
+  const costRaised=wheel.wheelNetCost>wheel.cashCost+0.005;
+  const fmtCostPx=(v)=>v<0?`-$${fmt(Math.abs(v))}`:`$${fmt(v)}`;
   const wheelParts=[];
-  if(wheel.putDiscountPerShare>0.005)wheelParts.push(`Put -$${fmt(wheel.putDiscountPerShare)}`);
-  if(wheel.realizedCcCount>0)wheelParts.push(`${wheel.realizedCcCount}笔CC ${wheel.realizedCcPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.realizedCcPerShare))}`);
+  if(wheel.realizedOptionCount>0||Math.abs(wheel.realizedOptionPerShare)>0.005){
+    wheelParts.push(`期权 ${wheel.realizedOptionPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.realizedOptionPerShare))}`);
+  }
+  if(wheel.realizedStockCount>0){
+    wheelParts.push(`卖股 ${wheel.realizedStockPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.realizedStockPerShare))}`);
+  }
   const wheelTooltip=[
-    `现金成本：$${fmt(wheel.cashCost)}/股`,
-    wheel.putDiscountPerShare>0.005?`接货 Put 摊薄：-$${fmt(wheel.putDiscountPerShare)}/股`:null,
-    wheel.realizedCcCount>0?`已落袋 Covered Call（${wheel.realizedCcCount} 笔）：${fmtM(wheel.realizedCcPnl)}（${wheel.realizedCcPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.realizedCcPerShare))}/股）`:'已落袋 Covered Call：0 笔',
-    `Wheel 净成本（已落袋口径）：$${fmt(wheel.wheelNetCost)}/股`,
-    wheel.openCcCount>0?`在途卖 Call（${wheel.openCcCount} 笔，净权利金 $${fmt(wheel.openCcNetPrem)}）：若全部归零预计 $${fmt(wheel.projectedWithOpenCc)}/股`:null,
+    `现金成本：$${fmt(wheel.cashCost)}/股（${fmt(shares,0)} 股，共 $${fmt(costBasis,2)}）`,
+    wheel.realizedOptionCount>0||Math.abs(wheel.realizedOptionPnl)>0.005
+      ?`已平仓期权（${wheel.realizedOptionCount} 笔）：${fmtM(wheel.realizedOptionPnl)}（${wheel.realizedOptionPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.realizedOptionPerShare))}/股）`
+      :'已平仓期权：0 笔',
+    wheel.buybackOptCount>0
+      ?`  · 其中主动买回/Roll（${wheel.buybackOptCount} 笔）：${fmtM(wheel.buybackOptPnl)}`
+      :null,
+    wheel.realizedStockCount>0
+      ?`历史卖股盈亏（${wheel.realizedStockCount} 笔，${fmt(wheel.realizedStockShares,0)} 股）：${fmtM(wheel.realizedStockPnl)}（${wheel.realizedStockPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.realizedStockPerShare))}/股）`
+      :null,
+    `累计已实现净盈亏：${fmtM(wheel.totalRealizedPnl)}（${wheel.totalRealizedPnl>=0?'-':'+'}$${fmt(Math.abs(wheel.totalDiscountPerShare))}/股）`,
+    `Wheel 综合净成本（回本价）：${fmtCostPx(wheel.wheelNetCost)}/股`,
+    wheel.openCcCount>0?`在途卖 Call（${wheel.openCcCount} 笔，净权利金 $${fmt(wheel.openCcNetPrem)}）：若全部归零预计 ${fmtCostPx(wheel.projectedWithOpenCc)}/股`:null,
   ].filter(Boolean).join('\n');
   return(
     <div className="row-click" style={{borderBottom:'1px solid '+V('line'),overflow:'hidden'}}>
@@ -5153,15 +5196,15 @@ function StockRow({s,closedOptions,openPositions,commPerSide,onUpdatePrice,onClo
           <span style={{fontFamily:'IBM Plex Mono,monospace',fontSize:14,color:ACC.amber,fontWeight:600}}>{'$'+fmt(costBasis,0)}</span>
         </div>
         <div title={wheelTooltip} style={{padding:'0 8px 0 4px',display:'flex',flexDirection:'column',gap:2,cursor:'help'}}>
-          <span style={{fontFamily:'IBM Plex Mono,monospace',fontSize:14,fontWeight:700,color:wheel.hasAdjustment?(aboveWheel?ACC.profit:ACC.amber):V('dim')}}>
-            {'$'+fmt(wheel.wheelNetCost)}<span style={{fontSize:10,fontWeight:500,opacity:.7}}>/股</span>
+          <span style={{fontFamily:'IBM Plex Mono,monospace',fontSize:14,fontWeight:700,color:wheel.hasAdjustment?(aboveWheel?ACC.profit:(costRaised?ACC.loss:ACC.amber)):V('dim')}}>
+            {fmtCostPx(wheel.wheelNetCost)}<span style={{fontSize:10,fontWeight:500,opacity:.7}}>/股</span>
           </span>
           <span style={{fontFamily:'IBM Plex Mono,monospace',fontSize:9.5,color:V('faint'),whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>
-            {wheelParts.length?wheelParts.join(' · '):'暂无期权摊薄'}
+            {wheelParts.length?wheelParts.join(' · '):'暂无期权/卖股摊薄'}
           </span>
           {wheel.openCcCount>0&&(
             <span style={{fontFamily:'IBM Plex Mono,monospace',fontSize:9.5,color:ACC.teal}}>
-              {`含在途 ${wheel.openCcCount}笔CC → $${fmt(wheel.projectedWithOpenCc)}`}
+              {`含在途 ${wheel.openCcCount}笔CC → ${fmtCostPx(wheel.projectedWithOpenCc)}`}
             </span>
           )}
         </div>
@@ -5207,30 +5250,45 @@ function StocksTableHeader(){
   const H=({t,right,title})=><div title={title} style={{fontSize:10,color:V('faint'),letterSpacing:'.12em',textTransform:'uppercase',fontFamily:'IBM Plex Mono,monospace',textAlign:right?'right':'left',padding:'0 4px'}}>{t}</div>;
   return(
     <div className="stock-table-header" style={{display:'grid',gridTemplateColumns:STOCK_TABLE_GRID,alignItems:'center',padding:'0 0 8px 0',marginBottom:4}}>
-      <div/><H t="标的"/><H t="持仓"/><H t="成本基础"/><H t="Wheel 净成本" title="现金成本扣除接货 Put 及本轮已落袋 Covered Call 净盈亏；在途卖 Call 单独展示参考"/><H t="现价"/><H t="当前市值" right/><H t="浮动盈亏" right/><div/>
+      <div/><H t="标的"/><H t="持仓"/><H t="成本基础"/><H t="Wheel 净成本" title="按现金成本扣除该标的累计已实现总盈亏（全部已平仓期权含买回/Roll 费用 + 历史卖股盈亏）折算的真实回本价；在途卖 Call 单独展示参考"/><H t="现价"/><H t="当前市值" right/><H t="浮动盈亏" right/><div/>
     </div>
   );
 }
 
-function StocksSummary({stocks}){
+function StocksSummary({stocks,closedRecords=[],openPositions=[],commPerSide=DEFAULT_COMM}){
   const grouped=aggregateUsStocks(stocks);
   if(!grouped.length)return null;
-  const priced=grouped.map(st=>({
-    shares:num(st.shares),
-    costPerShare:usStockCashCost(st),
-    currentPrice:finitePrice(st.currentPrice),
-  }));
+  const priced=grouped.map(st=>{
+    const shares=num(st.shares);
+    const wheel=calcStockWheelCost(st,closedRecords,openPositions,commPerSide);
+    return{
+      shares,
+      costPerShare:usStockCashCost(st),
+      currentPrice:finitePrice(st.currentPrice),
+      wheelCost:wheel.wheelNetCost*shares,
+      realizedPnl:wheel.totalRealizedPnl,
+    };
+  });
   const totalCost=priced.reduce((s,st)=>s+st.costPerShare*st.shares,0);
+  const totalWheelCost=priced.reduce((s,st)=>s+st.wheelCost,0);
+  const totalWheelRealized=priced.reduce((s,st)=>s+st.realizedPnl,0);
+  const hasWheelDiff=Math.abs(totalWheelRealized)>0.5;
   const pricedStocks=priced.filter(st=>st.currentPrice!=null);
   const totalValue=pricedStocks.reduce((s,st)=>s+st.currentPrice*st.shares,0);
   const totalUnreal=pricedStocks.length?totalValue-pricedStocks.reduce((s,st)=>s+st.costPerShare*st.shares,0):null;
   return(
     <div className="glass-card anim-in" style={{padding:'16px 20px',marginBottom:16}}>
-      <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(120px,1fr))',gap:20,alignItems:'start'}}>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(130px,1fr))',gap:20,alignItems:'start'}}>
         <div style={{display:'flex',flexDirection:'column',gap:4}}>
           <span className="section-label">总成本基础</span>
           <span style={{fontSize:26,fontWeight:700,color:ACC.amber,fontFamily:'IBM Plex Mono,monospace',lineHeight:1}}>${fmt(totalCost,0)}</span>
+          <span style={{fontSize:10,color:V('faint'),fontFamily:'IBM Plex Mono,monospace'}}>当前持股现金成本</span>
         </div>
+        {hasWheelDiff&&<div style={{display:'flex',flexDirection:'column',gap:4}} title="当前持仓现金成本扣除对应标的累计已实现期权（含买回/Roll）与历史卖股盈亏后的真实综合投入">
+          <span className="section-label">Wheel 综合净成本</span>
+          <span style={{fontSize:26,fontWeight:700,color:totalWheelCost>totalCost?ACC.loss:ACC.teal,fontFamily:'IBM Plex Mono,monospace',lineHeight:1}}>{totalWheelCost<0?`-$${fmt(Math.abs(totalWheelCost),0)}`:`$${fmt(totalWheelCost,0)}`}</span>
+          <span style={{fontSize:10,color:totalWheelRealized>=0?ACC.profit:ACC.loss,fontFamily:'IBM Plex Mono,monospace'}}>{`含期权/卖股 ${fmtM(totalWheelRealized)}`}</span>
+        </div>}
         {totalValue>0&&<div style={{display:'flex',flexDirection:'column',gap:4}}>
           <span className="section-label">当前总市值</span>
           <span style={{fontSize:26,fontWeight:700,color:V('ink'),fontFamily:'IBM Plex Mono,monospace',lineHeight:1}}>${fmt(totalValue,0)}</span>
@@ -7912,7 +7970,7 @@ function App(){
               {showStockForm&&<AddStockForm
                 onAdd={s=>{mutateStocks([...stocks,s]);setShowStockForm(false);showToast(`已添加 ${s.ticker} ${s.shares}股`);}}
                 onCancel={()=>setShowStockForm(false)}/>}
-              <StocksSummary stocks={stocks}/>
+              <StocksSummary stocks={stocks} closedRecords={closed} openPositions={positions} commPerSide={commPerSide}/>
               {groupedStocks.length===0&&!showStockForm?(
                 <div style={{textAlign:'center',padding:'60px 20px',color:V('faint'),border:`1.5px dashed ${V('line')}`,borderRadius:16}}>
                   <div style={{fontSize:38,marginBottom:12,opacity:.3}}>📊</div>
@@ -7922,7 +7980,7 @@ function App(){
               ):(groupedStocks.length>0&&<>
                 <StocksTableHeader/>
                 {groupedStocks.map(s=><StockRow key={s.id} s={s}
-                  closedOptions={usOptionClosed}
+                  closedOptions={closed}
                   openPositions={positions}
                   commPerSide={commPerSide}
                   onUpdatePrice={(_,price)=>mutateStocks(updateStockLots(stocks,s,{currentPrice:price}))}
