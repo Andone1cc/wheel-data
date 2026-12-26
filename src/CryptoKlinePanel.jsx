@@ -26,7 +26,7 @@ import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
-const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v3';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v4';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
 const SERVER_TRADES_POLL_MS = 5 * 60000;
@@ -886,92 +886,58 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       contextLinesRef.current.push({ line: candleSeries.createPriceLine(options), label: options.axisLabelVisible });
     };
 
-    // 3) 关键位置叠加：当前周期前高/前低射线 + 跨周期 4H 关键支撑/压力/EMA200 水平标线
-    if (showKeyLevels && pivotWindow.length >= 10) {
-      const winStartTime = pivotWindow[0].time;
-      const winHighSwings = (activeTfObj.swings?.highs || []).filter((h) => h.time >= winStartTime);
-      const winLowSwings = (activeTfObj.swings?.lows || []).filter((l) => l.time >= winStartTime);
-
-      let pivotHigh = winHighSwings.length
-        ? winHighSwings.reduce((best, cur) => (cur.price > best.price ? cur : best), winHighSwings[0])
-        : null;
-      if (!pivotHigh) {
-        const bar = pivotWindow.reduce((best, cur) => (cur.high > best.high ? cur : best), pivotWindow[0]);
-        pivotHigh = { time: bar.time, price: bar.high };
-      }
-
-      let pivotLow = winLowSwings.length
-        ? winLowSwings.reduce((best, cur) => (cur.price < best.price ? cur : best), winLowSwings[0])
-        : null;
-      if (!pivotLow) {
-        const bar = pivotWindow.reduce((best, cur) => (cur.low < best.low ? cur : best), pivotWindow[0]);
-        pivotLow = { time: bar.time, price: bar.low };
-      }
-
-      const drawRay = (startTime, price, color) => {
-        if (!startTime || !Number.isFinite(price) || startTime >= latestCandle.time) return;
-        const ray = chart.addSeries(LineSeries, {
-          color,
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          crosshairMarkerVisible: false,
-          autoscaleInfoProvider: () => null,
-        }, 0);
-        ray.setData([
-          { time: startTime, value: price },
-          { time: latestCandle.time, value: price },
-        ]);
+    // 3) 4H 大级别真关键位叠加（与扫描器共用 detectMajor4hLevels：最多 6 条水平硬线 + 4H 触碰圆点，默认关闭，点击「4H 关键位」显隐）
+    if (showKeyLevels) {
+      const major4h = activeAnalysis?.tf?.['4h']?.majorLevels4h || [];
+      const roleColors = {
+        RES: isLight ? '#d97706' : '#f59e0b',
+        FLIP: isLight ? '#0284c7' : '#38bdf8',
+        SUP: isLight ? '#059669' : '#34d399',
       };
+      const barTimeSet = new Set(candles.map((c) => c.time));
 
-      drawRay(pivotHigh.time, pivotHigh.price, isLight ? 'rgba(239, 68, 68, 0.36)' : 'rgba(252, 165, 165, 0.34)');
-      drawRay(pivotLow.time, pivotLow.price, isLight ? 'rgba(16, 185, 129, 0.36)' : 'rgba(110, 231, 183, 0.34)');
-
-      upsertMarker({
-        time: pivotHigh.time,
-        position: 'aboveBar',
-        color: ema200Color,
-        shape: 'arrowDown',
-        text: `前高 ${formatCryptoPrice(pivotHigh.price, symbol)}`,
-        priority: 2,
-      });
-      upsertMarker({
-        time: pivotLow.time,
-        position: 'belowBar',
-        color: ema21Color,
-        shape: 'arrowUp',
-        text: `前低 ${formatCryptoPrice(pivotLow.price, symbol)}`,
-        priority: 2,
-      });
-
-      // 收集已启用的计划线价位，避免与 4H 关键位在同一价格上重叠出双标签
-      const planPrices = (showPlanLines && activePlan)
-        ? [
-            stopTier === 'WIDE' ? activePlan.wideStopLoss : activePlan.stopLoss,
-            activePlan.target1,
-            activePlan.target2,
-          ].filter((p) => Number.isFinite(p))
-        : [];
-      const isCoveredByPlan = (price) => planPrices.some((pp) => Math.abs(pp - price) < Math.max(latestCandle.close * 0.0022, visSpan * 0.03));
-
-      // 跨周期 4H 关键位水平线（仅绘制在视野邻近范围内且未与计划线重合的关键位，绝不挤压纵轴）
-      const keyOverlay = (activeAnalysis?.overlayLevels || []).filter((lv) => {
-        if (lv.tf !== '4H') return false;
-        if (timeframe === '4h' && (lv.id === '4h-ema21' || lv.id === '4h-ema200')) return false;
-        return lv.id === '4h-res' || lv.id === '4h-sup' || lv.id === '4h-ema200' || (lv.id === '4h-ema21' && timeframe !== '4h');
-      });
-      keyOverlay.forEach((lv) => {
-        if (!isNearVisible(lv.price, 0.25) || isCoveredByPlan(lv.price)) return;
+      major4h.forEach((lv) => {
+        if (!isNearVisible(lv.price, 0.45)) return;
+        const color = roleColors[lv.role] || roleColors.FLIP;
+        const touchTag = lv.touchCount >= 2 ? `(${lv.touchCount}触)` : '';
         addContextLine({
           price: lv.price,
-          color: lv.isHit ? lv.color : `${lv.color}aa`,
-          lineWidth: lv.isHit ? 2 : 1,
-          lineStyle: lv.style === 'solid' ? LineStyle.Solid : lv.style === 'dotted' ? LineStyle.Dotted : LineStyle.Dashed,
+          color,
+          lineWidth: lv.touchCount >= 3 || lv.isRangeExtreme ? 2 : 1,
+          lineStyle: lv.role === 'FLIP' ? LineStyle.Solid : LineStyle.Dashed,
           axisLabelVisible: false,
-          title: '',
+          title: `${lv.kind}${touchTag} ${formatCryptoPrice(lv.price, symbol)}`,
         });
+
+        // 在 4H 图上标出形成该关键位的确认触碰点
+        if (timeframe === '4h' && Array.isArray(lv.touches)) {
+          lv.touches.forEach((pt) => {
+            if (!barTimeSet.has(pt.time)) return;
+            upsertMarker({
+              time: pt.time,
+              position: pt.kind === 'H' ? 'aboveBar' : 'belowBar',
+              color,
+              shape: 'circle',
+              size: 0.7,
+              text: '',
+              priority: 1,
+            });
+          });
+        }
       });
+
+      // 非 4H 周期叠加 4H EMA200 水平参考线（在可见范围附近时显示）
+      const ema200_4h = activeAnalysis?.tf?.['4h']?.lastEma200;
+      if (timeframe !== '4h' && Number.isFinite(ema200_4h) && isNearVisible(ema200_4h, 0.35)) {
+        addContextLine({
+          price: ema200_4h,
+          color: ema200Color,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: `4H EMA200 ${formatCryptoPrice(ema200_4h, symbol)}`,
+        });
+      }
     }
 
     // 4) AI 交易计划风控线（主/宽档 SL + T1 减半保本 + T2 全盈，若与 4H 关键位重合则自动合并标题防叠字）
@@ -1655,6 +1621,15 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               <span className="crypto-refresh-icon" aria-hidden="true">↻</span>
               <span>{loadingSym === symbol ? '刷新中' : '刷新'}</span>
             </button>
+            <button
+              type="button"
+              className={`crypto-keylv-btn${showKeyLevels ? ' active' : ''}`}
+              aria-pressed={showKeyLevels}
+              onClick={() => setShowKeyLevels((v) => !v)}
+              title="点击显隐 4H 大级别真关键位（前高/前低/支阻互换/箱体沿）"
+            >
+              4H 关键位
+            </button>
             <div className="crypto-layers" ref={layersRef}>
               <button type="button" aria-expanded={layersOpen} onClick={() => setLayersOpen((v) => !v)}>图层</button>
               {layersOpen && (
@@ -1749,21 +1724,30 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         const px = (v) => (Number.isFinite(v) ? formatCryptoPrice(v, symbol) : '—');
         const pct = (v) => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : '');
 
-        // 4H 方向、硬位置（剔除孤立 EMA21）与共振信号
-        const trend4h = tf4?.aboveEma200 ? 'LONG' : 'SHORT';
-        const isTrend = (isShort && trend4h === 'SHORT') || (!isShort && trend4h === 'LONG');
+        // 4H 方向（要求现价与 4H EMA21 同在 4H EMA200 同侧）、大级别硬位置与共振信号
+        const ema21Aligned4h = Number.isFinite(tf4?.lastEma21) && Number.isFinite(tf4?.lastEma200)
+          && (isShort ? tf4.lastEma21 <= tf4.lastEma200 : tf4.lastEma21 >= tf4.lastEma200);
+        const isTrend = (isShort ? !tf4?.aboveEma200 : Boolean(tf4?.aboveEma200)) && ema21Aligned4h;
+        const major4hList = tf4?.majorLevels4h || [];
         const matched = activeEval.matchedLevel;
         const isIsolatedEma21 = Boolean(matched && /EMA21/i.test(matched.label || '') && !/前高|前低|箱体|压力|支撑|EMA200/.test(matched.label || ''));
-        const hardLevels4h = (activeAnalysis.overlayLevels || []).filter((lv) => lv.id !== '4h-ema21');
-        const nearestHard = isShort
-          ? hardLevels4h.filter((lv) => lv.price >= activeAnalysis.spot * 0.99).slice(-1)[0] || hardLevels4h[0]
-          : hardLevels4h.filter((lv) => lv.price <= activeAnalysis.spot * 1.01)[0] || hardLevels4h[hardLevels4h.length - 1];
+        const hardCandidates = [
+          ...major4hList.map((lv) => ({
+            label: `${lv.kind}${lv.touchCount >= 2 ? `(${lv.touchCount}触)` : ''}`,
+            price: lv.price,
+            distPct: activeAnalysis.spot > 0 ? ((lv.price - activeAnalysis.spot) / activeAnalysis.spot) * 100 : 0,
+          })),
+          ...(Number.isFinite(tf4?.lastEma200)
+            ? [{ label: '4H EMA200', price: tf4.lastEma200, distPct: ((tf4.lastEma200 - activeAnalysis.spot) / activeAnalysis.spot) * 100 }]
+            : []),
+        ].sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct));
+        const nearestHard = hardCandidates[0] || null;
         const pos4h = matched && !isIsolatedEma21
           ? `★ ${matched.label} ${px(matched.price)} (${pct(matched.distPct)})`
           : isIsolatedEma21
             ? `⛔ 仅孤立 4H EMA21 ${px(matched.price)}`
             : nearestHard
-              ? `未到位 · 近 ${nearestHard.label.replace(/\s*\(.*\)$/, '')} ${px(nearestHard.price)} (${pct(nearestHard.distPct)})`
+              ? `未到位 · 近 ${nearestHard.label} ${px(nearestHard.price)} (${pct(nearestHard.distPct)})`
               : '未到 4H 硬位置';
 
         const sig4hList = [isTrend ? '顺势' : '逆势(0.5%档)'];

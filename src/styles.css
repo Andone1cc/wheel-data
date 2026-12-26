@@ -2402,7 +2402,8 @@ select{-webkit-appearance:none;appearance:none}
 .crypto-chart-refresh.is-loading .crypto-refresh-icon { animation: crypto-spin .85s linear infinite; }
 @keyframes crypto-spin { to { transform: rotate(360deg); } }
 .crypto-layers { position: relative; }
-.crypto-layers > button {
+.crypto-layers > button,
+.crypto-keylv-btn {
   height: 30px;
   padding: 0 13px;
   border: 1px solid var(--line);
@@ -2413,7 +2414,15 @@ select{-webkit-appearance:none;appearance:none}
   cursor: pointer;
 }
 .crypto-layers > button:hover,
-.crypto-layers > button[aria-expanded="true"] { color: var(--ink); border-color: var(--dim); }
+.crypto-layers > button[aria-expanded="true"],
+.crypto-keylv-btn:hover { color: var(--ink); border-color: var(--dim); }
+.crypto-keylv-btn.active {
+  background: rgba(245, 183, 49, .16);
+  border-color: rgba(245, 183, 49, .45);
+  color: #f5b731;
+  font-weight: 600;
+}
+[data-theme="light"] .crypto-keylv-btn.active { color: #b45309; }
 .crypto-layers-menu {
   position: absolute;
   z-index: 8;
