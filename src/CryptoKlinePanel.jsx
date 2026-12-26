@@ -18,6 +18,7 @@ import {
   buildSymbolTradeRecords,
   computePositionSizing,
   formatCryptoPrice,
+  is1hMTopCBatchTriggered,
   pricePrecision,
 } from './cryptoQuant.js';
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
@@ -26,7 +27,7 @@ import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
-const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v4';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v5';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
 const SERVER_TRADES_POLL_MS = 5 * 60000;
@@ -854,15 +855,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             }
           }
 
-          // C 批：A 触发后首次 1H 收盘过 1H EMA21
+          // C 批（v5）：A 触发后 48h 内，1H M顶/W底右肩首次收盘穿过 1H EMA21
           const tf1h = activeAnalysis?.tf?.['1h'];
-          if (aCross && tf1h?.candles?.length && tf1h?.ema21?.length) {
-            const e1Map = new Map(tf1h.ema21.map((x) => [x.time, x.value]));
+          if (aCross && tf1h?.candles?.length) {
             const cBar1h = tf1h.candles.find((b) => {
-              if (b.time + 3600 < aCross.time + 900 || b.time + 3600 > aCross.time + 24 * 3600) return false;
-              const ev = e1Map.get(b.time);
-              if (ev == null) return false;
-              return aCross.side === 'LONG' ? b.close > ev : b.close < ev;
+              const closeTs = b.time + 3600;
+              if (closeTs < aCross.time + 900 || closeTs > aCross.time + 48 * 3600) return false;
+              return is1hMTopCBatchTriggered(tf1h.candles, closeTs, aCross.side === 'LONG', aCross.time);
             });
             if (cBar1h) {
               const c15Time = cBar1h.time + 2700; // 1H 收盘对应的最后一根 15m 开盘时间
@@ -872,7 +871,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                   position: aCross.side === 'LONG' ? 'belowBar' : 'aboveBar',
                   color: '#f5b731',
                   shape: 'circle',
-                  text: 'C·1H过21',
+                  text: 'C·1H二破21',
                   priority: 5,
                 });
               }
@@ -886,13 +885,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       contextLinesRef.current.push({ line: candleSeries.createPriceLine(options), label: options.axisLabelVisible });
     };
 
-    // 3) 4H 大级别真关键位叠加（与扫描器共用 detectMajor4hLevels：最多 6 条水平硬线 + 4H 触碰圆点，默认关闭，点击「4H 关键位」显隐）
+    // 3) 4H 大级别真关键位叠加（前高/压力暗红、前低/支撑暗绿、支阻互换暗黄，统一 1px 细线不抢主图 K 线，默认关闭，点击「4H 关键位」显隐）
     if (showKeyLevels) {
       const major4h = activeAnalysis?.tf?.['4h']?.majorLevels4h || [];
       const roleColors = {
-        RES: isLight ? '#d97706' : '#f59e0b',
-        FLIP: isLight ? '#0284c7' : '#38bdf8',
-        SUP: isLight ? '#059669' : '#34d399',
+        RES: isLight ? 'rgba(220, 38, 38, 0.38)' : 'rgba(248, 113, 113, 0.42)',
+        SUP: isLight ? 'rgba(5, 150, 105, 0.38)' : 'rgba(52, 211, 153, 0.42)',
+        FLIP: isLight ? 'rgba(180, 83, 9, 0.40)' : 'rgba(245, 183, 49, 0.45)',
       };
       const barTimeSet = new Set(candles.map((c) => c.time));
 
@@ -903,13 +902,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         addContextLine({
           price: lv.price,
           color,
-          lineWidth: lv.touchCount >= 3 || lv.isRangeExtreme ? 2 : 1,
+          lineWidth: 1,
           lineStyle: lv.role === 'FLIP' ? LineStyle.Solid : LineStyle.Dashed,
           axisLabelVisible: false,
           title: `${lv.kind}${touchTag} ${formatCryptoPrice(lv.price, symbol)}`,
         });
 
-        // 在 4H 图上标出形成该关键位的确认触碰点
+        // 在 4H 图上标出形成该关键位的确认触碰点（弱化圆点避免干扰主图）
         if (timeframe === '4h' && Array.isArray(lv.touches)) {
           lv.touches.forEach((pt) => {
             if (!barTimeSet.has(pt.time)) return;
@@ -918,7 +917,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
               position: pt.kind === 'H' ? 'aboveBar' : 'belowBar',
               color,
               shape: 'circle',
-              size: 0.7,
+              size: 0.6,
               text: '',
               priority: 1,
             });
@@ -1757,18 +1756,21 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
         if (wick4) sig4hList.push(isShort ? `长上影 ${wick4.wickRatio}%` : `长下影 ${wick4.wickRatio}%`);
         if (tf4?.lastEma200 && Math.abs(activeAnalysis.spot - tf4.lastEma200) / tf4.lastEma200 <= 0.015) sig4hList.push('靠EMA200');
 
-        // 1H 位置与信号（C 批 1H 过 EMA21 + 保留 1H 双顶/双底）
+        // 1H 位置与信号（v5 C 批：需 1H M顶/W底右肩收破 1H EMA21 + 保留 1H 双顶/双底）
         const e1 = tf1?.lastEma21;
         const e1Dist = e1 ? ((activeAnalysis.spot - e1) / e1) * 100 : null;
-        const cHit = isShort ? (e1 != null && !tf1.aboveEma21) : (e1 != null && tf1.aboveEma21);
+        const last1hBar = tf1?.candles?.[tf1.candles.length - 1];
+        const cHit = Boolean(
+          last1hBar && is1hMTopCBatchTriggered(tf1.candles, last1hBar.time + 3600, !isShort, last1hBar.time - 24 * 3600)
+        );
         const p1h = tf1?.pattern1h;
         const h1Pat = isShort ? p1h?.doubleTop : p1h?.doubleBottom;
         const pos1h = e1 ? `EMA21 ${px(e1)} (${pct(e1Dist)})` : '—';
-        const sig1hList = [cHit ? `C批 ✓ 已${isShort ? '跌破' : '站上'}21` : `C批 待${isShort ? '跌破' : '站上'}21`];
+        const sig1hList = [cHit ? `C批 ✓ 1H${isShort ? '双顶破' : '双底上'}21` : `C批 待1H${isShort ? '双顶破' : '双底上'}21`];
         if (h1Pat) sig1hList.push(isShort ? '1H双顶 ✓' : '1H双底 ✓');
         else if (isShort ? tf1?.lowerHigh : tf1?.higherLow) sig1hList.push(isShort ? '1H次高LH' : '1H次低HL');
 
-        // 15m 位置与信号（双顶/次高 + A 破 EMA21 + B 破颈线 + 极值背离）
+        // 15m 位置与信号（EMA21 同侧双顶/次高 + A 破 EMA21 + B 破颈线 + 极值背离）
         const p15 = tf15m?.pattern15m;
         const pat15 = isShort ? (p15?.doubleTop || p15?.bearRetest) : (p15?.doubleBottom || p15?.bullRetest);
         const e15 = tf15m?.lastEma21;
@@ -1824,9 +1826,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           : activeAnalysis.spot + 2.0 * riskAbs;
 
         const batchRows = [
-          { tag: 'A', w: 0.25, cond: `15m 收${isShort ? '破' : '站上'} EMA21`, hit: aHit },
+          { tag: 'A', w: 0.25, cond: `15m EMA21${isShort ? '上M顶破' : '下W底上'} 21`, hit: aHit },
           { tag: 'B', w: 0.25, cond: `15m 收${isShort ? '破' : '突破'}颈线（同根合并AB）`, hit: bHit },
-          { tag: 'C', w: 0.50, cond: `1H 收${isShort ? '破' : '站上'} 1H EMA21`, hit: cHit },
+          { tag: 'C', w: 0.50, cond: `1H ${isShort ? 'M顶/次高右肩收破' : 'W底/次低右肩收上'} 1H EMA21`, hit: cHit },
         ];
 
         return (
