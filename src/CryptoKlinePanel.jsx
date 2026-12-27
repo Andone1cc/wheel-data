@@ -115,7 +115,7 @@ function formatCrosshairTime(time) {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
-const DEEP_KLINE_LIMITS = { '4h': 800, '1h': 420, '15m': 580, '5m': 380 };
+const DEEP_KLINE_LIMITS = { '4h': 800, '1h': 420, '15m': 900, '5m': 380 };
 const SCAN_KLINE_LIMITS = { '4h': 300, '1h': 260, '15m': 260 };
 
 function fetchWithTimeout(url, options = {}, timeoutMs = 14000, outerSignal = null) {
