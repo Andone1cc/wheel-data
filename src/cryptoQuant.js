@@ -927,6 +927,72 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
     kept.push(lv);
     if (kept.length >= 6) break;
   }
+
+  // v9：不挤掉已有多次确认位的前提下，若不足 6 条线则补充清晰、未穿烂、波段显著的单次 4H 大前高/大前低
+  if (kept.length < 6 && pivots.length >= 2) {
+    const orderedPivots = [...pivots].sort((a, b) => a.idx - b.idx);
+    const singleExtras = [];
+    for (let i = 0; i < orderedPivots.length; i += 1) {
+      const p = orderedPivots[i];
+      const age = win.length - 1 - p.idx;
+      if (age < 8 || age > 120) continue;
+      if (Math.abs(p.price - spot) / spot > 0.22) continue;
+      if (p.kind === 'H' && p.price < spot * 0.994) continue;
+      if (p.kind === 'L' && p.price > spot * 1.006) continue;
+      const prev = i > 0 ? orderedPivots[i - 1] : null;
+      const next = i < orderedPivots.length - 1 ? orderedPivots[i + 1] : null;
+      const leftAmp = prev ? Math.abs(p.price - prev.price) / p.price : zzPct;
+      const rightAmp = next ? Math.abs(next.price - p.price) / p.price : Math.abs(spot - p.price) / p.price;
+      const prominence = Math.min(leftAmp, rightAmp);
+      const maxSwing = Math.max(leftAmp, rightAmp);
+      if (prominence < zzPct * 1.2 || maxSwing < zzPct * 1.85) continue;
+
+      let recentCross = 0;
+      for (const b of recent24) {
+        const lo = Math.min(b.open, b.close);
+        const hi = Math.max(b.open, b.close);
+        if (lo < p.price * 0.998 && hi > p.price * 1.002) recentCross += 1;
+      }
+      if (recentCross > 0) continue;
+
+      let slicedAfter = 0;
+      for (let j = p.idx + 2; j < win.length; j += 1) {
+        const b = win[j];
+        const lo = Math.min(b.open, b.close);
+        const hi = Math.max(b.open, b.close);
+        if (lo < p.price * 0.998 && hi > p.price * 1.002) slicedAfter += 1;
+      }
+      if (slicedAfter > 1) continue;
+
+      const kind = p.kind === 'H' ? '大前高' : '大前低';
+      const role = p.kind === 'H' ? 'RES' : 'SUP';
+      const priceLabel = symbol ? formatCryptoPrice(p.price, symbol) : String(Number(p.price.toFixed(4)));
+      singleExtras.push({
+        price: Number(p.price.toFixed(4)),
+        bandLow: Number(p.price.toFixed(4)),
+        bandHigh: Number(p.price.toFixed(4)),
+        touches: [{ time: p.time, price: p.price, kind: p.kind }],
+        touchCount: 1,
+        highCount: p.kind === 'H' ? 1 : 0,
+        lowCount: p.kind === 'L' ? 1 : 0,
+        isFlip: false,
+        isSinglePivot: true,
+        isRangeExtreme: false,
+        hasMatureTouch: true,
+        bodyCross: 0,
+        kind,
+        role,
+        label: `4H ${kind} ${priceLabel}`,
+        score: prominence * 100 + maxSwing * 30,
+      });
+    }
+    singleExtras.sort((a, b) => b.score - a.score);
+    for (const lv of singleExtras) {
+      if (kept.length >= 6) break;
+      if (kept.some((k) => Math.abs(k.price - lv.price) / k.price < minSpacing)) continue;
+      kept.push(lv);
+    }
+  }
   return kept.sort((a, b) => b.price - a.price);
 }
 
@@ -2361,12 +2427,12 @@ export function is1hMTopCBatchTriggered(candles1h, closeTs, isLong, entryTs) {
 }
 
 /**
- * v6 规则评估器（在 v5 基础上增加独立轨道的「逆势 0.2% 试探单」记录）：
- * - 真 4H 大级别硬位（detectMajor4hLevels，最多 6 条水平线 + 600 根预热 EMA200；不认孤立 EMA21）
- * - 4H 顺势要求现价与 EMA21 同在 EMA200 同侧
- * - 15m 必须走出「EMA21 之上 M顶/次高（做空）」或「EMA21 之下 W底/次低（做多）」：两顶/底收盘同侧、间距 3~24 根、中间不跌超/涨超 EMA21 的 1%
- * - A25（15m 破 21）/ B25（15m 破颈线）/ C50（1H M顶/W底右肩破 1H 21）+ 固定 1.5R/2.0R
- * - 逆势双满足（4H 极值 + 15m 强背离）→ 正式 0.5%；逆势缺其一 → 独立轨道记录为 0.2% 试探单（绝不干扰正式单冷却）
+ * v9 规则评估器（方案 A + 0.2% 观察轨保留真实触达互换）：
+ * - 4H 大级别真硬位（detectMajor4hLevels 最多 6 条水平线 + 补空位清晰单次大前高/大前低 + 600 根预热 EMA200；不认孤立 EMA21）
+ * - 单次大前高/大前低仅限正式单（防 0.2% 观察轨盲接飞刀）；支阻互换：正式单仅限 4H 顺势，0.2% 观察轨允许记录真实触达互换
+ * - 真实触达关键位校验：按本次 15m W底/M顶 真实极点 ①/② 对齐画线中心价，未触达 ≤ 0.60%、刺破收回 ≤ 0.85%，杜绝悬空抢跑与深破废位
+ * - 4H 同一关键位全轨共享锁：未触及另一个 4H 水平关键位前只开单一次
+ * - 15m EMA21 同侧真三点 W底/M顶 + A25 / B25 / C50(1H二破21) + 固定 1.5R/2.0R
  * 严格因果：只读取 an（由 higherTfAsOf 还原）与已收盘 K 线。
  */
 function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
@@ -2385,13 +2451,22 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
   const recent15 = s15.slice(-16);
   const peakHigh15 = Math.max(...recent15.map((b) => b.high));
   const peakLow15 = Math.min(...recent15.map((b) => b.low));
-  const closed4h6 = s4.filter((b) => b.time + 14400 <= closeTs).slice(-6);
+  const closed4All = s4.filter((b) => b.time + 14400 <= closeTs);
+  const closed4h6 = closed4All.slice(-6);
   const high4_6 = closed4h6.length ? Math.max(...closed4h6.map((b) => b.high)) : peakHigh15;
   const low4_6 = closed4h6.length ? Math.min(...closed4h6.map((b) => b.low)) : peakLow15;
   const osc15ByTime = new Map((tf15.osc || []).map((x) => [x.time, x]));
   const ema15ByTime = new Map((tf15.ema21 || []).map((x) => [x.time, x.value]));
 
-  // 使用统一的 4H 大级别真硬位（近 220 根/36 天自适应 ZigZag + 多次触碰聚类，最多 6 条水平线）
+  // 自适应 4H 同位锁带宽（基于近 60 根已收盘 4H 振幅中位数，完全因果）
+  const closed4Win60 = closed4All.slice(-60);
+  const ranges4 = closed4Win60.map((b) => (b.high - b.low) / b.close).sort((a, b) => a - b);
+  const medRange4 = ranges4[Math.floor(ranges4.length / 2)] || 0.012;
+  const sameZoneTol = Math.max(0.018, Math.min(0.032, medRange4 * 1.4));
+  const minUnlockSep = Math.max(0.024, Math.min(0.050, medRange4 * 2.0));
+  const lockedLevel = options.lockedLevel || null;
+
+  // 使用统一的 4H 大级别真硬位（近 220 根/36 天自适应 ZigZag + 多次触碰聚类 + 空位单次大前高/大前低，最多 6 条水平线）
   const major4 = detectMajor4hLevels(s4, closeTs, symbol);
 
   const candidates = [];
@@ -2439,40 +2514,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
     const lastOsc15 = tf15.lastOsc?.value ?? 0;
     if (isLong ? lastOsc15 >= 28 : lastOsc15 <= -28) continue;
 
-    // 2) 4H 大级别硬位置（仅认成熟的大波段前高/前低、多次确认支阻互换/箱体沿、4H EMA200；不认孤立 EMA21）
-    const peak = isLong ? peakLow15 : peakHigh15;
-    const hardLevels = [];
-    for (const lv of major4) {
-      if (!lv.hasMatureTouch) continue;
-      if (isLong) {
-        if (lv.lowCount >= 1) {
-          hardLevels.push(lv);
-        } else if (lv.highCount >= 1 && entry >= lv.price * 1.001) {
-          hardLevels.push({ ...lv, kind: '支阻互换', label: `4H 支阻互换 ${formatCryptoPrice(lv.price, symbol)}` });
-        }
-      } else {
-        if (lv.highCount >= 1) {
-          hardLevels.push(lv);
-        } else if (lv.lowCount >= 1 && entry <= lv.price * 0.999) {
-          hardLevels.push({ ...lv, kind: '支阻互换', label: `4H 支阻互换 ${formatCryptoPrice(lv.price, symbol)}` });
-        }
-      }
-    }
-    if (Number.isFinite(tf4.lastEma200)) {
-      hardLevels.push({ kind: 'EMA200', label: `4H EMA200 ${formatCryptoPrice(tf4.lastEma200, symbol)}`, price: tf4.lastEma200 });
-    }
-
-    let matched = null;
-    for (const lv of hardLevels) {
-      const dist = Math.abs(peak - lv.price) / lv.price;
-      const rightSide = isLong ? entry >= lv.price * 0.995 : entry <= lv.price * 1.005;
-      if (dist <= 0.012 && rightSide && (!matched || dist < matched.dist)) {
-        matched = { ...lv, dist };
-      }
-    }
-    if (!matched) continue;
-
-    // 3) 4H 共振项与 15m 极值区强背离；逆势双满足为正式 0.5%，缺其一则作为 0.2% 逆势试探单独立记录
+    // 2) 先判定正式单 vs 逆势 0.2% 观察轨，再按角色过滤 4H 关键位
     const recentOsc4 = (tf4.osc || []).slice(-6);
     const minRsi4 = recentOsc4.length ? Math.min(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
     const maxRsi4 = recentOsc4.length ? Math.max(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
@@ -2480,10 +2522,8 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
       ? (tf4.minOscRecent <= -28 || minRsi4 <= 38)
       : (tf4.maxOscRecent >= 28 || maxRsi4 >= 62);
 
-    const p1Pt = isLong ? (pat.l1) : (pat.h1);
-    const p2Pt = isLong ? (pat.l2) : (pat.h2);
-    const r1 = p1Pt ? osc15ByTime.get(p1Pt.time)?.rsi : null;
-    const r2 = p2Pt ? osc15ByTime.get(p2Pt.time)?.rsi : null;
+    const r1 = osc15ByTime.get(pt1.time)?.rsi ?? null;
+    const r2 = osc15ByTime.get(pt2.time)?.rsi ?? null;
     const rsi15Strong = (r1 != null && r2 != null)
       ? (isLong ? (r1 <= 31 && r2 - r1 >= 5) : (r1 >= 67 && r1 - r2 >= 5))
       : Boolean(isLong ? p15.bullDivergence : p15.bearDivergence);
@@ -2494,17 +2534,63 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
     if (isCounterProbe && !allowProbe) continue;
     if (!isCounterProbe && !allowFormal) continue;
 
+    // 3) 4H 大级别硬位置（方案 A + 0.2% 观察轨保留真实触达互换）：
+    //    - 单次大前高/大前低仅限正式单，避免 0.2% 观察轨盲接单次飞刀
+    //    - 中间「支阻互换」：正式单仅限 4H 顺势可做；逆势正式单只认前高/前低/箱体沿/EMA200；0.2% 观察轨允许记录真实触达互换
+    const patExt = isLong ? Math.min(pt1.price, pt2.price) : Math.max(pt1.price, pt2.price);
+    const allowFlipHere = isTrend || isCounterProbe;
+    const hardLevels = [];
+    for (const lv of major4) {
+      if (!lv.hasMatureTouch) continue;
+      if (lv.isSinglePivot && isCounterProbe) continue;
+      if (lv.isFlip && !allowFlipHere) continue;
+      if (isLong) {
+        if (lv.lowCount >= 1) {
+          hardLevels.push(lv);
+        } else if (lv.highCount >= 1 && entry >= lv.price * 1.001 && allowFlipHere) {
+          hardLevels.push({ ...lv, isFlip: true, kind: '支阻互换', label: `4H 支阻互换 ${formatCryptoPrice(lv.price, symbol)}` });
+        }
+      } else {
+        if (lv.highCount >= 1) {
+          hardLevels.push(lv);
+        } else if (lv.lowCount >= 1 && entry <= lv.price * 0.999 && allowFlipHere) {
+          hardLevels.push({ ...lv, isFlip: true, kind: '支阻互换', label: `4H 支阻互换 ${formatCryptoPrice(lv.price, symbol)}` });
+        }
+      }
+    }
+    if (Number.isFinite(tf4.lastEma200)) {
+      hardLevels.push({ kind: 'EMA200', isFlip: false, label: `4H EMA200 ${formatCryptoPrice(tf4.lastEma200, symbol)}`, price: tf4.lastEma200 });
+    }
+
+    // 真实触达校验：直接以 W/M 真实极点 patExt 对比画线价格 lv.price（未触达 ≤ 0.60%，刺破收回 ≤ 0.85%）
+    let matched = null;
+    for (const lv of hardLevels) {
+      const shortfall = isLong ? (patExt - lv.price) / lv.price : (lv.price - patExt) / lv.price;
+      const pierce = Math.max(0, -shortfall);
+      const dist = Math.abs(patExt - lv.price) / lv.price;
+      const rightSide = isLong ? entry >= lv.price * 0.995 : entry <= lv.price * 1.005;
+      if (shortfall <= 0.006 && pierce <= 0.0085 && rightSide && (!matched || dist < matched.dist)) {
+        matched = { ...lv, dist, shortfall };
+      }
+    }
+    if (!matched) continue;
+
+    // 4H 同一关键位未去过别的关键位前只开单一次（全轨共享锁）
+    if (lockedLevel && Math.abs(matched.price - lockedLevel.price) / lockedLevel.price <= sameZoneTol) {
+      continue;
+    }
+
     const missingReason = !isCounterProbe
       ? ''
       : (!ob4 && !rsi15Strong ? '缺4H极值+15m背离' : (!ob4 ? '缺4H极值' : '缺15m背离'));
 
-    const hitEma200Overlap = matched.kind !== 'EMA200' && Number.isFinite(tf4.lastEma200) && Math.abs(peak - tf4.lastEma200) / tf4.lastEma200 <= 0.012;
-    const hitEma21Overlap = Number.isFinite(tf4.lastEma21) && Math.abs(peak - tf4.lastEma21) / tf4.lastEma21 <= 0.008;
+    const hitEma200Overlap = matched.kind !== 'EMA200' && Number.isFinite(tf4.lastEma200) && Math.abs(patExt - tf4.lastEma200) / tf4.lastEma200 <= 0.012;
+    const hitEma21Overlap = Number.isFinite(tf4.lastEma21) && Math.abs(patExt - tf4.lastEma21) / tf4.lastEma21 <= 0.008;
     const wick4 = (tf4.wicks || []).find((w) => w.barsAgo <= 4 && w.side === (isLong ? 'BULL' : 'BEAR'));
     const res4Hit = hitEma200Overlap || hitEma21Overlap || ob4 || Boolean(wick4);
 
-    // 4) 止损（近 6 根已收盘 4H 极值与 15m 极点取更外侧 + 0.3%）、结构空间校验（T2 ≥ 1.6R）与固定盈亏比止盈（1.5R 减半推保本 / 2.0R 全平）
-    const sl = isLong ? Math.min(low4_6, peakLow15) * 0.997 : Math.max(high4_6, peakHigh15) * 1.003;
+    // 4) 止损（近 6 根已收盘 4H 极值与 15m W/M 极点取更外侧 + 0.3%）、结构空间校验（T2 ≥ 1.6R）与固定盈亏比止盈（1.5R 减半推保本 / 2.0R 全平）
+    const sl = isLong ? Math.min(low4_6, peakLow15, patExt) * 0.997 : Math.max(high4_6, peakHigh15, patExt) * 1.003;
     const risk = Math.abs(entry - sl);
     const riskPct = (risk / entry) * 100;
     if (!(riskPct >= 0.4 && riskPct <= 6.5)) continue;
@@ -2547,7 +2633,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
     const score = (isGradeA ? 10 : isTrend ? 6 : counterDualOk ? 3 : 1) + clarityHits + (h1Pat ? 1 : 0);
     candidates.push({
       side, isLong, isTrend, isCounterProbe, missingReason, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
-      pat, patName: isLong ? 'W底' : 'M顶', pattern15m,
+      pat, patName: isLong ? 'W底' : 'M顶', pattern15m, minUnlockSep,
       rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
       entry, sl, t1, t2, t1Label: '固定 1.5R 减半保本', t2Label: '固定 2.0R 全平',
       riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score,
@@ -2559,7 +2645,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
 }
 
 /**
- * 实时多周期前向自动扫描器（v6：4H 大级别真硬位 + 15m EMA21同侧M/W + A25/B25/C50[1H二破21] + 1.0%/0.5% 正式单 + 独立冷却的逆势 0.2% 试探单）
+ * 实时多周期前向自动扫描器（v9：4H 大前高/大前低补位 + 真实触达校验 + 同位共享锁 + 顺势互换 / 0.2% 观察轨）
  * 不重绘的三个前提（改动时务必保留，见 check-trades.mjs）：
  *   1) 每根已收盘的 15m 依次判断，且只用已收盘的 15m；
  *   2) 高周期用 higherTfAsOf 还原，不看未来；
@@ -2578,21 +2664,62 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
   const startIdNum = Number(options.startIdNum || 1);
   const startProbeIdNum = Number(options.startProbeIdNum || 1);
   const probeIdPrefix = String(options.probeIdPrefix || 'NP');
+  const idPrefix = String(options.idPrefix || 'N');
 
   const nowSec = Number(options.nowSec) || Math.floor(Date.now() / 1000);
-  const c15Win = c15.slice(-900);
+  const c15Win = options.fullHistory ? c15 : c15.slice(-900);
   const found = [];
   let blockUntilTs = afterTs;
   let probeBlockUntilTs = probeAfterTs;
   let seq = startIdNum;
   let probeSeq = startProbeIdNum;
 
+  // 4H 同一关键位共享锁：价格实际触及另一个不同的 4H 水平关键位后才自动解锁（只读已收盘 4H，冷扫与增量扫 100% 等价）
+  let lockedLevel = options.initialLock && Number.isFinite(options.initialLock.price)
+    ? {
+      ts: Number(options.initialLock.ts || 0),
+      price: Number(options.initialLock.price),
+      minUnlockSep: Number(options.initialLock.minUnlockSep) || 0.024,
+    }
+    : null;
+
+  const tryUnlockOnBar = (bar, closeTs) => {
+    if (!lockedLevel || bar.time <= lockedLevel.ts) return;
+    const sep = lockedLevel.minUnlockSep;
+    if (Math.abs(bar.high - lockedLevel.price) / lockedLevel.price < sep
+      && Math.abs(bar.low - lockedLevel.price) / lockedLevel.price < sep) {
+      return;
+    }
+    const major4Cur = detectMajor4hLevels(c4, closeTs, symbol);
+    for (const lv of major4Cur) {
+      if (Math.abs(lv.price - lockedLevel.price) / lockedLevel.price < sep) continue;
+      if (bar.low <= lv.price * 1.004 && bar.high >= lv.price * 0.996) {
+        lockedLevel = null;
+        return;
+      }
+    }
+  };
+
+  if (lockedLevel) {
+    for (let pre = 0; pre < Math.min(SCAN_WINDOW_15M - 1, c15Win.length); pre += 1) {
+      const preBar = c15Win[pre];
+      const preCloseTs = preBar.time + BAR_15M;
+      if (preCloseTs > nowSec) break;
+      tryUnlockOnBar(preBar, preCloseTs);
+      if (!lockedLevel) break;
+    }
+  }
+
   for (let idx = SCAN_WINDOW_15M - 1; idx < c15Win.length; idx += 1) {
-    const curTs = c15Win[idx].time;
+    const curBar = c15Win[idx];
+    const curTs = curBar.time;
     const closeTs = curTs + BAR_15M;
+    if (closeTs > nowSec) continue;
+    tryUnlockOnBar(curBar, closeTs);
+
     const allowFormal = curTs > blockUntilTs;
     const allowProbe = includeCounterProbe && curTs > probeBlockUntilTs;
-    if (closeTs > nowSec || (!allowFormal && !allowProbe)) continue;
+    if (!allowFormal && !allowProbe) continue;
 
     const s15 = c15Win.slice(idx + 1 - SCAN_WINDOW_15M, idx + 1);
     // 严格等价的因果剪枝：A 批要求近 1 根 15m 收盘穿过 15m EMA21，未穿过时直接跳过高周期重算
@@ -2616,7 +2743,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     if (s4.length < 208 || s1.length < 36) continue;
 
     const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol);
-    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { allowFormal, allowProbe });
+    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { allowFormal, allowProbe, lockedLevel });
     if (!cand) continue;
 
     const bar4hTime = Math.floor(curTs / 14400) * 14400;
@@ -2661,12 +2788,12 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
 
     const tradeId = cand.isCounterProbe
       ? `${probeIdPrefix}${String(probeSeq).padStart(2, '0')}`
-      : `N${String(seq).padStart(2, '0')}`;
+      : `${idPrefix}${String(seq).padStart(2, '0')}`;
 
     const rawTrade = {
       id: tradeId,
       symbol,
-      source: 'LIVE',
+      source: options.source || 'LIVE',
       dedupKey,
       ts: curTs,
       bar4hTime,
@@ -2680,6 +2807,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       sizingTag: cand.sizingTag,
       keyLevelLabel: cand.matched.label,
       keyLevelPrice: cand.matched.price,
+      levelUnlockSep: Number(cand.minUnlockSep.toFixed(4)),
       neckPrice: cand.neckPrice,
       pattern15m: cand.pattern15m,
       signals: [...sig4, ...sig1, ...sig15],
@@ -2707,7 +2835,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       rr1: Number(cand.rr1.toFixed(2)),
       rr2: Number(cand.rr2.toFixed(2)),
       note: cand.isCounterProbe
-        ? `逆势试探 0.2%（${cand.missingReason}，独立观察轨道不干扰正式单）· ${cand.matched.label} · 15m EMA21同侧${cand.patName} A批触发，按 A25/B25/C50(1H二破21) 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`
+        ? `逆势试探 0.2%（${cand.missingReason}，独立观察轨道）· ${cand.matched.label} · 15m EMA21同侧${cand.patName} A批触发，按 A25/B25/C50(1H二破21) 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`
         : `${cand.sizingTag} · ${cand.matched.label} · 15m EMA21同侧${cand.patName} A批触发，按 A25/B25/C50(1H二破21) 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`,
     };
 
@@ -2715,7 +2843,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     found.push(simulated);
     existingKeys.add(dedupKey);
 
-    // 同一波段不重复堆单：正式单与逆势 0.2% 试探单各自独立冷却（互不阻塞）
+    // 同一波段不重复堆单 + 锁定当前 4H 关键位直至触及另一 4H 水平关键位
     if (cand.isCounterProbe) {
       probeSeq += 1;
       probeBlockUntilTs = swingBlockUntil(simulated);
@@ -2723,6 +2851,11 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       seq += 1;
       blockUntilTs = swingBlockUntil(simulated);
     }
+    lockedLevel = {
+      ts: curTs,
+      price: cand.matched.price,
+      minUnlockSep: cand.minUnlockSep,
+    };
   }
 
   return found;
@@ -2806,7 +2939,8 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
   // 2) 已存档的实时信号：已平仓的原样保留，未平仓的按最新 K 线续算
   const persistedForSym = (Array.isArray(persistedLiveSignals) ? persistedLiveSignals : [])
     .filter((t) => t && t.symbol === symbol)
-    .map((t) => simulateTradeOutcome(t, c4, c15, { archive: options.archive, candles1h: c1, nowSec: options.nowSec }));
+    .map((t) => simulateTradeOutcome(t, c4, c15, { archive: options.archive, candles1h: c1, nowSec: options.nowSec }))
+    .sort((a, b) => a.ts - b.ts);
 
   const existingKeys = new Set([
     ...archive.map((t) => t.dedupKey || `${symbol}:${t.bar4hTime}:${t.side}${t.isCounterProbe ? ':P' : ''}`),
@@ -2826,14 +2960,23 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
 
   const maxFormalNum = formalPersisted.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
   const maxProbeNum = probePersisted.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
+  const lastPersisted = persistedForSym.length ? persistedForSym[persistedForSym.length - 1] : null;
+  const initialLock = lastPersisted && Number.isFinite(lastPersisted.keyLevelPrice)
+    ? {
+      ts: lastPersisted.ts,
+      price: lastPersisted.keyLevelPrice,
+      minUnlockSep: Number.isFinite(lastPersisted.levelUnlockSep) ? lastPersisted.levelUnlockSep : 0.024,
+    }
+    : null;
 
-  // 3) 自动前向扫描最新生成的 K 线（正式单与 0.2% 逆势试探单独立冷却轨道并行扫描）
+  // 3) 自动前向扫描最新生成的 K 线（v9：正式单与 0.2% 观察轨并行扫描，并共享 4H 同位锁）
   const newLiveSignals = options.scan === false ? [] : scanLiveForwardTrades(timeframes, symbol, {
     archive: options.archive,
     includeCounterProbe: options.includeCounterProbe !== false,
     afterTs: scanAfterTs,
     probeAfterTs: scanProbeAfterTs,
     existingKeys,
+    initialLock,
     startIdNum: maxFormalNum + 1,
     startProbeIdNum: maxProbeNum + 1,
     nowSec: options.nowSec,

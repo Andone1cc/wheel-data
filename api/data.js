@@ -3351,7 +3351,7 @@ function loadCryptoEngine() {
 
 function cryptoTradesLocalFile(sym) {
   const path = require('path');
-  return path.join(path.dirname(process.env.LOCAL_DATA_FILE), `crypto_trades_v7_${sym}.json`);
+  return path.join(path.dirname(process.env.LOCAL_DATA_FILE), `crypto_trades_v9_${sym}.json`);
 }
 
 // 读取失败必须抛错：绝不能把「读不到」当成「没有记录」，否则会用空数据覆盖历史
@@ -3360,7 +3360,7 @@ async function readCryptoTrades(sym) {
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   let raw = null;
   if (url && token) {
-    const r = await fetch(`${url}/get/${encodeURIComponent(`wheel_crypto_trades_v7_${sym}`)}`, {
+    const r = await fetch(`${url}/get/${encodeURIComponent(`wheel_crypto_trades_v9_${sym}`)}`, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(6000),
     });
@@ -3383,7 +3383,7 @@ async function writeCryptoTrades(sym, record) {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (url && token) {
-    const ok = await redisSet(url, token, `wheel_crypto_trades_v7_${sym}`, JSON.stringify(record));
+    const ok = await redisSet(url, token, `wheel_crypto_trades_v9_${sym}`, JSON.stringify(record));
     if (!ok) throw new Error('存档写入失败');
     return;
   }
@@ -3394,7 +3394,7 @@ async function writeCryptoTrades(sym, record) {
 
 // ══════════════════════════════════════════════════
 // 虚拟币信号推送引擎（iPhone PWA 原生 Web Push + Bark 双通道）
-// 仅追加新键，绝不触碰 wheel_crypto_trades_v1..v5 历史开单存档
+// 仅追加新键，绝不触碰 wheel_crypto_trades_v1..v8 历史开单存档
 // ══════════════════════════════════════════════════
 const CRYPTO_VAPID_KEY = 'wheel_crypto_vapid_v1';
 const CRYPTO_NOTIFY_CONFIG_KEY = 'wheel_crypto_notify_config_v1';
