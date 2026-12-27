@@ -9,7 +9,7 @@
     - 完整配置 iOS PWA 独立全屏元信息（`public/manifest-crypto.json`、`public/sw-crypto.js`、180/192/512 高清 `public/icon-crypto-*.png`），在 iPhone 17 Pro Safari 点「分享 → 添加到主屏幕」即可生成独立 App「叠Buff K线」，适配灵动岛与底部安全区（`env(safe-area-inset-top/bottom)`）。
   - **100% 复用桌面看板全功能并针对 402×874pt 深度重排（`src/CryptoKlinePanel.jsx`、`src/CryptoTradeCard.jsx`）**：
     - 顶部粘性双行栏：当前标的现价/24h 涨跌 + `🔔 提醒`（含通道激活/在途持仓指示点）+ 亮/暗主题 + `💻` 切回电脑版 + 7 标的横滑切换条（含在途持仓琥珀圆点、`⚡扫7币`、`＋自选`）。
-    - 满宽触控 K 线主图（`horzTouchDrag: true, vertTouchDrag: false` + `touch-action: pan-y` 避免竖滑冲突）+ 单行 `4H/1H/15m/5m` + `↻ 刷新` + `4H 关键位`（暗红/暗绿/暗黄 1px）+ `图层`。
+    - 满宽触控 K 线主图（`horzTouchDrag: true, vertTouchDrag: false` + `touch-action: pan-y` 避免竖滑冲突）+ 单行 `4H/1H/15m/5m` + `↻ 刷新` + `4H 关键位`（暗红/暗绿/暗黄 1px）+ `图层`（已修复手机端下拉裁切）；下方新增紧凑 **「近 135 根 K 线走势缩略副图」**（`src/CryptoMiniOverview.jsx`，Canvas 高清渲染，手机端仅 94px / 桌面 106px，含 EMA21/EMA200、暗色 4H 关键位、开单圆点、当前主图视野高亮框、点击平滑定位主图，支持在「图层」中一键显隐）。
     - 点击开单箭头或记录弹出 **iOS Bottom Sheet 详情卡**（含 4H/1H/15m 复盘图灯箱放大、三周期表、SL/T1/T2、A/B/C 分批、复盘明细、跳 15m/4H），并支持推送深链 `/m?symbol=BTC&trade=N01` 自动打开对应单号。
     - 图表下方 3-Tab 分栏：`三周期 & 仓位`（完整 4H/1H/15m 位置信号表 + 本金/主宽档SL/A25/B25/C50 仓位计算）、`全部开单`、`信号动态`（全 7 标的在途持仓汇总 + 近期推送日志，点击一键跳图）。
     - 桌面版标的栏同步新增 `🔔 手机提醒` 与 `📱 手机版` 快捷入口。

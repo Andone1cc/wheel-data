@@ -23,6 +23,7 @@ import {
 } from './cryptoQuant.js';
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
 import CryptoAlertSheet from './CryptoAlertSheet.jsx';
+import CryptoMiniOverview from './CryptoMiniOverview.jsx';
 import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
@@ -36,8 +37,8 @@ const DEFAULT_VISIBLE_BARS = 130;
 const RIGHT_OFFSET = 12;
 const CHART_HEIGHT = 640;
 const CHART_HEIGHT_NO_OSC = 540;
-const MOBILE_CHART_HEIGHT = 430;
-const MOBILE_CHART_HEIGHT_NO_OSC = 345;
+const MOBILE_CHART_HEIGHT = 390;
+const MOBILE_CHART_HEIGHT_NO_OSC = 315;
 const PIVOT_WINDOW_BARS = 70;
 // 初始视野：小屏少放几根，保证每根 K 线看得清
 function defaultView(total, width) {
@@ -207,6 +208,8 @@ export default function CryptoKlinePanel({
   const showSignals = signalsByTf[timeframe] ?? true;
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
+  const [showOverview, setShowOverview] = useState(true); // 副图：近 135 根 K 线走势缩略概览
+  const [visibleTimeRange, setVisibleTimeRange] = useState(null);
   const [showTrades, setShowTrades] = useState(true);
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
   const [serverTrades, setServerTrades] = useState({}); // { [sym]: 存档 | null(不可用) }，未返回前为 undefined
@@ -1137,11 +1140,21 @@ export default function CryptoKlinePanel({
     };
     host.addEventListener('wheel', onWheel, { passive: false });
 
+    let lastVisKey = '';
     const checkViewMoved = (range) => {
       if (!range) return;
       const home = defaultView(total, host.clientWidth);
       const homeSpan = home.to - home.from;
       setViewMoved(home.to - range.to > 6 || Math.abs(range.to - range.from - homeSpan) > homeSpan * 0.12);
+      const i0 = Math.max(0, Math.min(total - 1, Math.floor(range.from)));
+      const i1 = Math.max(0, Math.min(total - 1, Math.ceil(range.to)));
+      const fromTime = candles[i0]?.time;
+      const toTime = candles[i1]?.time;
+      const visKey = `${fromTime}:${toTime}`;
+      if (fromTime != null && toTime != null && visKey !== lastVisKey) {
+        lastVisKey = visKey;
+        setVisibleTimeRange({ fromTime, toTime });
+      }
     };
     checkViewMoved(chart.timeScale().getVisibleLogicalRange());
     let fitRaf = 0;
@@ -1475,6 +1488,29 @@ export default function CryptoKlinePanel({
     candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
     setSelectedTradeId(null);
     chart.timeScale().setVisibleLogicalRange(defaultView(total, chartHostRef.current?.clientWidth));
+  };
+
+  const panChartToDisplayIndex = (targetIdx) => {
+    const chart = chartApiRef.current;
+    const total = displayCountRef.current || activeTfObj?.candles?.length || 0;
+    if (!chart || !total) return;
+    const cur = chart.timeScale().getVisibleLogicalRange();
+    const span = cur ? Math.max(25, cur.to - cur.from) : Math.max(45, (chartHostRef.current?.clientWidth || 400) / 8.5);
+    const maxTo = total + (mobileMode ? 5 : RIGHT_OFFSET);
+    let from = targetIdx - span * 0.5;
+    let to = from + span;
+    if (to > maxTo) {
+      to = maxTo;
+      from = Math.max(0, to - span);
+    }
+    if (from < 0) {
+      from = 0;
+      to = Math.min(maxTo, span);
+    }
+    if (autoFitYRef.current) {
+      candleSeriesRef.current?.priceScale?.()?.setAutoScale?.(true);
+    }
+    chart.timeScale().setVisibleLogicalRange({ from, to });
   };
 
   const toneColor = (tone) => {
@@ -1894,6 +1930,7 @@ export default function CryptoKlinePanel({
                     ['关键位水平线', showKeyLevels, () => setShowKeyLevels((v) => !v)],
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
+                    ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
                   ].filter(Boolean).map(([label, on, toggle]) => (
                     <label key={label}>
@@ -1944,6 +1981,26 @@ export default function CryptoKlinePanel({
             onClose={() => setSelectedTradeId(null)}
           />
         </div>
+
+        {showOverview && activeTfObj?.candles?.length >= 20 && (
+          <CryptoMiniOverview
+            candles={activeTfObj.candles}
+            ema21={activeTfObj.ema21}
+            ema200={activeTfObj.ema200}
+            timeframe={timeframe}
+            symbol={symbol}
+            theme={theme}
+            mobileMode={mobileMode}
+            showEma={showEma}
+            showKeyLevels={showKeyLevels}
+            majorLevels4h={activeAnalysis?.tf?.['4h']?.majorLevels4h}
+            trades={tradesOn ? chartTrades : EMPTY_TRADES}
+            tradeTfSec={tradeTfSec}
+            visibleTimeRange={visibleTimeRange}
+            fullDisplayCount={displayCountRef.current || activeTfObj.candles.length}
+            onSelectBarIndex={panChartToDisplayIndex}
+          />
+        )}
 
         {tradesOn && tradeRecords?.stats.total > 0 && (
           <TradeStatsBar
