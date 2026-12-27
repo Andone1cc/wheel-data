@@ -30,7 +30,7 @@ import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
-const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v7';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v8';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
 const SERVER_TRADES_POLL_MS = 5 * 60000;
