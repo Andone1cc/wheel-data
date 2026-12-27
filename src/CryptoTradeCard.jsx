@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatCryptoPrice } from './cryptoQuant.js';
 
-export const TRADE_COLORS = { win: '#2dd4bf', loss: '#f87171', open: '#f5b731' };
+export const TRADE_COLORS = { win: '#2dd4bf', loss: '#f87171', open: '#f5b731', probeOpen: '#a78bfa' };
 
 const CHART_TFS = [
   { key: '4h', label: '4H' },
@@ -15,16 +15,26 @@ export function tradeTone(trade) {
   return trade.realizedR > 0 ? 'win' : 'loss';
 }
 
+export function tradeColor(trade) {
+  const tone = tradeTone(trade);
+  if (tone === 'open' && trade?.isCounterProbe) return TRADE_COLORS.probeOpen;
+  return TRADE_COLORS[tone];
+}
+
 export function formatR(r) {
   const n = Number(r) || 0;
   return `${n > 0 ? '+' : ''}${n.toFixed(1)}R`;
 }
 
-const tradePnlU = (trade) => trade.realizedR * (trade.riskAcctPct >= 1 ? 10 : 5);
+const tradePnlU = (trade) => {
+  const riskPct = Number(trade?.riskAcctPct);
+  const unitU = Number.isFinite(riskPct) && riskPct > 0 ? 10 * riskPct : 5;
+  return (Number(trade?.realizedR) || 0) * unitU;
+};
 const signed = (n) => `${n > 0 ? '+' : ''}${n.toFixed(1)}`;
 
-/** 图表下方一行：绩效、口径切换（BTC）、上一单 / 下一单、全部记录 */
-export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, recordsOpen, onToggleRecords, archiveSwitch }) {
+/** 图表下方一行：绩效、口径/逆势0.2%筛选、上一单 / 下一单、全部记录 */
+export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, recordsOpen, onToggleRecords, archiveSwitch, probeFilter }) {
   return (
     <div className="crypto-trade-bar">
       <div className="crypto-trade-stats">
@@ -35,10 +45,27 @@ export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, re
           {stats.open > 0 && <i style={{ color: TRADE_COLORS.open }}>持仓 {stats.open}</i>}
         </span>
         <span>胜率 {stats.winRatePct}%</span>
-        <span title="按 1,000U 本金：1.0% 风险 = 10U，0.5% 风险 = 5U；未计手续费与滑点">累计 {signed(stats.totalPnlU)}U</span>
+        <span title="按 1,000U 本金：1.0% = 10U · 0.5% = 5U · 逆势试探 0.2% = 2U；未计手续费与滑点">累计 {signed(stats.totalPnlU)}U</span>
         {saved && <span className="crypto-trade-src" title={savedTitle}>{saved}</span>}
       </div>
       <div className="crypto-trade-nav">
+        {probeFilter && (
+          <div className="crypto-archive-switch" role="tablist" aria-label="正式单与逆势0.2%筛选">
+            {probeFilter.options.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                role="tab"
+                aria-selected={probeFilter.value === opt.key}
+                className={probeFilter.value === opt.key ? 'active' : ''}
+                onClick={() => probeFilter.onChange(opt.key)}
+                title={opt.title}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
         {archiveSwitch && (
           <div className="crypto-archive-switch" role="tablist" aria-label="BTC 历史归档口径">
             {archiveSwitch.options.map((opt) => (
@@ -76,10 +103,27 @@ export function TradeRecordList({ trades, symbol, selectedId, onPick }) {
         <tbody>
           {[...trades].reverse().map((t) => {
             const tone = tradeTone(t);
-            const color = TRADE_COLORS[tone];
+            const color = tradeColor(t);
             return (
               <tr key={t.id} className={t.id === selectedId ? 'active' : ''} onClick={() => onPick(t)}>
-                <td><button type="button">{t.id}</button></td>
+                <td>
+                  <button type="button">{t.id}</button>
+                  {t.isCounterProbe && (
+                    <span
+                      style={{
+                        marginLeft: 4,
+                        fontSize: 9.5,
+                        padding: '1px 4px',
+                        borderRadius: 4,
+                        background: 'rgba(167,139,250,0.16)',
+                        color: '#c4b5fd',
+                        fontWeight: 600,
+                      }}
+                    >
+                      0.2%
+                    </span>
+                  )}
+                </td>
                 <td style={{ color: t.side === 'SHORT' ? '#f87171' : '#3dd68c' }}>{t.side === 'SHORT' ? '空' : '多'}</td>
                 <td style={{ color }}>{t.statusShort}</td>
                 <td className="num" style={{ color }}>{signed(tradePnlU(t))}U</td>
@@ -167,7 +211,7 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
 
   if (!trade) return null;
   const isShort = trade.side === 'SHORT';
-  const color = TRADE_COLORS[tradeTone(trade)];
+  const color = tradeColor(trade);
   const px = (v) => formatCryptoPrice(v, symbol);
   const pnlU = tradePnlU(trade);
   const hasCharts = Boolean(trade.charts?.['4h'] && trade.charts?.['1h'] && trade.charts?.['15m']);
@@ -182,12 +226,19 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
   const cardBody = (
     <aside className={`crypto-trade-card dock-${dock}${hasCharts ? ' has-charts' : ''}`} aria-label={`开单详情 ${trade.id}`}>
       <header>
-        <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '做空' : '做多'}</strong>
+        <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>
+          {trade.id} {isShort ? '做空' : '做多'}
+          {trade.isCounterProbe && (
+            <span style={{ marginLeft: 5, fontSize: 10, padding: '1px 5px', borderRadius: 4, background: 'rgba(167,139,250,0.18)', color: '#c4b5fd', fontWeight: 600 }}>
+              逆势 0.2%
+            </span>
+          )}
+        </strong>
         <span style={{ color }}>{trade.statusShort} {formatR(trade.realizedR)} ({signed(pnlU)}U)</span>
         <button type="button" onClick={onClose} aria-label="关闭详情">×</button>
       </header>
       <div className="crypto-trade-meta">
-        {trade.dt} · {trade.regime}{trade.source === 'REVIEW' ? ' · 新版优化' : trade.source === 'CAUSAL' ? ' · 因果前向' : ''}
+        {trade.dt} · {trade.regime}{trade.missingReason ? ` · ${trade.missingReason}` : ''}{trade.source === 'REVIEW' ? ' · 新版优化' : trade.source === 'CAUSAL' ? ' · 因果前向' : ''}
       </div>
 
       {hasCharts && (

@@ -3351,7 +3351,7 @@ function loadCryptoEngine() {
 
 function cryptoTradesLocalFile(sym) {
   const path = require('path');
-  return path.join(path.dirname(process.env.LOCAL_DATA_FILE), `crypto_trades_v5_${sym}.json`);
+  return path.join(path.dirname(process.env.LOCAL_DATA_FILE), `crypto_trades_v6_${sym}.json`);
 }
 
 // 读取失败必须抛错：绝不能把「读不到」当成「没有记录」，否则会用空数据覆盖历史
@@ -3360,7 +3360,7 @@ async function readCryptoTrades(sym) {
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   let raw = null;
   if (url && token) {
-    const r = await fetch(`${url}/get/${encodeURIComponent(`wheel_crypto_trades_v5_${sym}`)}`, {
+    const r = await fetch(`${url}/get/${encodeURIComponent(`wheel_crypto_trades_v6_${sym}`)}`, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(6000),
     });
@@ -3383,7 +3383,7 @@ async function writeCryptoTrades(sym, record) {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (url && token) {
-    const ok = await redisSet(url, token, `wheel_crypto_trades_v5_${sym}`, JSON.stringify(record));
+    const ok = await redisSet(url, token, `wheel_crypto_trades_v6_${sym}`, JSON.stringify(record));
     if (!ok) throw new Error('存档写入失败');
     return;
   }
@@ -3692,7 +3692,8 @@ async function detectAndNotifyTradeEvents(sym, prevTrades, nextTrades, nowSec) {
       const prevHitT1 = Boolean(prev.simHitT1 || prev.status === 'OPEN_T1');
       const curHitT1 = Boolean(t.simHitT1 || t.status === 'OPEN_T1');
       if (!prev.closed && t.closed) {
-        const unitU = t.riskAcctPct >= 1 ? 10 : 5;
+        const riskPct = Number(t.riskAcctPct);
+        const unitU = Number.isFinite(riskPct) && riskPct > 0 ? 10 * riskPct : 5;
         const pnlU = (t.realizedR * unitU).toFixed(1);
         const icon = t.realizedR > 0 ? '✅' : '🛑';
         const rStr = `${t.realizedR > 0 ? '+' : ''}${Number(t.realizedR).toFixed(2)}R`;

@@ -2312,14 +2312,19 @@ export function is1hMTopCBatchTriggered(candles1h, closeTs, isLong, entryTs) {
 }
 
 /**
- * v5 规则评估器：
+ * v6 规则评估器（在 v5 基础上增加独立轨道的「逆势 0.2% 试探单」记录）：
  * - 真 4H 大级别硬位（detectMajor4hLevels，最多 6 条水平线 + 600 根预热 EMA200；不认孤立 EMA21）
  * - 4H 顺势要求现价与 EMA21 同在 EMA200 同侧
  * - 15m 必须走出「EMA21 之上 M顶/次高（做空）」或「EMA21 之下 W底/次低（做多）」：两顶/底收盘同侧、间距 3~24 根、中间不跌超/涨超 EMA21 的 1%
- * - A25（15m 破 21）/ B25（15m 破颈线）/ C50（1H M顶/W底右肩破 1H 21）+ 固定 1.5R/2.0R + 逆势双满足
+ * - A25（15m 破 21）/ B25（15m 破颈线）/ C50（1H M顶/W底右肩破 1H 21）+ 固定 1.5R/2.0R
+ * - 逆势双满足（4H 极值 + 15m 强背离）→ 正式 0.5%；逆势缺其一 → 独立轨道记录为 0.2% 试探单（绝不干扰正式单冷却）
  * 严格因果：只读取 an（由 higherTfAsOf 还原）与已收盘 K 线。
  */
-function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
+function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
+  const allowFormal = options.allowFormal !== false;
+  const allowProbe = options.allowProbe !== false;
+  if (!allowFormal && !allowProbe) return null;
+
   const tf4 = an?.tf?.['4h'];
   const tf1 = an?.tf?.['1h'];
   const tf15 = an?.tf?.['15m'];
@@ -2415,7 +2420,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
     }
     if (!matched) continue;
 
-    // 3) 4H 共振项与 15m 极值区强背离；逆势必须「4H 超买/超卖 + 15m 强背离」双满足才自动开 0.5%
+    // 3) 4H 共振项与 15m 极值区强背离；逆势双满足为正式 0.5%，缺其一则作为 0.2% 逆势试探单独立记录
     const recentOsc4 = (tf4.osc || []).slice(-6);
     const minRsi4 = recentOsc4.length ? Math.min(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
     const maxRsi4 = recentOsc4.length ? Math.max(...recentOsc4.map((x) => x.rsi ?? 50)) : 50;
@@ -2432,7 +2437,14 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
       : Boolean(isLong ? p15.bullDivergence : p15.bearDivergence);
     const rsiDesc = (r1 != null && r2 != null) ? `${Math.round(r1)}→${Math.round(r2)}` : '';
 
-    if (!isTrend && !(ob4 && rsi15Strong)) continue;
+    const counterDualOk = ob4 && rsi15Strong;
+    const isCounterProbe = !isTrend && !counterDualOk;
+    if (isCounterProbe && !allowProbe) continue;
+    if (!isCounterProbe && !allowFormal) continue;
+
+    const missingReason = !isCounterProbe
+      ? ''
+      : (!ob4 && !rsi15Strong ? '缺4H极值+15m背离' : (!ob4 ? '缺4H极值' : '缺15m背离'));
 
     const hitEma200Overlap = matched.kind !== 'EMA200' && Number.isFinite(tf4.lastEma200) && Math.abs(peak - tf4.lastEma200) / tf4.lastEma200 <= 0.012;
     const hitEma21Overlap = Number.isFinite(tf4.lastEma21) && Math.abs(peak - tf4.lastEma21) / tf4.lastEma21 <= 0.008;
@@ -2455,14 +2467,16 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
     const rr1 = 1.5;
     const rr2 = 2.0;
 
-    // 5) 清晰度分档（顺势清晰 A 级 1.0% / 顺势普通 B 级 0.5% / 逆势双满足 0.5%）
+    // 5) 清晰度分档（顺势清晰 A 级 1.0% / 顺势普通 B 级 0.5% / 逆势双满足 0.5% / 逆势试探 0.2%）
     const ob15 = isLong ? tf15.minOscRecent <= -28 : tf15.maxOscRecent >= 28;
     const clarityHits = (rsi15Strong ? 1 : 0) + (ob4 || ob15 ? 1 : 0) + (res4Hit ? 1 : 0);
     const isGradeA = isTrend && clarityHits >= 2;
-    const riskAcctPct = isGradeA ? 1.0 : 0.5;
-    const sizingTag = isGradeA ? 'A级 1.0%' : (isTrend ? 'B级 0.5%' : '逆势 0.5%');
+    const riskAcctPct = isGradeA ? 1.0 : (isCounterProbe ? 0.2 : 0.5);
+    const sizingTag = isGradeA
+      ? 'A级 1.0%'
+      : (isTrend ? 'B级 0.5%' : (counterDualOk ? '逆势 0.5%' : '逆势 0.2%'));
 
-    // 1H 双顶/双底（保留）与 C 批初始状态（v5：需 1H M顶/W底右肩收破 1H EMA21，第一顶破 21 不进）
+    // 1H 双顶/双底（保留）与 C 批初始状态（需 1H M顶/W底右肩收破 1H EMA21，第一顶破 21 不进）
     const h1Pat = isLong ? tf1.pattern1h?.doubleBottom : tf1.pattern1h?.doubleTop;
     const closed1h = s1.filter((b) => b.time + 3600 <= closeTs);
     const e1Arr = closed1h.length >= 21 ? calcEMA(closed1h, 21) : [];
@@ -2471,9 +2485,9 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
     const neckPrice = Number.isFinite(pat.neckline) ? pat.neckline : null;
     const bAlready = Boolean(neckPrice != null && (isLong ? entry > neckPrice : entry < neckPrice));
 
-    const score = (isGradeA ? 10 : isTrend ? 6 : 3) + clarityHits + (h1Pat ? 1 : 0);
+    const score = (isGradeA ? 10 : isTrend ? 6 : counterDualOk ? 3 : 1) + clarityHits + (h1Pat ? 1 : 0);
     candidates.push({
-      side, isLong, isTrend, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
+      side, isLong, isTrend, isCounterProbe, missingReason, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
       pat, patName: isLong ? (p15.doubleBottom ? 'W底' : '次低HL') : (p15.doubleTop ? 'M顶' : '次高LH'),
       rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
       entry, sl, t1, t2, t1Label: '固定 1.5R 减半保本', t2Label: '固定 2.0R 全平',
@@ -2486,7 +2500,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol) {
 }
 
 /**
- * 实时多周期前向自动扫描器（v5 规则：4H 大级别真硬位 + 15m EMA21同侧M/W + A25/B25/C50[1H二破21] + 清晰度 1.0%/0.5% 分档）
+ * 实时多周期前向自动扫描器（v6：4H 大级别真硬位 + 15m EMA21同侧M/W + A25/B25/C50[1H二破21] + 1.0%/0.5% 正式单 + 独立冷却的逆势 0.2% 试探单）
  * 不重绘的三个前提（改动时务必保留，见 check-trades.mjs）：
  *   1) 每根已收盘的 15m 依次判断，且只用已收盘的 15m；
  *   2) 高周期用 higherTfAsOf 还原，不看未来；
@@ -2498,23 +2512,31 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
   const c15 = timeframes['15m'] || [];
   if (c4.length < 210 || c1.length < 40 || c15.length < 85) return [];
 
+  const includeCounterProbe = options.includeCounterProbe !== false;
   const afterTs = Number(options.afterTs || 0);
+  const probeAfterTs = Number(options.probeAfterTs ?? afterTs);
   const existingKeys = new Set(options.existingKeys || []);
   const startIdNum = Number(options.startIdNum || 1);
+  const startProbeIdNum = Number(options.startProbeIdNum || 1);
+  const probeIdPrefix = String(options.probeIdPrefix || 'NP');
 
   const nowSec = Number(options.nowSec) || Math.floor(Date.now() / 1000);
   const c15Win = c15.slice(-900);
   const found = [];
   let blockUntilTs = afterTs;
+  let probeBlockUntilTs = probeAfterTs;
   let seq = startIdNum;
+  let probeSeq = startProbeIdNum;
 
   for (let idx = SCAN_WINDOW_15M - 1; idx < c15Win.length; idx += 1) {
     const curTs = c15Win[idx].time;
     const closeTs = curTs + BAR_15M;
-    if (closeTs > nowSec || curTs <= blockUntilTs) continue;
+    const allowFormal = curTs > blockUntilTs;
+    const allowProbe = includeCounterProbe && curTs > probeBlockUntilTs;
+    if (closeTs > nowSec || (!allowFormal && !allowProbe)) continue;
 
     const s15 = c15Win.slice(idx + 1 - SCAN_WINDOW_15M, idx + 1);
-    // 严格等价的因果剪枝：v5 A 批要求近 1 根 15m 收盘穿过 15m EMA21，未穿过时直接跳过高周期重算
+    // 严格等价的因果剪枝：A 批要求近 1 根 15m 收盘穿过 15m EMA21，未穿过时直接跳过高周期重算
     const e15Quick = calcEMA(s15, 21);
     const e15Map = new Map(e15Quick.map((x) => [x.time, x.value]));
     let hasRecentEmaCross = false;
@@ -2535,13 +2557,18 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     if (s4.length < 208 || s1.length < 36) continue;
 
     const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol);
-    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol);
+    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { allowFormal, allowProbe });
     if (!cand) continue;
 
     const bar4hTime = Math.floor(curTs / 14400) * 14400;
-    const dedupKey = `${symbol}:${bar4hTime}:${cand.side}`;
-    if (existingKeys.has(dedupKey)) {
-      blockUntilTs = Math.max(blockUntilTs, curTs + SAME_SWING_COOLDOWN_SEC);
+    const formalKey = `${symbol}:${bar4hTime}:${cand.side}`;
+    const dedupKey = cand.isCounterProbe ? `${formalKey}:P` : formalKey;
+    if (existingKeys.has(dedupKey) || (cand.isCounterProbe && existingKeys.has(formalKey))) {
+      if (cand.isCounterProbe) {
+        probeBlockUntilTs = Math.max(probeBlockUntilTs, curTs + SAME_SWING_COOLDOWN_SEC);
+      } else {
+        blockUntilTs = Math.max(blockUntilTs, curTs + SAME_SWING_COOLDOWN_SEC);
+      }
       continue;
     }
 
@@ -2556,7 +2583,8 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       initTranches.push({ tag: 'C', w: 0.50, ts: curTs, dt: dtStr, entry: Number(cand.entry.toFixed(4)), r: 0, res: '持仓中', closed: false, hitT1: false });
     }
 
-    const sig4 = [cand.isTrend ? '顺势' : '逆势'];
+    const sig4 = [cand.isTrend ? '顺势' : (cand.isCounterProbe ? '逆势试探(0.2%)' : '逆势')];
+    if (cand.missingReason) sig4.push(cand.missingReason);
     if (cand.hitEma200Overlap) sig4.push('叠EMA200');
     if (cand.hitEma21Overlap) sig4.push('叠EMA21');
     if (cand.ob4) sig4.push(cand.isLong ? '超卖' : '超买');
@@ -2572,8 +2600,12 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     const sideBuffs = (cand.side === 'SHORT' ? an.shortBuffs : an.longBuffs) || [];
     const hitBuffCount = sideBuffs.filter((b) => b.hit).length;
 
+    const tradeId = cand.isCounterProbe
+      ? `${probeIdPrefix}${String(probeSeq).padStart(2, '0')}`
+      : `N${String(seq).padStart(2, '0')}`;
+
     const rawTrade = {
-      id: `N${String(seq).padStart(2, '0')}`,
+      id: tradeId,
       symbol,
       source: 'LIVE',
       dedupKey,
@@ -2581,7 +2613,9 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       bar4hTime,
       dt: dtStr,
       side: cand.side,
-      regime: cand.isTrend ? '4H 顺势' : '4H 逆势',
+      regime: cand.isTrend ? '4H 顺势' : (cand.isCounterProbe ? '4H 逆势试探' : '4H 逆势'),
+      isCounterProbe: cand.isCounterProbe || undefined,
+      missingReason: cand.missingReason || undefined,
       combo: `${initTranches.map((tr) => tr.tag).join('+')} 分批`,
       riskAcctPct: cand.riskAcctPct,
       sizingTag: cand.sizingTag,
@@ -2612,19 +2646,73 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       riskPct: Number(cand.riskPct.toFixed(2)),
       rr1: Number(cand.rr1.toFixed(2)),
       rr2: Number(cand.rr2.toFixed(2)),
-      note: `${cand.sizingTag} · ${cand.matched.label} · 15m EMA21同侧${cand.patName} A批触发，按 A25/B25/C50(1H二破21) 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`,
+      note: cand.isCounterProbe
+        ? `逆势试探 0.2%（${cand.missingReason}，独立观察轨道不干扰正式单）· ${cand.matched.label} · 15m EMA21同侧${cand.patName} A批触发，按 A25/B25/C50(1H二破21) 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`
+        : `${cand.sizingTag} · ${cand.matched.label} · 15m EMA21同侧${cand.patName} A批触发，按 A25/B25/C50(1H二破21) 分批，T1(${cand.t1Label}) 减半推保本，T2(${cand.t2Label}) 全平。`,
     };
 
     const simulated = simulateTradeOutcome(rawTrade, c4, c15, { archive: options.archive, candles1h: c1, nowSec });
     found.push(simulated);
     existingKeys.add(dedupKey);
-    seq += 1;
 
-    // 同一波段不重复堆单：至少冷却 20 小时；未结束的单最多挡 28 小时
-    blockUntilTs = swingBlockUntil(simulated);
+    // 同一波段不重复堆单：正式单与逆势 0.2% 试探单各自独立冷却（互不阻塞）
+    if (cand.isCounterProbe) {
+      probeSeq += 1;
+      probeBlockUntilTs = swingBlockUntil(simulated);
+    } else {
+      seq += 1;
+      blockUntilTs = swingBlockUntil(simulated);
+    }
   }
 
   return found;
+}
+
+/** 统一按 1,000U 基准统计开单绩效（1.0%=10U / 0.5%=5U / 0.2%=2U） */
+export function computeTradeStats(trades = []) {
+  let closed = 0;
+  let open = 0;
+  let wins = 0;
+  let losses = 0;
+  let totalPnlU = 0;
+  let grossWinU = 0;
+  let grossLossU = 0;
+  let archiveCount = 0;
+  let liveCount = 0;
+  let probeCount = 0;
+
+  for (const t of trades || []) {
+    const riskPct = Number(t?.riskAcctPct);
+    const unitU = Number.isFinite(riskPct) && riskPct > 0 ? 10 * riskPct : 5;
+    const pnlU = (Number(t?.realizedR) || 0) * unitU;
+    totalPnlU += pnlU;
+    if (t?.source === 'LIVE') liveCount += 1;
+    else archiveCount += 1;
+    if (t?.isCounterProbe || riskPct <= 0.25) probeCount += 1;
+    if (t?.status === 'OPEN' || t?.status === 'OPEN_T1') {
+      open += 1;
+    } else {
+      closed += 1;
+      if (t.realizedR > 0) wins += 1;
+      else losses += 1;
+      if (pnlU > 0) grossWinU += pnlU;
+      else grossLossU += Math.abs(pnlU);
+    }
+  }
+
+  return {
+    total: (trades || []).length,
+    closed,
+    open,
+    wins,
+    losses,
+    winRatePct: closed ? Number(((wins / closed) * 100).toFixed(1)) : 0,
+    totalPnlU: Number(totalPnlU.toFixed(1)),
+    profitFactor: grossLossU > 0 ? Number((grossWinU / grossLossU).toFixed(2)) : (grossWinU > 0 ? 99 : 0),
+    archiveCount,
+    liveCount,
+    probeCount,
+  };
 }
 
 /**
@@ -2641,7 +2729,7 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
       trades: [],
       newLiveSignals: [],
       liveTrades: [],
-      stats: { total: 0, closed: 0, open: 0, wins: 0, losses: 0, winRatePct: 0, totalPnlU: 0, profitFactor: 0, archiveCount: 0, liveCount: 0 },
+      stats: computeTradeStats([]),
     };
   }
 
@@ -2661,69 +2749,44 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
     .map((t) => simulateTradeOutcome(t, c4, c15, { archive: options.archive, candles1h: c1, nowSec: options.nowSec }));
 
   const existingKeys = new Set([
-    ...archive.map((t) => `${symbol}:${t.bar4hTime}:${t.side}`),
-    ...persistedForSym.map((t) => t.dedupKey || `${symbol}:${t.bar4hTime}:${t.side}`),
+    ...archive.map((t) => t.dedupKey || `${symbol}:${t.bar4hTime}:${t.side}${t.isCounterProbe ? ':P' : ''}`),
+    ...persistedForSym.map((t) => t.dedupKey || `${symbol}:${t.bar4hTime}:${t.side}${t.isCounterProbe ? ':P' : ''}`),
   ]);
 
   const cutoffFromArchive = symbol === 'BTC'
     ? BTC_ARCHIVE_CUTOFF_TS
     : (archive.length ? CAUSAL_ARCHIVE_CUTOFF_TS : 0);
-  const persistedBlockTs = persistedForSym.reduce((m, t) => Math.max(m, swingBlockUntil(t)), 0);
-  const scanAfterTs = Math.max(cutoffFromArchive, persistedBlockTs);
-  const maxPersistedNum = persistedForSym.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
 
-  // 3) 自动前向扫描最新生成的 K 线
+  const formalPersisted = persistedForSym.filter((t) => !t.isCounterProbe);
+  const probePersisted = persistedForSym.filter((t) => t.isCounterProbe);
+  const persistedFormalBlockTs = formalPersisted.reduce((m, t) => Math.max(m, swingBlockUntil(t)), 0);
+  const persistedProbeBlockTs = probePersisted.reduce((m, t) => Math.max(m, swingBlockUntil(t)), 0);
+  const scanAfterTs = Math.max(cutoffFromArchive, persistedFormalBlockTs);
+  const scanProbeAfterTs = Math.max(cutoffFromArchive, persistedProbeBlockTs);
+
+  const maxFormalNum = formalPersisted.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
+  const maxProbeNum = probePersisted.reduce((m, t) => Math.max(m, Number(String(t.id || '').replace(/\D/g, '')) || 0), 0);
+
+  // 3) 自动前向扫描最新生成的 K 线（正式单与 0.2% 逆势试探单独立冷却轨道并行扫描）
   const newLiveSignals = options.scan === false ? [] : scanLiveForwardTrades(timeframes, symbol, {
     archive: options.archive,
+    includeCounterProbe: options.includeCounterProbe !== false,
     afterTs: scanAfterTs,
+    probeAfterTs: scanProbeAfterTs,
     existingKeys,
-    startIdNum: maxPersistedNum + 1,
+    startIdNum: maxFormalNum + 1,
+    startProbeIdNum: maxProbeNum + 1,
     nowSec: options.nowSec,
   });
 
   const allTrades = [...archive, ...persistedForSym, ...newLiveSignals]
     .sort((a, b) => a.ts - b.ts);
 
-  // 绩效统计（按 1,000U 基准：1.0% = 10U / 0.5% = 5U）
-  let closed = 0;
-  let open = 0;
-  let wins = 0;
-  let losses = 0;
-  let totalPnlU = 0;
-  let grossWinU = 0;
-  let grossLossU = 0;
-
-  for (const t of allTrades) {
-    const unitU = t.riskAcctPct >= 1.0 ? 10 : 5;
-    const pnlU = t.realizedR * unitU;
-    totalPnlU += pnlU;
-    if (t.status === 'OPEN' || t.status === 'OPEN_T1') {
-      open += 1;
-    } else {
-      closed += 1;
-      if (t.realizedR > 0) wins += 1;
-      else losses += 1;
-      if (pnlU > 0) grossWinU += pnlU;
-      else grossLossU += Math.abs(pnlU);
-    }
-  }
-
   return {
     trades: allTrades,
     newLiveSignals,
     liveTrades: [...persistedForSym, ...newLiveSignals].sort((a, b) => a.ts - b.ts),
-    stats: {
-      total: allTrades.length,
-      closed,
-      open,
-      wins,
-      losses,
-      winRatePct: closed > 0 ? Number(((wins / closed) * 100).toFixed(1)) : 0,
-      totalPnlU: Number(totalPnlU.toFixed(1)),
-      profitFactor: grossLossU > 0 ? Number((grossWinU / grossLossU).toFixed(2)) : (grossWinU > 0 ? 99 : 0),
-      archiveCount: archive.length,
-      liveCount: persistedForSym.length + newLiveSignals.length,
-    },
+    stats: computeTradeStats(allTrades),
   };
 }
 

@@ -328,13 +328,14 @@ export default function CryptoMiniOverview({
           const isShort = t.side === 'SHORT';
           const cx = xAt(idx);
           const cy = isShort ? Math.max(padTop + 4, yAt(b.high) - 4) : Math.min(padTop + plotH - 4, yAt(b.low) + 4);
+          const isProbe = Boolean(t.isCounterProbe);
           ctx.fillStyle = t.status === 'OPEN' || t.status === 'OPEN_T1'
-            ? '#f5b731'
+            ? (isProbe ? '#a78bfa' : '#f5b731')
             : t.realizedR > 0 ? '#2dd4bf' : '#f87171';
           ctx.strokeStyle = isLight ? '#ffffff' : '#0b111d';
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.arc(cx, cy, 2.8, 0, Math.PI * 2);
+          ctx.arc(cx, cy, isProbe ? 2.3 : 2.8, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
         }
