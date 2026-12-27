@@ -667,10 +667,40 @@ export default function CryptoKlinePanel({
       borderVisible: false,
       wickUpColor: '#26a69a',
       wickDownColor: '#ef5350',
+      priceLineVisible: false, // 关闭贯穿历史 K 线的整条默认虚线，只保留下方从最新 K 线向右延伸的短虚线
+      lastValueVisible: true,
       priceFormat: { type: 'price', precision: pf.precision, minMove: pf.minMove },
     }, 0);
     candleSeriesRef.current = candleSeries;
     candleSeries.setData(candles);
+
+    // 当前价短虚线：仅从最新一根 K 线向右连至价格轴，不覆盖左侧历史 K 线
+    if (latestCandle && typeof candleSeries.attachPrimitive === 'function') {
+      const rayColor = latestCandle.close >= latestCandle.open ? '#26a69a' : '#ef5350';
+      const rayRenderer = {
+        draw(target) {
+          const y = candleSeries.priceToCoordinate(latestCandle.close);
+          const x = chart.timeScale().timeToCoordinate(latestCandle.time);
+          if (y == null || x == null) return;
+          target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+            if (x >= mediaSize.width) return;
+            const startX = Math.max(0, x);
+            const py = Math.round(y) + 0.5;
+            context.save();
+            context.strokeStyle = rayColor;
+            context.lineWidth = 1;
+            context.setLineDash([3, 3]);
+            context.beginPath();
+            context.moveTo(startX, py);
+            context.lineTo(mediaSize.width, py);
+            context.stroke();
+            context.restore();
+          });
+        },
+      };
+      const rayView = { zOrder: () => 'normal', renderer: () => rayRenderer };
+      candleSeries.attachPrimitive({ paneViews: () => [rayView] });
+    }
 
     const ema21Map = new Map(displayEma21.map((x) => [x.time, x.value]));
     const ema200Map = new Map(displayEma200.map((x) => [x.time, x.value]));

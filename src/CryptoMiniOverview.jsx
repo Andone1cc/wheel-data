@@ -65,14 +65,6 @@ function buildOverviewZigZag(bars) {
   return pts;
 }
 
-function shortLevelKind(lv) {
-  if (lv.role === 'FLIP' || lv.kind === '支阻互换') return '互换';
-  if (lv.kind === '大前高') return '前高';
-  if (lv.kind === '大前低') return '前低';
-  if (lv.role === 'RES' || lv.kind === '箱体上沿') return '上沿';
-  return '下沿';
-}
-
 /**
  * 近 135 根 K 线走势概览副图（Canvas 高清 Retina 渲染）
  * 展示：迷你 K 线 + 波段高低点连线 + 4H 关键位水平线与简短文字标注 + EMA21/EMA200 + 当前视野高亮框 + 开单圆点。
@@ -183,7 +175,7 @@ export default function CryptoMiniOverview({
       ctx.fillRect(0, 0, w, h);
 
       const padLeft = 6;
-      const padRight = mobileMode ? 54 : 64;
+      const padRight = mobileMode ? 76 : 86;
       const padTop = 20;
       const padBot = 8;
       const plotW = Math.max(40, w - padLeft - padRight);
@@ -219,9 +211,9 @@ export default function CryptoMiniOverview({
         FLIP: isLight ? 'rgba(180, 83, 9, 0.38)' : 'rgba(245, 183, 49, 0.42)',
       };
       const roleTextColors = {
-        RES: isLight ? 'rgba(185, 28, 28, 0.85)' : 'rgba(252, 165, 165, 0.86)',
-        SUP: isLight ? 'rgba(4, 120, 87, 0.85)' : 'rgba(110, 231, 183, 0.86)',
-        FLIP: isLight ? 'rgba(161, 98, 7, 0.88)' : 'rgba(252, 211, 77, 0.88)',
+        RES: isLight ? '#b91c1c' : '#fca5a5',
+        SUP: isLight ? '#047857' : '#6ee7b7',
+        FLIP: isLight ? '#a16207' : '#fcd34d',
       };
       const levelYs = [];
       ctx.save();
@@ -325,34 +317,7 @@ export default function CryptoMiniOverview({
         ctx.restore();
       }
 
-      // 6) 4H 关键位简短文字标签（绘制在左侧内沿，自动防叠字，带半透明底胶囊确保清晰可读）
-      if (levelYs.length > 0) {
-        ctx.save();
-        ctx.font = '600 9.5px "IBM Plex Mono", "Noto Sans SC", sans-serif';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        const usedLabelYs = [];
-        // 优先保留高评分（箱体极值/触碰多）的标签，避免互挤
-        const byPrio = [...levelYs].sort((a, b) => (b.lv.score || 0) - (a.lv.score || 0));
-        for (const { lv, y } of byPrio) {
-          const preferBelow = y < padTop + 14;
-          const labelY = Math.max(padTop + 7, Math.min(padTop + plotH - 7, preferBelow ? y + 7 : y - 6));
-          if (usedLabelYs.some((uy) => Math.abs(uy - labelY) < 13)) continue;
-          usedLabelYs.push(labelY);
-
-          const text = `${shortLevelKind(lv)} ${formatCryptoPrice(lv.price, symbol)}`;
-          const tw = ctx.measureText(text).width;
-          const bx = padLeft + 3;
-          const by = labelY - 6.5;
-          ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.84)' : 'rgba(11, 17, 29, 0.78)';
-          ctx.fillRect(bx - 2, by, tw + 5, 13);
-          ctx.fillStyle = roleTextColors[lv.role] || roleTextColors.FLIP;
-          ctx.fillText(text, bx, labelY);
-        }
-        ctx.restore();
-      }
-
-      // 7) 开单小圆点（快速看清近 135 根波段上所有开单点位）
+      // 6) 开单小圆点（快速看清近 135 根波段上所有开单点位）
       if (Array.isArray(trades) && trades.length && tradeTfSec > 0) {
         const timeToIdx = new Map(bars.map((b, idx) => [b.time, idx]));
         for (const t of trades) {
@@ -375,18 +340,21 @@ export default function CryptoMiniOverview({
         }
       }
 
-      // 8) 最新价水平虚线 + 右侧高低/现价刻度
+      // 7) 当前价短虚线（仅从最后一根 K 线连至右侧轴，不穿过历史 K 线）
+      const lastBar = bars[count - 1];
       const yLast = Math.round(yAt(lastClose)) + 0.5;
+      const lastColor = lastBar.close >= lastBar.open ? '#26a69a' : '#ef5350';
       ctx.save();
-      ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.25)' : 'rgba(226, 232, 240, 0.25)';
+      ctx.strokeStyle = lastColor;
       ctx.lineWidth = 1;
-      ctx.setLineDash([2, 3]);
+      ctx.setLineDash([2, 2]);
       ctx.beginPath();
-      ctx.moveTo(padLeft, yLast);
+      ctx.moveTo(xAt(count - 1), yLast);
       ctx.lineTo(padLeft + plotW, yLast);
       ctx.stroke();
       ctx.restore();
 
+      // 8) 右侧独立价格轴栏：4H 关键位短标签（上/换/下 + 价格）+ 当前价胶囊，完全在 K 线外侧零遮挡
       ctx.strokeStyle = isLight ? '#e2e8f0' : 'rgba(148, 163, 184, 0.16)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -394,18 +362,66 @@ export default function CryptoMiniOverview({
       ctx.lineTo(padLeft + plotW + 0.5, h);
       ctx.stroke();
 
-      ctx.font = '500 9.5px "IBM Plex Mono", ui-monospace, monospace';
+      const axisX = padLeft + plotW + 4;
+      const axisW = padRight - 6;
+      const usedAxisYs = [];
+
+      // 先画当前价胶囊（最高优先级）
+      const curPriceY = Math.max(10, Math.min(h - 10, yLast));
+      usedAxisYs.push(curPriceY);
+      ctx.save();
+      ctx.fillStyle = lastColor;
+      ctx.fillRect(axisX - 2, curPriceY - 6.5, axisW + 2, 13);
+      ctx.font = '600 9.5px "IBM Plex Mono", ui-monospace, monospace';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      const axisX = padLeft + plotW + 5;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(formatCryptoPrice(lastClose, symbol), axisX + 1, curPriceY + 0.5);
+      ctx.restore();
+
+      // 再按优先级放置 4H 关键位短标签（单字前缀「上/换/下」+ 价格，精简紧凑不超栏宽）
+      const shortPrefix = (lv) => {
+        if (lv.role === 'FLIP' || lv.kind === '支阻互换') return '换';
+        if (lv.role === 'RES' || lv.kind === '箱体上沿' || lv.kind === '大前高') return '上';
+        return '下';
+      };
+      ctx.save();
+      ctx.font = '600 9px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const byPrio = [...levelYs].sort((a, b) => (b.lv.score || 0) - (a.lv.score || 0));
+      for (const { lv, y } of byPrio) {
+        let ty = Math.max(9, Math.min(h - 9, y));
+        // 若与现价胶囊仅差 1~3px，向远离现价方向微移以完整露出核心关键位（如上沿 50,874）
+        if (Math.abs(ty - curPriceY) < 12.5) {
+          ty = ty <= curPriceY ? Math.max(9, curPriceY - 13) : Math.min(h - 9, curPriceY + 13);
+        }
+        if (usedAxisYs.some((uy) => Math.abs(uy - ty) < 11.5)) continue;
+        usedAxisYs.push(ty);
+        // 左侧短连接刻度线指向水平关键位
+        ctx.strokeStyle = roleLineColors[lv.role] || roleLineColors.FLIP;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padLeft + plotW, Math.round(y) + 0.5);
+        ctx.lineTo(axisX - 1, Math.round(ty) + 0.5);
+        ctx.stroke();
+
+        ctx.fillStyle = roleTextColors[lv.role] || roleTextColors.FLIP;
+        const pTxt = formatCryptoPrice(lv.price, symbol).replace(/\.0+$/, '');
+        ctx.fillText(`${shortPrefix(lv)} ${pTxt}`, axisX, ty + 0.5);
+      }
+
+      // 若顶部/底部无关键位标签占用，则补上波段极值参考价
       const mutedText = isLight ? '#64748b' : '#94a3b8';
       ctx.fillStyle = mutedText;
-      ctx.fillText(formatCryptoPrice(rawHigh, symbol), axisX, padTop + 4);
-      ctx.fillText(formatCryptoPrice(rawLow, symbol), axisX, padTop + plotH - 4);
-
-      const clampLastY = Math.max(padTop + 16, Math.min(padTop + plotH - 16, yLast));
-      ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
-      ctx.fillText(formatCryptoPrice(lastClose, symbol), axisX, clampLastY);
+      ctx.font = '500 9px "IBM Plex Mono", ui-monospace, monospace';
+      if (!usedAxisYs.some((uy) => Math.abs(uy - 10) < 12)) {
+        ctx.fillText(formatCryptoPrice(rawHigh, symbol).replace(/\.0+$/, ''), axisX, 10);
+      }
+      if (!usedAxisYs.some((uy) => Math.abs(uy - (h - 9)) < 12)) {
+        ctx.fillText(formatCryptoPrice(rawLow, symbol).replace(/\.0+$/, ''), axisX, h - 9);
+      }
+      ctx.restore();
 
       ctx.restore();
     };
@@ -427,7 +443,7 @@ export default function CryptoMiniOverview({
     if (!onSelectBarIndex || !wrapRef.current) return;
     const rect = wrapRef.current.getBoundingClientRect();
     const padLeft = 6;
-    const padRight = mobileMode ? 54 : 64;
+    const padRight = mobileMode ? 76 : 86;
     const plotW = Math.max(40, rect.width - padLeft - padRight);
     const relX = e.clientX - rect.left - padLeft;
     if (relX < 0 || relX > plotW) return;
