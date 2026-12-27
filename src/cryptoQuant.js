@@ -363,8 +363,8 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
   };
 
   // 1) 当前活跃双底（W底① → 颈线高点 → W底②）：必须位于近 64 根下半区（≤45%），
-  //    中段须有明显反弹颈线（≥minBouncePct）、右脚须从颈线充分回踩（右脚幅 ≥ max(0.55%, 0.65×minBouncePct) 且 右脚÷左脚 ≥ 0.70），
-  //    允许右脚下影扫流动性刺破 ① 最多 0.5%（收盘仍须站回 ① 之上），且中段到右脚须有真实实体回落（≥0.35%）
+  //    中段须有明显反弹颈线（≥minBouncePct）、右脚须从颈线明显回踩（≥max(0.55%, 0.65×minBouncePct)），
+  //    且中段实体高点到右脚实体低点须有真实实体回落（≥max(0.35%, 0.4×minBouncePct)），杜绝横盘单针毛刺误判
   let doubleBottom = null;
   let bullDivergence = false;
   const minRightLegPct = Math.max(0.0055, minBouncePct * 0.65);
@@ -405,15 +405,14 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
       if (gap < 4 || gap > 30) continue;
       if ((l1.price - rangeLow) / rangeSpan > 0.45) continue;
       const diffPct = (l2.price - l1.price) / l1.price;
-      if (diffPct < -0.005 || diffPct > 0.012) continue;
+      if (diffPct < -0.002 || diffPct > 0.018) continue;
       if (candles[l2.index].close < l1.price) continue;
       const peak = findMidExtreme(l1.index, l2.index, true);
       if (!peak || peak.index <= l1.index || peak.index >= l2.index) continue;
       if (peak.price <= Math.max(candles[l1.index].high, candles[l2.index].high)) continue;
       const bouncePct = (peak.price - l1.price) / l1.price;
       const rightLegPct = (peak.price - l2.price) / peak.price;
-      const retraceRatio = bouncePct > 0 ? rightLegPct / bouncePct : 0;
-      if (bouncePct < minBouncePct || rightLegPct < minRightLegPct || retraceRatio < 0.70) continue;
+      if (bouncePct < minBouncePct || rightLegPct < minRightLegPct) continue;
       // 校验实体结构：避免单根长上影刺出造成的“横盘假颈线”
       let midMaxBody = -Infinity;
       for (let k = l1.index + 1; k < l2.index; k++) {
@@ -437,8 +436,6 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
         peak,
         l2,
         neckline: peak.price,
-        retraceRatio: Number(retraceRatio.toFixed(2)),
-        isLiquiditySweep: l2.price < l1.price,
         aboveEma21,
         higherSecondLow: l2.price >= l1.price,
         bullDivergence,
@@ -467,15 +464,14 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
       if (gap < 4 || gap > 30) continue;
       if ((h1.price - rangeLow) / rangeSpan < 0.55) continue;
       const diffPct = (h2.price - h1.price) / h1.price;
-      if (diffPct > 0.005 || diffPct < -0.012) continue;
+      if (diffPct > 0.002 || diffPct < -0.018) continue;
       if (candles[h2.index].close > h1.price) continue;
       const trough = findMidExtreme(h1.index, h2.index, false);
       if (!trough || trough.index <= h1.index || trough.index >= h2.index) continue;
       if (trough.price >= Math.min(candles[h1.index].low, candles[h2.index].low)) continue;
       const dropPct = (h1.price - trough.price) / h1.price;
       const rightLegPct = (h2.price - trough.price) / trough.price;
-      const retraceRatio = dropPct > 0 ? rightLegPct / dropPct : 0;
-      if (dropPct < minBouncePct || rightLegPct < minRightLegPct || retraceRatio < 0.70) continue;
+      if (dropPct < minBouncePct || rightLegPct < minRightLegPct) continue;
       let midMinBody = Infinity;
       for (let k = h1.index + 1; k < h2.index; k++) {
         midMinBody = Math.min(midMinBody, Math.min(candles[k].open, candles[k].close));
@@ -498,8 +494,6 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
         trough,
         h2,
         neckline: trough.price,
-        retraceRatio: Number(retraceRatio.toFixed(2)),
-        isLiquiditySweep: h2.price > h1.price,
         belowEma21,
         lowerSecondHigh: h2.price <= h1.price,
         bearDivergence,
@@ -2445,23 +2439,6 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
     const lastOsc15 = tf15.lastOsc?.value ?? 0;
     if (isLong ? lastOsc15 >= 28 : lastOsc15 <= -28) continue;
 
-    // v8 优化 2：禁止一步拉远 15m EMA21 追单（偏离 > 0.60% 直接放弃，实测 PF 仅 0.20）
-    const curEma15 = ema15ByTime.get(cur.time);
-    const entryDistEma21Pct = Number.isFinite(curEma15) && curEma15 > 0
-      ? ((isLong ? (entry - curEma15) : (curEma15 - entry)) / curEma15) * 100
-      : 0;
-    if (entryDistEma21Pct > 0.60) continue;
-
-    // v8 优化 3：15m 必须领先 1H 拐点（上一根已收盘 1H 不能已提前收在 1H EMA21 同侧，避免半山腰滞后追尾）
-    const closed1h = s1.filter((b) => b.time + 3600 <= closeTs);
-    const e1Arr = closed1h.length >= 21 ? calcEMA(closed1h, 21) : [];
-    const lastClosed1h = closed1h[closed1h.length - 1] || null;
-    const lastE1 = e1Arr.length ? e1Arr[e1Arr.length - 1].value : tf1.lastEma21;
-    const h1AlreadyAligned = Boolean(
-      lastClosed1h && Number.isFinite(lastE1) && (isLong ? lastClosed1h.close >= lastE1 : lastClosed1h.close <= lastE1)
-    );
-    if (h1AlreadyAligned) continue;
-
     // 2) 4H 大级别硬位置（仅认成熟的大波段前高/前低、多次确认支阻互换/箱体沿、4H EMA200；不认孤立 EMA21）
     const peak = isLong ? peakLow15 : peakHigh15;
     const hardLevels = [];
@@ -2553,6 +2530,9 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
 
     // 1H 双顶/双底（保留）与 C 批初始状态（需 1H M顶/W底右肩收破 1H EMA21，第一顶破 21 不进）
     const h1Pat = isLong ? tf1.pattern1h?.doubleBottom : tf1.pattern1h?.doubleTop;
+    const closed1h = s1.filter((b) => b.time + 3600 <= closeTs);
+    const e1Arr = closed1h.length >= 21 ? calcEMA(closed1h, 21) : [];
+    const lastE1 = e1Arr.length ? e1Arr[e1Arr.length - 1].value : tf1.lastEma21;
     const cAlready = is1hMTopCBatchTriggered(s1, closeTs, isLong, cur.time);
     const neckPrice = Number.isFinite(pat.neckline) ? pat.neckline : midPt.price;
     const bAlready = Boolean(neckPrice != null && (isLong ? entry > neckPrice : entry < neckPrice));
@@ -2562,14 +2542,12 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
       p1: { time: pt1.time, price: Number(pt1.price.toFixed(4)) },
       mid: { time: midPt.time, price: Number(midPt.price.toFixed(4)) },
       p2: { time: pt2.time, price: Number(pt2.price.toFixed(4)) },
-      retraceRatio: pat.retraceRatio,
-      isLiquiditySweep: pat.isLiquiditySweep || undefined,
     };
 
     const score = (isGradeA ? 10 : isTrend ? 6 : counterDualOk ? 3 : 1) + clarityHits + (h1Pat ? 1 : 0);
     candidates.push({
       side, isLong, isTrend, isCounterProbe, missingReason, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
-      pat, patName: isLong ? (pat.isLiquiditySweep ? '扫针W底' : 'W底') : (pat.isLiquiditySweep ? '扫针M顶' : 'M顶'), pattern15m,
+      pat, patName: isLong ? 'W底' : 'M顶', pattern15m,
       rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
       entry, sl, t1, t2, t1Label: '固定 1.5R 减半保本', t2Label: '固定 2.0R 全平',
       riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score,
