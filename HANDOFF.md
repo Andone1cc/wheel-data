@@ -3,6 +3,9 @@
 最后更新：2026-12-27 · Gemini
 
 ## 刚完成
+- **修复手机端切币偶发 `Load failed` 拉取失败 & 移动端 K 线加速兜底（`api/data.js`、`src/CryptoKlinePanel.jsx`）**：
+  - 后端 `/api/crypto-klines` 支持按周期指定条数（`limits=4h:800,1h:420,15m:580`）与 `compact=1` 紧凑数组格式（体积减小约 70%），并增加同参请求并发去重（`__cryptoKlineInflight`）、OKX 翻页限频单次重试、超时直切备用源（总超时预算收紧至 < 10s 适配 Vercel Hobby）。
+  - 前端默认只拉 `4h,1h,15m`（`5m` 按需点击懒加载，并保留原有 `change24hPct`），单币切换增加 `AbortController` + 请求序号防串台（切换已缓存币种即时清旧错），错误条内置一键 `↻ 重试`；`fetchCryptoKlines` 失败时自动以 `cache: 'no-store'` 重建连接重试，若移动 5G 仍重置到 Vercel 的连接则自动降级直连 OKX / Hyperliquid / Binance CORS 兜底出图；`⚡扫7币` 改为 2 并发限流。
 - **iPhone 17 Pro 专版手机端虚拟币 K 线 PWA（`/m` & `/crypto`）+ 双通道锁屏信号推送 + 15 分钟自动巡检**：
   - **独立轻量手机入口（`m.html`、`src/mobileCryptoMain.jsx`、`src/MobileCryptoApp.jsx`、`src/mobileCrypto.css`、`vite.config.mjs`）**：
     - 独立 Vite 入口 `dist/m.html`（入口包仅 `1.43 kB`，完全不加载 406 kB 的桌面期权代码），支持 `https://wheel-data.vercel.app/m` 与 `/crypto` 直达。

@@ -114,12 +114,220 @@ function formatCrosshairTime(time) {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
+const DEEP_KLINE_LIMITS = { '4h': 800, '1h': 420, '15m': 580, '5m': 380 };
+const SCAN_KLINE_LIMITS = { '4h': 300, '1h': 260, '15m': 260 };
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 14000, outerSignal = null) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+  const onOuterAbort = () => controller.abort(outerSignal?.reason || new Error('Aborted'));
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+    if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+  });
+}
+
+function unpackCompactTimeframes(rawTimeframes, isCompact) {
+  if (!rawTimeframes || typeof rawTimeframes !== 'object') return {};
+  const out = {};
+  for (const [iv, rows] of Object.entries(rawTimeframes)) {
+    if (!Array.isArray(rows)) continue;
+    if (isCompact || (rows.length > 0 && Array.isArray(rows[0]))) {
+      out[iv] = rows.map((r) => ({
+        time: Number(r[0]),
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volume: Number(r[5]) || 0,
+      }));
+    } else {
+      out[iv] = rows;
+    }
+  }
+  return out;
+}
+
+// 备用直连拉取（当移动 5G 偶发重置 Vercel 连接导致 Load failed 时，直接通过 CORS 拉取 OKX / Hyperliquid / Binance）
+async function fetchIntervalDirect(sym, iv, limit, outerSignal = null) {
+  const okxBarMap = { '4h': '4H', '1h': '1H', '15m': '15m', '5m': '5m' };
+  const msPerBar = { '4h': 4 * 3600000, '1h': 3600000, '15m': 900000, '5m': 300000 };
+  const capLimit = Math.min(600, Math.max(120, Number(limit) || 300));
+
+  const parseOkx = (rows) => {
+    const byTime = new Map();
+    for (const r of rows || []) {
+      const time = Math.floor(Number(r[0]) / 1000);
+      const close = Number(r[4]);
+      if (!Number.isFinite(time) || !Number.isFinite(close) || !(close > 0)) continue;
+      byTime.set(time, {
+        time,
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close,
+        volume: Number(r[5]) || 0,
+      });
+    }
+    return [...byTime.values()].sort((a, b) => a.time - b.time);
+  };
+
+  // 1. OKX Swap（支持全部 7 个永续合约含 XAU / XAG / HYPE）
+  try {
+    const instId = `${sym}-USDT-SWAP`;
+    const firstLimit = Math.min(300, capLimit);
+    const r = await fetchWithTimeout(
+      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${firstLimit}`,
+      { headers: { Accept: 'application/json' }, cache: 'no-store' },
+      5500,
+      outerSignal
+    );
+    if (r.ok) {
+      const j = await r.json();
+      if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
+        let rawRows = j.data;
+        if (capLimit > 300 && j.data.length >= 280) {
+          const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
+          if (Number.isFinite(oldestMs) && oldestMs > 0) {
+            try {
+              const r2 = await fetchWithTimeout(
+                `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${oldestMs}&limit=${Math.min(300, capLimit - 295)}`,
+                { headers: { Accept: 'application/json' }, cache: 'no-store' },
+                4500,
+                outerSignal
+              );
+              if (r2.ok) {
+                const j2 = await r2.json();
+                if (j2?.code === '0' && Array.isArray(j2.data)) rawRows = rawRows.concat(j2.data);
+              }
+            } catch {
+              // 首页已有 300 根足够先出图
+            }
+          }
+        }
+        return { candles: parseOkx(rawRows).slice(-capLimit), source: `直连 OKX (${instId})` };
+      }
+    }
+  } catch (e) {
+    if (outerSignal?.aborted) throw e;
+  }
+
+  // 2. Hyperliquid Perp
+  try {
+    const endTime = Date.now();
+    const startTime = endTime - (msPerBar[iv] || 3600000) * (capLimit + 5);
+    const r = await fetchWithTimeout(
+      'https://api.hyperliquid.xyz/info',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'candleSnapshot', req: { coin: sym, interval: iv, startTime, endTime } }),
+      },
+      5500,
+      outerSignal
+    );
+    if (r.ok) {
+      const arr = await r.json();
+      if (Array.isArray(arr) && arr.length >= 20) {
+        const candles = arr
+          .map((c) => ({
+            time: Math.floor(Number(c.t) / 1000),
+            open: Number(c.o),
+            high: Number(c.h),
+            low: Number(c.l),
+            close: Number(c.c),
+            volume: Number(c.v) || 0,
+          }))
+          .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+          .sort((a, b) => a.time - b.time)
+          .slice(-capLimit);
+        return { candles, source: `直连 Hyperliquid (${sym})` };
+      }
+    }
+  } catch (e) {
+    if (outerSignal?.aborted) throw e;
+  }
+
+  // 3. Binance Vision
+  try {
+    const r = await fetchWithTimeout(
+      `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(sym + 'USDT')}&interval=${iv}&limit=${capLimit}`,
+      { headers: { Accept: 'application/json' }, cache: 'no-store' },
+      5500,
+      outerSignal
+    );
+    if (r.ok) {
+      const arr = await r.json();
+      if (Array.isArray(arr) && arr.length >= 20) {
+        const candles = arr
+          .map((k) => ({
+            time: Math.floor(Number(k[0]) / 1000),
+            open: Number(k[1]),
+            high: Number(k[2]),
+            low: Number(k[3]),
+            close: Number(k[4]),
+            volume: Number(k[5]) || 0,
+          }))
+          .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+          .sort((a, b) => a.time - b.time);
+        return { candles, source: `直连 Binance (${sym}USDT)` };
+      }
+    }
+  } catch (e) {
+    if (outerSignal?.aborted) throw e;
+  }
+
+  throw new Error(`${sym} ${iv} 直连拉取失败`);
+}
+
+async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSignal = null) {
+  const sym = String(symbol || 'BTC').toUpperCase();
+  const settled = await Promise.allSettled(
+    intervals.map((iv) => fetchIntervalDirect(sym, iv, limitsByIv?.[iv] || 300, outerSignal))
+  );
+  const timeframes = {};
+  let primarySource = '';
+  settled.forEach((r, idx) => {
+    if (r.status === 'fulfilled' && r.value?.candles?.length) {
+      timeframes[intervals[idx]] = r.value.candles;
+      if (!primarySource) primarySource = r.value.source;
+    }
+  });
+  if (!Object.keys(timeframes).length) {
+    throw new Error('备用直连也未返回数据');
+  }
+  const refBars = timeframes['1h'] || timeframes['15m'] || timeframes['4h'] || timeframes['5m'] || [];
+  const price = refBars[refBars.length - 1]?.close ?? null;
+  let change24hPct = null;
+  if (timeframes['1h']?.length >= 25 && price > 0) {
+    const prev = timeframes['1h'][timeframes['1h'].length - 25].close;
+    if (prev > 0) change24hPct = ((price - prev) / prev) * 100;
+  } else if (timeframes['4h']?.length >= 7 && price > 0) {
+    const prev = timeframes['4h'][timeframes['4h'].length - 7].close;
+    if (prev > 0) change24hPct = ((price - prev) / prev) * 100;
+  }
+  return {
+    symbol: sym,
+    price,
+    change24hPct,
+    source: primarySource,
+    timeframes,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 // 服务器开单存档；接口不可用（或币种不在存档范围）时返回 null，页面退回本机记录
 async function fetchServerTrades(symbol) {
   try {
-    const res = await fetch(`${getApiBase()}/api/crypto-trades?symbol=${encodeURIComponent(symbol)}`, {
-      signal: AbortSignal.timeout(20000),
-    });
+    const res = await fetchWithTimeout(`${getApiBase()}/api/crypto-trades?symbol=${encodeURIComponent(symbol)}`, {}, 15000);
     const data = await res.json();
     return res.ok && Array.isArray(data?.trades) && data.updatedAt ? data : null;
   } catch {
@@ -127,28 +335,82 @@ async function fetchServerTrades(symbol) {
   }
 }
 
-async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], refresh = false, limit = 800) {
+async function fetchCryptoKlines(
+  symbol,
+  intervals = ['4h', '1h', '15m'],
+  refresh = false,
+  limitOrMap = DEEP_KLINE_LIMITS,
+  outerSignal = null
+) {
   const base = getApiBase();
-  const q = new URLSearchParams({
-    symbol: String(symbol || 'BTC').toUpperCase(),
-    intervals: intervals.join(','),
-    limit: String(limit),
-  });
-  if (refresh) q.set('refresh', '1');
-  const res = await fetch(`${base}/api/crypto-klines?${q.toString()}`, {
-    signal: AbortSignal.timeout(20000),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.timeframes) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+  const sym = String(symbol || 'BTC').toUpperCase();
+  const isMap = typeof limitOrMap === 'object' && limitOrMap !== null;
+  const limitsMap = isMap
+    ? limitOrMap
+    : Object.fromEntries(intervals.map((iv) => [iv, Number(limitOrMap) || 600]));
+
+  const buildUrl = (retryTag = 0) => {
+    const q = new URLSearchParams({
+      symbol: sym,
+      intervals: intervals.join(','),
+      compact: '1',
+    });
+    if (isMap) {
+      q.set('limits', intervals.map((iv) => `${iv}:${limitsMap[iv] || 400}`).join(','));
+    } else {
+      q.set('limit', String(Number(limitOrMap) || 600));
+    }
+    if (refresh) q.set('refresh', '1');
+    if (retryTag > 0) q.set('_r', String(retryTag));
+    return `${base}/api/crypto-klines?${q.toString()}`;
+  };
+
+  let lastErr = null;
+  // 最多尝试 2 次站内接口（第 2 次用 no-store + _r 绕开 iOS Safari 5G 失效 HTTP/2 复用连接）
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
+    try {
+      const res = await fetchWithTimeout(
+        buildUrl(attempt),
+        attempt > 0 ? { cache: 'no-store' } : {},
+        attempt === 0 ? 12000 : 14000,
+        outerSignal
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.timeframes && Object.keys(data.timeframes).length) {
+        return {
+          ...data,
+          timeframes: unpackCompactTimeframes(data.timeframes, Boolean(data.compact)),
+        };
+      }
+      lastErr = new Error(data?.error || `HTTP ${res.status}`);
+      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        break;
+      }
+    } catch (e) {
+      if (outerSignal?.aborted) throw e;
+      lastErr = e;
+    }
+    if (attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
   }
-  return data;
+
+  // 若移动网络偶发重置到 Vercel 的连接（iOS Safari "Load failed"），自动降级直连交易所 CORS 兜底
+  if (!outerSignal?.aborted) {
+    try {
+      return await fetchCryptoKlinesDirect(sym, intervals, limitsMap, outerSignal);
+    } catch {
+      // 直连也失败则抛出主接口错误
+    }
+  }
+  throw lastErr || new Error('网络异常，请点击重试');
 }
 
 // 服务器全 7 标的信号动态与在途持仓汇总
 async function fetchCryptoAlerts() {
   try {
-    const res = await fetch(`${getApiBase()}/api/crypto-alerts`, { signal: AbortSignal.timeout(12000) });
+    const res = await fetchWithTimeout(`${getApiBase()}/api/crypto-alerts`, {}, 12000);
     const data = await res.json();
     return res.ok && data ? data : null;
   } catch {
@@ -158,7 +420,7 @@ async function fetchCryptoAlerts() {
 
 async function fetchNotifySummary() {
   try {
-    const res = await fetch(`${getApiBase()}/api/crypto-notify`, { signal: AbortSignal.timeout(8000) });
+    const res = await fetchWithTimeout(`${getApiBase()}/api/crypto-notify`, {}, 8000);
     const data = await res.json();
     return res.ok && data ? data : null;
   } catch {
@@ -240,6 +502,14 @@ export default function CryptoKlinePanel({
   const pointerDownRef = useRef(false);
   const layersRef = useRef(null);
   const pendingJumpRef = useRef(null);
+  const loadReqIdRef = useRef(0);
+  const loadAbortRef = useRef(null);
+  const timeframeRef = useRef(timeframe);
+  const failedTfRef = useRef(new Set());
+
+  useEffect(() => {
+    timeframeRef.current = timeframe;
+  }, [timeframe]);
 
   const updateEquity = (val) => {
     const n = Math.max(0, Number(val) || 0);
@@ -268,28 +538,79 @@ export default function CryptoKlinePanel({
     if (notify) setNotifyStatus(notify);
   }, []);
 
-  const loadSymbol = useCallback(async (sym, refresh = false) => {
+  const loadSymbol = useCallback(async (sym, refresh = false, onlyIntervals = null) => {
     const clean = String(sym || 'BTC').trim().toUpperCase().replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '');
     if (!clean) return;
+    if (loadAbortRef.current) {
+      try { loadAbortRef.current.abort(); } catch { /* ignore */ }
+    }
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+
+    if (refresh || !onlyIntervals) {
+      failedTfRef.current.delete(`${clean}:5m`);
+    }
+
+    const intervals = Array.isArray(onlyIntervals) && onlyIntervals.length
+      ? onlyIntervals
+      : (timeframeRef.current === '5m' ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m']);
+
     setSymbol(clean);
     setError('');
     setLoadingSym(clean);
     try {
       const [payload, serverData] = await Promise.all([
-        fetchCryptoKlines(clean, ['4h', '1h', '15m', '5m'], refresh, 800),
-        refresh ? fetchServerTrades(clean) : Promise.resolve(undefined),
+        fetchCryptoKlines(clean, intervals, refresh, DEEP_KLINE_LIMITS, controller.signal),
+        refresh && !onlyIntervals ? fetchServerTrades(clean) : Promise.resolve(undefined),
       ]);
-      setDataMap((prev) => ({ ...prev, [clean]: { ...payload, _deepLoaded: true } }));
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
+      setDataMap((prev) => {
+        const existing = prev[clean];
+        return {
+          ...prev,
+          [clean]: {
+            ...(existing || {}),
+            ...payload,
+            change24hPct: payload.change24hPct ?? existing?.change24hPct ?? null,
+            timeframes: { ...(existing?.timeframes || {}), ...(payload.timeframes || {}) },
+            _deepLoaded: onlyIntervals ? Boolean(existing?._deepLoaded ?? true) : true,
+          },
+        };
+      });
       if (refresh && serverData) {
         setServerTrades((prev) => ({ ...prev, [clean]: serverData }));
       }
-      if (refresh) refreshAlertsFeed();
+      if (refresh && !onlyIntervals) refreshAlertsFeed();
     } catch (e) {
-      setError(`${clean} K 线加载失败：${e.message}`);
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted || e?.name === 'AbortError') return;
+      if (onlyIntervals?.length === 1) {
+        failedTfRef.current.add(`${clean}:${onlyIntervals[0]}`);
+      }
+      setError(`${clean} K 线加载失败：${e?.message || '网络异常'}`);
     } finally {
-      setLoadingSym('');
+      if (reqId === loadReqIdRef.current) {
+        setLoadingSym('');
+      }
     }
   }, [refreshAlertsFeed]);
+
+  // 切换币种时立即清理旧报错并中止未完成的前序请求，避免旧币失败覆盖新币界面
+  const selectSymbol = useCallback((sym) => {
+    const clean = String(sym || 'BTC').trim().toUpperCase().replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '');
+    if (!clean) return;
+    if (dataMap[clean]?._deepLoaded) {
+      if (loadAbortRef.current) {
+        try { loadAbortRef.current.abort(); } catch { /* ignore */ }
+      }
+      loadReqIdRef.current += 1;
+      setLoadingSym('');
+      setError('');
+      setSymbol(clean);
+    } else {
+      loadSymbol(clean, false);
+    }
+  }, [dataMap, loadSymbol]);
 
   // 首次进入自动拉取默认标的（支持推送通知深链 ?symbol=ETH&trade=N02）
   useEffect(() => {
@@ -312,7 +633,7 @@ export default function CryptoKlinePanel({
     return () => clearInterval(timer);
   }, [active, mobileMode, refreshAlertsFeed]);
 
-  // 静默轮询：新 K 线生成后自动续标开单点（页面隐藏或正在拖拽时跳过）
+  // 静默轮询：新 K 线生成后自动续标开单点（页面隐藏或正在拖拽时跳过；非 5m 视图不额外拉 5m 省流量）
   const hasDeepData = Boolean(dataMap[symbol]?._deepLoaded);
   useEffect(() => {
     if (!active || !hasDeepData) return undefined;
@@ -320,7 +641,8 @@ export default function CryptoKlinePanel({
     const timer = setInterval(async () => {
       if (document.hidden || pointerDownRef.current) return;
       try {
-        const payload = await fetchCryptoKlines(symbol, ['4h', '1h', '15m', '5m'], false, 800);
+        const pollIvs = timeframeRef.current === '5m' ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m'];
+        const payload = await fetchCryptoKlines(symbol, pollIvs, false, DEEP_KLINE_LIMITS);
         if (cancelled || pointerDownRef.current) return;
         setDataMap((prev) => ({
           ...prev,
@@ -383,24 +705,31 @@ export default function CryptoKlinePanel({
     };
   }, []);
 
-  // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 与 AI 决策雷达）
+  // 一键并发扫描全部 7 个核心标的（4H + 1H + 15m 叠 Buff 与 AI 决策雷达；分批限流避免挤爆移动网络/OKX）
   const scanAllWatchlist = async () => {
     if (scanLoading) return;
     setScanLoading(true);
     setError('');
     const syms = watchlist.map((w) => w.symbol);
     const next = { ...dataMap };
-    const batchSize = 4;
+    const batchSize = 2;
+    let okCount = 0;
     for (let i = 0; i < syms.length; i += batchSize) {
       const batch = syms.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         batch.map((s) => {
           const isCur = s === symbol;
-          return fetchCryptoKlines(s, isCur ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m'], false, isCur ? 800 : 300);
+          return fetchCryptoKlines(
+            s,
+            isCur && timeframeRef.current === '5m' ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m'],
+            false,
+            isCur ? DEEP_KLINE_LIMITS : SCAN_KLINE_LIMITS
+          );
         })
       );
       settled.forEach((res, idx) => {
         if (res.status === 'fulfilled') {
+          okCount += 1;
           const s = batch[idx];
           const prevTf = next[s]?.timeframes || {};
           const mergedTf = { ...prevTf };
@@ -412,11 +741,13 @@ export default function CryptoKlinePanel({
           next[s] = {
             ...res.value,
             timeframes: mergedTf,
+            _deepLoaded: Boolean(next[s]?._deepLoaded || s === symbol),
           };
         }
       });
     }
     setDataMap(next);
+    if (okCount === 0) setError('全币种扫描失败，请检查网络后重试');
     setScanLoading(false);
   };
 
@@ -537,14 +868,16 @@ export default function CryptoKlinePanel({
     );
   }, [accountEquity, effectiveRiskPct, activePlan, activeStopPrice]);
 
-  // 若切换到 5m 时还没拉过 5m，或从扫描列表切进来只有 300 根浅历史，自动补拉完整 800 根（确保 EMA200 长回溯贯通）
+  // 若切换到 5m 时还没拉过 5m（按需懒加载），或从扫描列表切进来只有浅历史，自动补拉
   useEffect(() => {
     if (!active || !symbol) return;
     const payload = dataMap[symbol];
     if (!payload || loadingSym) return;
     const hasTf = Boolean(payload.timeframes?.[timeframe]?.length);
-    if (!hasTf || !payload._deepLoaded) {
+    if (!payload._deepLoaded) {
       loadSymbol(symbol, false);
+    } else if (!hasTf && !failedTfRef.current.has(`${symbol}:${timeframe}`)) {
+      loadSymbol(symbol, false, [timeframe]);
     }
   }, [active, symbol, timeframe, dataMap, loadingSym, loadSymbol]);
 
@@ -1633,8 +1966,7 @@ export default function CryptoKlinePanel({
       return;
     }
     if (mobileMode) setMobileTab('plan');
-    if (dataMap[clean]) setSymbol(clean);
-    else loadSymbol(clean, false);
+    selectSymbol(clean);
   };
 
   return (
@@ -1707,7 +2039,7 @@ export default function CryptoKlinePanel({
                   type="button"
                   role="tab"
                   aria-selected={isSel}
-                  onClick={() => (dataMap[item.symbol] ? setSymbol(item.symbol) : loadSymbol(item.symbol, false))}
+                  onClick={() => selectSymbol(item.symbol)}
                   className={`crypto-m-coin-pill${isSel ? ' active' : ''}`}
                 >
                   <span className="coin-dot" style={{ background: item.color }} />
@@ -1862,7 +2194,7 @@ export default function CryptoKlinePanel({
                   <button
                     key={item.symbol}
                     type="button"
-                    onClick={() => (dataMap[item.symbol] ? setSymbol(item.symbol) : loadSymbol(item.symbol, false))}
+                    onClick={() => selectSymbol(item.symbol)}
                     className={`crypto-coin-card${isSel ? ' active' : ''}`}
                   >
                     <div className="crypto-coin-top">
@@ -1894,8 +2226,39 @@ export default function CryptoKlinePanel({
       )}
 
       {error && (
-        <div style={{ margin: mobileMode ? '0 10px' : 0, padding: '10px 14px', borderRadius: 10, background: 'rgba(248,113,113,0.12)', border: '1px solid rgba(248,113,113,0.35)', color: '#f87171', fontSize: 12 }}>
-          {error}
+        <div
+          style={{
+            margin: mobileMode ? '0 10px' : 0,
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'rgba(248,113,113,0.12)',
+            border: '1px solid rgba(248,113,113,0.35)',
+            color: '#f87171',
+            fontSize: 12,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => loadSymbol(symbol, true)}
+            style={{
+              flexShrink: 0,
+              padding: '4px 10px',
+              borderRadius: 7,
+              border: '1px solid rgba(248,113,113,0.5)',
+              background: 'rgba(248,113,113,0.16)',
+              color: '#fecaca',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            ↻ 重试
+          </button>
         </div>
       )}
 

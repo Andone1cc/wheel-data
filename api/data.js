@@ -3152,10 +3152,12 @@ async function runCnOptionPrecloseSync(symbol) {
 async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
   const okxBarMap = { '4h': '4H', '1h': '1H', '15m': '15m', '5m': '5m' };
   const msPerBar = { '4h': 4 * 3600000, '1h': 3600000, '15m': 900000, '5m': 300000 };
-  const ttlMap = { '4h': 60000, '1h': 45000, '15m': 20000, '5m': 15000 };
+  const ttlMap = { '4h': 90000, '1h': 60000, '15m': 25000, '5m': 15000 };
 
   if (!globalThis.__cryptoKlineCache) globalThis.__cryptoKlineCache = new Map();
+  if (!globalThis.__cryptoKlineInflight) globalThis.__cryptoKlineInflight = new Map();
   const cache = globalThis.__cryptoKlineCache;
+  const inflight = globalThis.__cryptoKlineInflight;
 
   const parseOkx = (rows) => {
     const byTime = new Map();
@@ -3175,119 +3177,159 @@ async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
     return [...byTime.values()].sort((a, b) => a.time - b.time);
   };
 
+  const fetchOkxHistoryPage = async (instId, bar, afterCursor, pageLimit) => {
+    const url = `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${bar}&after=${encodeURIComponent(String(afterCursor))}&limit=${pageLimit}`;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const resp = await fetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
+          signal: AbortSignal.timeout(attempt === 0 ? 3200 : 2500),
+        });
+        if (resp.ok) {
+          const json = await resp.json();
+          if (json?.code === '0' && Array.isArray(json.data) && json.data.length) {
+            return json.data;
+          }
+        }
+      } catch {
+        // retry once on transient network/429 blip
+      }
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 160));
+    }
+    return [];
+  };
+
   const ck = `${sym}:${iv}:${limit}`;
   const hit = cache.get(ck);
   if (!force && hit && Date.now() - hit.ts < (ttlMap[iv] || 30000)) {
     return { ...hit.val, cached: true };
   }
-  const errs = [];
-  // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根并发翻页补齐，最高 900 根确保 EMA200 长历史贯通)
-  for (const suffix of ['-USDT-SWAP', '-USDT']) {
-    try {
-      const instId = `${sym}${suffix}`;
-      const firstLimit = Math.min(300, limit);
-      const r = await fetch(
-        `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${firstLimit}`,
-        { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
-      );
-      if (r.ok) {
-        const j = await r.json();
-        if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
-          let rawRows = j.data;
-          if (limit > 300 && j.data.length >= 280) {
-            const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
-            const barMs = msPerBar[iv] || 3600000;
-            if (Number.isFinite(oldestMs) && oldestMs > 0) {
-              const extraPages = Math.min(2, Math.ceil((limit - 300) / 300));
-              const pageTasks = [];
-              for (let p = 0; p < extraPages; p += 1) {
-                // 留 5 根重叠容错，parseOkx 按时间戳自动去重，确保页间无缝衔接
-                const afterCursor = p === 0 ? oldestMs : (oldestMs - p * 295 * barMs);
-                const pageLimit = Math.min(300, Math.max(60, limit - 300 - p * 295 + 15));
-                pageTasks.push(
-                  fetch(
-                    `https://www.okx.com/api/v5/market/history-candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&after=${encodeURIComponent(String(afterCursor))}&limit=${pageLimit}`,
-                    { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
-                  )
-                    .then((resp) => (resp.ok ? resp.json() : null))
-                    .then((json) => (json?.code === '0' && Array.isArray(json.data) ? json.data : []))
-                    .catch(() => [])
-                );
-              }
-              const extraResults = await Promise.all(pageTasks);
-              for (const rows of extraResults) {
-                if (rows.length) rawRows = rawRows.concat(rows);
+  if (!force && inflight.has(ck)) {
+    return inflight.get(ck);
+  }
+
+  const run = (async () => {
+    const errs = [];
+    // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根并发翻页补齐，最高 900 根确保 EMA200 长历史贯通)
+    for (const suffix of ['-USDT-SWAP', '-USDT']) {
+      try {
+        const instId = `${sym}${suffix}`;
+        const firstLimit = Math.min(300, limit);
+        const r = await fetch(
+          `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBarMap[iv]}&limit=${firstLimit}`,
+          { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(3500) }
+        );
+        if (r.ok) {
+          const j = await r.json();
+          if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
+            let rawRows = j.data;
+            if (limit > 300 && j.data.length >= 280) {
+              const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
+              const barMs = msPerBar[iv] || 3600000;
+              if (Number.isFinite(oldestMs) && oldestMs > 0) {
+                const extraPages = Math.min(2, Math.ceil((limit - 300) / 300));
+                const pageTasks = [];
+                for (let p = 0; p < extraPages; p += 1) {
+                  // 留 5 根重叠容错，parseOkx 按时间戳自动去重，确保页间无缝衔接
+                  const afterCursor = p === 0 ? oldestMs : (oldestMs - p * 295 * barMs);
+                  const pageLimit = Math.min(300, Math.max(60, limit - 300 - p * 295 + 15));
+                  pageTasks.push(fetchOkxHistoryPage(instId, okxBarMap[iv], afterCursor, pageLimit));
+                }
+                const extraResults = await Promise.all(pageTasks);
+                for (const rows of extraResults) {
+                  if (rows.length) rawRows = rawRows.concat(rows);
+                }
               }
             }
+            const candles = parseOkx(rawRows).slice(-limit);
+            const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
+            cache.set(ck, { ts: Date.now(), val });
+            return { ...val, cached: false };
           }
-          const candles = parseOkx(rawRows).slice(-limit);
-          const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
+          // 仅当合约不存在或条数不足时才继续尝试现货 -USDT；若限频/报错直接切备用源
+          if (j?.code && j.code !== '0' && j.code !== '51001') {
+            errs.push(`OKX${suffix}: code=${j.code}`);
+            break;
+          }
+        } else if (r.status === 429 || r.status >= 500) {
+          errs.push(`OKX${suffix}: HTTP ${r.status}`);
+          break;
+        }
+      } catch (e) {
+        errs.push(`OKX${suffix}: ${e.message}`);
+        // 网络/超时直接切备用源，避免双倍消耗 Vercel 10 秒函数预算
+        break;
+      }
+    }
+    // 2. Hyperliquid Perp API
+    try {
+      const endTime = Date.now();
+      const startTime = endTime - (msPerBar[iv] * (limit + 5));
+      const r = await fetch('https://api.hyperliquid.xyz/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_USER_AGENT },
+        body: JSON.stringify({ type: 'candleSnapshot', req: { coin: sym, interval: iv, startTime, endTime } }),
+        signal: AbortSignal.timeout(2800),
+      });
+      if (r.ok) {
+        const arr = await r.json();
+        if (Array.isArray(arr) && arr.length >= 20) {
+          const candles = arr
+            .map((c) => ({
+              time: Math.floor(Number(c.t) / 1000),
+              open: Number(c.o),
+              high: Number(c.h),
+              low: Number(c.l),
+              close: Number(c.c),
+              volume: Number(c.v) || 0,
+            }))
+            .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+            .sort((a, b) => a.time - b.time)
+            .slice(-limit);
+          const val = { interval: iv, candles, source: `Hyperliquid (${sym})` };
           cache.set(ck, { ts: Date.now(), val });
           return { ...val, cached: false };
         }
       }
-    } catch (e) { errs.push(`OKX${suffix}: ${e.message}`); }
-  }
-  // 2. Hyperliquid Perp API
-  try {
-    const endTime = Date.now();
-    const startTime = endTime - (msPerBar[iv] * (limit + 5));
-    const r = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_USER_AGENT },
-      body: JSON.stringify({ type: 'candleSnapshot', req: { coin: sym, interval: iv, startTime, endTime } }),
-      signal: AbortSignal.timeout(5500),
-    });
-    if (r.ok) {
-      const arr = await r.json();
-      if (Array.isArray(arr) && arr.length >= 20) {
-        const candles = arr
-          .map((c) => ({
-            time: Math.floor(Number(c.t) / 1000),
-            open: Number(c.o),
-            high: Number(c.h),
-            low: Number(c.l),
-            close: Number(c.c),
-            volume: Number(c.v) || 0,
-          }))
-          .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
-          .sort((a, b) => a.time - b.time)
-          .slice(-limit);
-        const val = { interval: iv, candles, source: `Hyperliquid (${sym})` };
-        cache.set(ck, { ts: Date.now(), val });
-        return { ...val, cached: false };
+    } catch (e) { errs.push(`HL: ${e.message}`); }
+    // 3. Binance Vision Spot fallback
+    try {
+      const r = await fetch(
+        `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(sym + 'USDT')}&interval=${iv}&limit=${limit}`,
+        { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(2800) }
+      );
+      if (r.ok) {
+        const arr = await r.json();
+        if (Array.isArray(arr) && arr.length >= 20) {
+          const candles = arr
+            .map((k) => ({
+              time: Math.floor(Number(k[0]) / 1000),
+              open: Number(k[1]),
+              high: Number(k[2]),
+              low: Number(k[3]),
+              close: Number(k[4]),
+              volume: Number(k[5]) || 0,
+            }))
+            .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+            .sort((a, b) => a.time - b.time);
+          const val = { interval: iv, candles, source: `Binance (${sym}USDT)` };
+          cache.set(ck, { ts: Date.now(), val });
+          return { ...val, cached: false };
+        }
       }
-    }
-  } catch (e) { errs.push(`HL: ${e.message}`); }
-  // 3. Binance Vision Spot fallback
-  try {
-    const r = await fetch(
-      `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(sym + 'USDT')}&interval=${iv}&limit=${limit}`,
-      { headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(5500) }
-    );
-    if (r.ok) {
-      const arr = await r.json();
-      if (Array.isArray(arr) && arr.length >= 20) {
-        const candles = arr
-          .map((k) => ({
-            time: Math.floor(Number(k[0]) / 1000),
-            open: Number(k[1]),
-            high: Number(k[2]),
-            low: Number(k[3]),
-            close: Number(k[4]),
-            volume: Number(k[5]) || 0,
-          }))
-          .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
-          .sort((a, b) => a.time - b.time);
-        const val = { interval: iv, candles, source: `Binance (${sym}USDT)` };
-        cache.set(ck, { ts: Date.now(), val });
-        return { ...val, cached: false };
-      }
-    }
-  } catch (e) { errs.push(`Binance: ${e.message}`); }
+    } catch (e) { errs.push(`Binance: ${e.message}`); }
 
-  if (hit?.val) return { ...hit.val, cached: true, stale: true };
-  throw new Error(`未获取到 ${sym} ${iv} K 线（${errs.slice(0, 2).join('; ')}）`);
+    if (hit?.val) return { ...hit.val, cached: true, stale: true };
+    throw new Error(`未获取到 ${sym} ${iv} K 线（${errs.slice(0, 2).join('; ')}）`);
+  })();
+
+  if (!force) {
+    inflight.set(ck, run);
+    run.finally(() => {
+      if (inflight.get(ck) === run) inflight.delete(ck);
+    });
+  }
+  return run;
 }
 
 // ══════════════════════════════════════════════════
@@ -4776,12 +4818,26 @@ module.exports = async function handler(req, res) {
     const sym = rawSym.replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '') || 'ETH';
     const limit = Math.min(900, Math.max(60, Number(url.searchParams.get('limit')) || 800));
     const force = url.searchParams.get('refresh') === '1';
+    const compact = url.searchParams.get('compact') === '1';
     const allowed = new Set(['4h', '1h', '15m', '5m']);
     const rawIntervals = url.searchParams.get('intervals') || url.searchParams.get('interval') || '4h,1h,15m';
     const intervals = [...new Set(rawIntervals.split(',').map((s) => s.trim().toLowerCase()).filter((s) => allowed.has(s)))];
     if (!intervals.length) intervals.push('4h', '1h', '15m');
 
-    const fetchSingleInterval = (iv) => fetchCryptoKlineInterval(sym, iv, limit, force);
+    // 支持按周期指定不同条数：limits=4h:800,1h:420,15m:580（减少非必要翻页与移动端传输体积）
+    const limitByIv = {};
+    const rawLimits = String(url.searchParams.get('limits') || '');
+    if (rawLimits) {
+      for (const part of rawLimits.split(',')) {
+        const [k, v] = part.split(':').map((s) => s.trim().toLowerCase());
+        const n = Number(v);
+        if (allowed.has(k) && Number.isFinite(n) && n > 0) {
+          limitByIv[k] = Math.min(900, Math.max(60, Math.round(n)));
+        }
+      }
+    }
+
+    const fetchSingleInterval = (iv) => fetchCryptoKlineInterval(sym, iv, limitByIv[iv] || limit, force);
 
     try {
       const settled = await Promise.allSettled(intervals.map((iv) => fetchSingleInterval(iv)));
@@ -4813,13 +4869,22 @@ module.exports = async function handler(req, res) {
         const prev = b[b.length - 7].close;
         if (prev > 0 && price > 0) change24hPct = ((price - prev) / prev) * 100;
       }
-      res.setHeader('Cache-Control', force ? 'no-store' : 'public, s-maxage=15, stale-while-revalidate=60');
+      const outTimeframes = compact
+        ? Object.fromEntries(
+            Object.entries(timeframes).map(([iv, arr]) => [
+              iv,
+              arr.map((c) => [c.time, c.open, c.high, c.low, c.close, c.volume]),
+            ])
+          )
+        : timeframes;
+      res.setHeader('Cache-Control', force ? 'no-store' : 'public, s-maxage=20, stale-while-revalidate=90');
       return res.status(200).json({
         symbol: sym,
         price,
         change24hPct,
         source: primarySource,
-        timeframes,
+        compact: compact || undefined,
+        timeframes: outTimeframes,
         errors: Object.keys(errors).length ? errors : undefined,
         fetchedAt: new Date().toISOString(),
       });
