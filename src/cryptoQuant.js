@@ -362,27 +362,64 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     return true;
   };
 
-  // 1) 当前活跃双底（W底① → 颈线高点 → W底②）：必须位于近 64 根下半区（≤45%位置），二测收盘不破前低且插针 ≤0.15%
+  // 1) 当前活跃双底（W底① → 颈线高点 → W底②）：必须位于近 64 根下半区（≤45%），
+  //    中段须有明显反弹颈线（≥minBouncePct）、右脚须从颈线明显回踩（≥max(0.55%, 0.65×minBouncePct)），
+  //    且中段实体高点到右脚实体低点须有真实实体回落（≥max(0.35%, 0.4×minBouncePct)），杜绝横盘单针毛刺误判
   let doubleBottom = null;
   let bullDivergence = false;
-  const lows = swings.lows.filter((l) => l.index >= recentStart);
+  const minRightLegPct = Math.max(0.0055, minBouncePct * 0.65);
+  const minBodyLegPct = Math.max(0.0035, minBouncePct * 0.4);
+  const fastSwingsEarly = detectSwings(candles, 2, 2);
+  const isLocalLow = (idx, radius) => {
+    const from = Math.max(0, idx - radius);
+    const to = Math.min(candles.length - 1, idx + radius);
+    const val = candles[idx].low;
+    for (let k = from; k <= to; k++) {
+      if (k !== idx && candles[k].low < val) return false;
+    }
+    return true;
+  };
+  const isLocalHigh = (idx, radius) => {
+    const from = Math.max(0, idx - radius);
+    const to = Math.min(candles.length - 1, idx + radius);
+    const val = candles[idx].high;
+    for (let k = from; k <= to; k++) {
+      if (k !== idx && candles[k].high > val) return false;
+    }
+    return true;
+  };
+
+  const candLowsMap = new Map();
+  for (const l of [...swings.lows, ...fastSwingsEarly.lows]) {
+    if (l.index >= recentStart) candLowsMap.set(l.index, l);
+  }
+  const lows = [...candLowsMap.values()].sort((a, b) => a.index - b.index);
   for (let b = lows.length - 1; b >= 1; b--) {
     const l2 = lows[b];
     if (candles.length - 1 - l2.index > 20) break;
-    if (!isTrueLocalExtreme(l2.index, true)) continue;
+    if (!isLocalLow(l2.index, 3)) continue;
     for (let a = b - 1; a >= 0; a--) {
       const l1 = lows[a];
-      if (!isTrueLocalExtreme(l1.index, true)) continue;
+      if (!isLocalLow(l1.index, 4)) continue;
       const gap = l2.index - l1.index;
-      if (gap < 6 || gap > 48) continue;
+      if (gap < 4 || gap > 30) continue;
       if ((l1.price - rangeLow) / rangeSpan > 0.45) continue;
       const diffPct = (l2.price - l1.price) / l1.price;
-      if (diffPct < -0.0015 || diffPct > 0.012) continue;
+      if (diffPct < -0.002 || diffPct > 0.018) continue;
       if (candles[l2.index].close < l1.price) continue;
       const peak = findMidExtreme(l1.index, l2.index, true);
-      if (!peak) continue;
-      const bouncePct = (peak.price - Math.min(l1.price, l2.price)) / Math.min(l1.price, l2.price);
-      if (bouncePct < minBouncePct) continue;
+      if (!peak || peak.index <= l1.index || peak.index >= l2.index) continue;
+      if (peak.price <= Math.max(candles[l1.index].high, candles[l2.index].high)) continue;
+      const bouncePct = (peak.price - l1.price) / l1.price;
+      const rightLegPct = (peak.price - l2.price) / peak.price;
+      if (bouncePct < minBouncePct || rightLegPct < minRightLegPct) continue;
+      // 校验实体结构：避免单根长上影刺出造成的“横盘假颈线”
+      let midMaxBody = -Infinity;
+      for (let k = l1.index + 1; k < l2.index; k++) {
+        midMaxBody = Math.max(midMaxBody, Math.max(candles[k].open, candles[k].close));
+      }
+      const l2MinBody = Math.min(candles[l2.index].open, candles[l2.index].close);
+      if (!(midMaxBody > l2MinBody && (midMaxBody - l2MinBody) / midMaxBody >= minBodyLegPct)) continue;
       let broken = false;
       for (let k = l1.index + 1; k < candles.length; k++) {
         if (candles[k].close < l1.price * 0.9985) { broken = true; break; }
@@ -411,24 +448,36 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
   // 2) 当前活跃双顶（M顶① → 颈线低点 → M顶②）：严格镜像逻辑
   let doubleTop = null;
   let bearDivergence = false;
-  const highs = swings.highs.filter((h) => h.index >= recentStart);
+  const candHighsMap = new Map();
+  for (const h of [...swings.highs, ...fastSwingsEarly.highs]) {
+    if (h.index >= recentStart) candHighsMap.set(h.index, h);
+  }
+  const highs = [...candHighsMap.values()].sort((a, b) => a.index - b.index);
   for (let b = highs.length - 1; b >= 1; b--) {
     const h2 = highs[b];
     if (candles.length - 1 - h2.index > 20) break;
-    if (!isTrueLocalExtreme(h2.index, false)) continue;
+    if (!isLocalHigh(h2.index, 3)) continue;
     for (let a = b - 1; a >= 0; a--) {
       const h1 = highs[a];
-      if (!isTrueLocalExtreme(h1.index, false)) continue;
+      if (!isLocalHigh(h1.index, 4)) continue;
       const gap = h2.index - h1.index;
-      if (gap < 6 || gap > 48) continue;
+      if (gap < 4 || gap > 30) continue;
       if ((h1.price - rangeLow) / rangeSpan < 0.55) continue;
       const diffPct = (h2.price - h1.price) / h1.price;
-      if (diffPct > 0.0015 || diffPct < -0.012) continue;
+      if (diffPct > 0.002 || diffPct < -0.018) continue;
       if (candles[h2.index].close > h1.price) continue;
       const trough = findMidExtreme(h1.index, h2.index, false);
-      if (!trough) continue;
-      const dropPct = (Math.max(h1.price, h2.price) - trough.price) / Math.max(h1.price, h2.price);
-      if (dropPct < minBouncePct) continue;
+      if (!trough || trough.index <= h1.index || trough.index >= h2.index) continue;
+      if (trough.price >= Math.min(candles[h1.index].low, candles[h2.index].low)) continue;
+      const dropPct = (h1.price - trough.price) / h1.price;
+      const rightLegPct = (h2.price - trough.price) / trough.price;
+      if (dropPct < minBouncePct || rightLegPct < minRightLegPct) continue;
+      let midMinBody = Infinity;
+      for (let k = h1.index + 1; k < h2.index; k++) {
+        midMinBody = Math.min(midMinBody, Math.min(candles[k].open, candles[k].close));
+      }
+      const h2MaxBody = Math.max(candles[h2.index].open, candles[h2.index].close);
+      if (!(h2MaxBody > midMinBody && (h2MaxBody - midMinBody) / midMinBody >= minBodyLegPct)) continue;
       let broken = false;
       for (let k = h1.index + 1; k < candles.length; k++) {
         if (candles[k].close > h1.price * 1.0015) { broken = true; break; }
@@ -454,8 +503,8 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
     if (doubleTop) break;
   }
 
-  // 3) 15m 次低(HL) / 次高(LH) 二测结构（用 left=2,right=2 减少实时延迟，覆盖 T01/T03/T08 类次高次低确认，同时仍过滤无二测的 V 反）
-  const fastSwings = detectSwings(candles, 2, 2);
+  // 3) 15m 次低(HL) / 次高(LH) 二测结构（仅作辅助参考，不替代真正 W底/M顶）
+  const fastSwings = fastSwingsEarly;
   const fastLows = fastSwings.lows.filter((l) => l.index >= recentStart);
   const fastHighs = fastSwings.highs.filter((h) => h.index >= recentStart);
 
@@ -2353,14 +2402,17 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
       && (isLong ? tf4.lastEma21 >= tf4.lastEma200 : tf4.lastEma21 <= tf4.lastEma200);
     const isTrend = (isLong ? Boolean(tf4.aboveEma200) : !tf4.aboveEma200) && emaAligned;
 
-    // 1) 15m EMA21 同侧 M顶/次高（做空）或 W底/次低（做多）+ A 批破 EMA21（且不追在反向超卖/超买区）
-    const pat = isLong ? (p15.doubleBottom || p15.bullRetest) : (p15.doubleTop || p15.bearRetest);
+    // 1) 15m 必须走出真正的「EMA21 同侧 W底（做多）」或「EMA21 同侧 M顶（做空）」（顺势/逆势统一严格要求三点折线 ①→颈线→②，不认横盘毛刺）+ A 批破 EMA21
+    const pat = isLong ? p15.doubleBottom : p15.doubleTop;
     if (!pat) continue;
     const pt1 = isLong ? pat.l1 : pat.h1;
+    const midPt = isLong ? pat.peak : pat.trough;
     const pt2 = isLong ? pat.l2 : pat.h2;
-    if (!pt1 || !pt2) continue;
+    if (!pt1 || !midPt || !pt2) continue;
     const patSpan = pt2.index - pt1.index + 1;
-    if (patSpan < 3 || patSpan > 24) continue;
+    if (patSpan < 4 || patSpan > 24) continue;
+    // 右脚 ② 形成后须在 6 根 15m（1.5h）内及时突破/跌破 EMA21，排除右脚后长期横盘拖沓
+    if (s15.length - 1 - pt2.index > 6) continue;
     const barPt1 = s15[pt1.index];
     const barPt2 = s15[pt2.index];
     const ePt1 = ema15ByTime.get(pt1.time);
@@ -2482,13 +2534,20 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
     const e1Arr = closed1h.length >= 21 ? calcEMA(closed1h, 21) : [];
     const lastE1 = e1Arr.length ? e1Arr[e1Arr.length - 1].value : tf1.lastEma21;
     const cAlready = is1hMTopCBatchTriggered(s1, closeTs, isLong, cur.time);
-    const neckPrice = Number.isFinite(pat.neckline) ? pat.neckline : null;
+    const neckPrice = Number.isFinite(pat.neckline) ? pat.neckline : midPt.price;
     const bAlready = Boolean(neckPrice != null && (isLong ? entry > neckPrice : entry < neckPrice));
+
+    const pattern15m = {
+      kind: isLong ? 'W底' : 'M顶',
+      p1: { time: pt1.time, price: Number(pt1.price.toFixed(4)) },
+      mid: { time: midPt.time, price: Number(midPt.price.toFixed(4)) },
+      p2: { time: pt2.time, price: Number(pt2.price.toFixed(4)) },
+    };
 
     const score = (isGradeA ? 10 : isTrend ? 6 : counterDualOk ? 3 : 1) + clarityHits + (h1Pat ? 1 : 0);
     candidates.push({
       side, isLong, isTrend, isCounterProbe, missingReason, matched, ob4, wick4, hitEma200Overlap, hitEma21Overlap,
-      pat, patName: isLong ? (p15.doubleBottom ? 'W底' : '次低HL') : (p15.doubleTop ? 'M顶' : '次高LH'),
+      pat, patName: isLong ? 'W底' : 'M顶', pattern15m,
       rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
       entry, sl, t1, t2, t1Label: '固定 1.5R 减半保本', t2Label: '固定 2.0R 全平',
       riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score,
@@ -2622,6 +2681,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       keyLevelLabel: cand.matched.label,
       keyLevelPrice: cand.matched.price,
       neckPrice: cand.neckPrice,
+      pattern15m: cand.pattern15m,
       signals: [...sig4, ...sig1, ...sig15],
       tfTable: [
         { tf: '4H', pos: cand.matched.label, sig: sig4.join(' · ') },

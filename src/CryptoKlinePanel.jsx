@@ -30,7 +30,7 @@ import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
 const DEFAULT_CLOUD_URL = 'https://wheel-data.vercel.app';
 const EQUITY_STORAGE_KEY = 'whl-crypto-risk-equity-u';
-const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v6';
+const LIVE_TRADES_STORAGE_KEY = 'whl-crypto-live-trades-v7';
 const LIVE_TRADES_MAX = 300;
 const POLL_INTERVAL_MS = 60000;
 const SERVER_TRADES_POLL_MS = 5 * 60000;
@@ -1084,7 +1084,14 @@ export default function CryptoKlinePanel({
     const nearTradeSpan = (timeframe === '15m' ? 2 : 6) * tradeTfSec;
     const nearTrade = (m) => tradeTfSec > 0 && chartTrades.some((t) => {
       const bt = tradeBarTime(t, tradeTfSec);
-      return bt != null && (t.side === 'SHORT' ? 'aboveBar' : 'belowBar') === m.position && Math.abs(bt - m.time) <= nearTradeSpan;
+      const tPos = t.side === 'SHORT' ? 'aboveBar' : 'belowBar';
+      if (bt != null && tPos === m.position && Math.abs(bt - m.time) <= nearTradeSpan) return true;
+      if (timeframe === '15m' && t.pattern15m) {
+        const { p1, mid, p2 } = t.pattern15m;
+        if (tPos === m.position && ((p1 && Math.abs(p1.time - m.time) <= 900) || (p2 && Math.abs(p2.time - m.time) <= 900))) return true;
+        if (tPos !== m.position && mid && Math.abs(mid.time - m.time) <= 900) return true;
+      }
+      return false;
     });
     const upsertMarker = (m) => {
       if (!m?.time || m.time < displayStartTime) return;
@@ -1658,6 +1665,39 @@ export default function CryptoKlinePanel({
             });
             first = false;
           });
+          // 在 15m 上同步标注每笔开单（含逆势 0.2%）对应的 W底①/② 或 M顶①/② 与颈线
+          const pat15 = t.pattern15m;
+          if (pat15?.p1 && pat15?.mid && pat15?.p2 && barByTime.has(pat15.p1.time) && barByTime.has(pat15.p2.time)) {
+            const isW = t.side === 'LONG';
+            const patCol = isProbe ? '#c4b5fd' : (isW ? '#2dd4bf' : '#fb923c');
+            const prefix = isW ? 'W' : 'M';
+            list.push({
+              time: pat15.p1.time,
+              position: isW ? 'belowBar' : 'aboveBar',
+              shape: 'circle',
+              color: patCol,
+              size: isSel ? 1.0 : 0.75,
+              text: `${prefix}①`,
+            });
+            list.push({
+              time: pat15.p2.time,
+              position: isW ? 'belowBar' : 'aboveBar',
+              shape: 'circle',
+              color: patCol,
+              size: isSel ? 1.0 : 0.75,
+              text: `${prefix}②`,
+            });
+            if (barByTime.has(pat15.mid.time)) {
+              list.push({
+                time: pat15.mid.time,
+                position: isW ? 'aboveBar' : 'belowBar',
+                shape: 'circle',
+                color: patCol,
+                size: isSel ? 0.85 : 0.6,
+                text: isSel ? `${prefix}颈线` : '颈线',
+              });
+            }
+          }
         } else {
           list.push({
             time: barTime,
@@ -1707,8 +1747,70 @@ export default function CryptoKlinePanel({
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(onRange);
 
-    // 选中单：画出进场 → 离场区间内的 盈利区 / 亏损区 与 SL / T1 / T2 / 关键位
+    // 15m 形态折线层（为每笔在窗口内的开单画出 W底/M顶 ①→颈线→②→入场 折线与颈线虚线）+ 选中单盈利/亏损区
     const overlay = [];
+    if (timeframe === '15m') {
+      trades.forEach(({ trade: t, barTime }) => {
+        const pat15 = t.pattern15m;
+        if (!pat15?.p1 || !pat15?.mid || !pat15?.p2) return;
+        if (!barByTime.has(pat15.p1.time) || !barByTime.has(pat15.mid.time) || !barByTime.has(pat15.p2.time)) return;
+        const isSel = t.id === selectedTrade?.id;
+        const isW = t.side === 'LONG';
+        const isProbe = Boolean(t.isCounterProbe);
+        const lineColor = isProbe
+          ? (isSel ? '#c4b5fd' : 'rgba(167, 139, 250, 0.82)')
+          : isW
+            ? (isSel ? '#2dd4bf' : 'rgba(45, 212, 191, 0.82)')
+            : (isSel ? '#fb923c' : 'rgba(251, 146, 60, 0.82)');
+        const neckColor = isProbe
+          ? 'rgba(167, 139, 250, 0.45)'
+          : (isW ? 'rgba(45, 212, 191, 0.48)' : 'rgba(251, 146, 60, 0.48)');
+
+        const rawPts = [
+          { time: pat15.p1.time, value: pat15.p1.price },
+          { time: pat15.mid.time, value: pat15.mid.price },
+          { time: pat15.p2.time, value: pat15.p2.price },
+          ...(barTime > pat15.p2.time && Number.isFinite(t.entry) ? [{ time: barTime, value: t.entry }] : []),
+        ];
+        const pts = [];
+        for (const pt of rawPts) {
+          if (!Number.isFinite(pt.time) || !Number.isFinite(pt.value)) continue;
+          if (!pts.length || pt.time > pts[pts.length - 1].time) pts.push(pt);
+        }
+        if (pts.length >= 3) {
+          const s = chart.addSeries(LineSeries, {
+            color: lineColor,
+            lineWidth: isSel ? 2.5 : 1.75,
+            lineStyle: isProbe && !isSel ? LineStyle.Dashed : LineStyle.Solid,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+            autoscaleInfoProvider: () => null,
+          }, 0);
+          s.setData(pts);
+          overlay.push(s);
+        }
+
+        const neckEnd = Math.min(latestTime, Math.max(barTime, pat15.p2.time + 6 * 900));
+        if (neckEnd > pat15.mid.time) {
+          const ns = chart.addSeries(LineSeries, {
+            color: neckColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+            autoscaleInfoProvider: () => null,
+          }, 0);
+          ns.setData([
+            { time: pat15.mid.time, value: pat15.mid.price },
+            { time: neckEnd, value: pat15.mid.price },
+          ]);
+          overlay.push(ns);
+        }
+      });
+    }
+
     const selEntryBt = selectedTrade ? tradeBarTime(selectedTrade, tradeTfSec) : null;
     if (selectedTrade && selEntryBt != null && barByTime.has(selEntryBt)) {
       const t = selectedTrade;
