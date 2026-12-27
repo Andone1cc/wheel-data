@@ -827,21 +827,30 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
     const isTopExtreme = Math.abs(cl.price - boxTop) / boxTop <= clusterTol * 1.3;
     const isBotExtreme = Math.abs(cl.price - boxBot) / boxBot <= clusterTol * 1.3;
     const isRangeExtreme = isTopExtreme || isBotExtreme;
-    const isFlip = cl.highCount >= 1 && cl.lowCount >= 1;
+    const rawFlip = cl.highCount >= 1 && cl.lowCount >= 1;
     if (cl.touches.length < 2 && !isRangeExtreme) continue;
     if (bodyCross >= 4 && !isRangeExtreme) continue;
+
+    // 仅真正均衡的顶底互换，或纯前高被站上/纯前低被跌破才归为「支阻互换」(暗黄)；
+    // 现行箱体极值顶/底或高/低点压倒性主导（≥2倍且位于对应压力/支撑侧）归入暗红(RES)/暗绿(SUP)
+    const brokenHighToSup = cl.highCount >= 1 && cl.lowCount === 0 && cl.price < spot * 0.996;
+    const brokenLowToRes = cl.lowCount >= 1 && cl.highCount === 0 && cl.price > spot * 1.004;
+    const highDominantRes = cl.price >= spot && cl.highCount >= Math.max(2, cl.lowCount * 2);
+    const lowDominantSup = cl.price <= spot && cl.lowCount >= Math.max(2, cl.highCount * 2);
+    const topCeilingRes = isTopExtreme && cl.price >= spot * 0.996 && cl.highCount >= cl.lowCount;
+    const botFloorSup = isBotExtreme && cl.price <= spot * 1.004 && cl.lowCount >= cl.highCount;
+    const isFlip = brokenHighToSup || brokenLowToRes || (rawFlip && !topCeilingRes && !botFloorSup && !highDominantRes && !lowDominantSup);
+    const role = isFlip ? 'FLIP' : (topCeilingRes || highDominantRes || cl.price >= spot ? 'RES' : 'SUP');
 
     const matureTouches = cl.touches.filter((t) => (win.length - 1 - t.idx) >= 10);
     const hasMatureTouch = matureTouches.length >= 1;
     const kind = isFlip
       ? '支阻互换'
-      : isTopExtreme
-        ? (cl.touches.length >= 2 ? '箱体上沿' : '大前高')
-        : isBotExtreme
-          ? (cl.touches.length >= 2 ? '箱体下沿' : '大前低')
-          : (cl.highCount >= cl.lowCount ? '箱体上沿' : '箱体下沿');
+      : role === 'RES'
+        ? (isTopExtreme && cl.touches.length < 2 ? '大前高' : '箱体上沿')
+        : (isBotExtreme && cl.touches.length < 2 ? '大前低' : '箱体下沿');
     const proxBonus = Math.max(0, 1 - Math.abs(cl.price - spot) / Math.max(boxTop - boxBot, spot * 0.05)) * 1.5;
-    const score = cl.touches.length * 3.0 + (isFlip ? 2.5 : 0) + (isRangeExtreme ? 4.5 : 0) + proxBonus - bodyCross * 0.8;
+    const score = cl.touches.length * 3.0 + (rawFlip ? 2.5 : 0) + (isRangeExtreme ? 4.5 : 0) + proxBonus - bodyCross * 0.8;
     const priceLabel = symbol ? formatCryptoPrice(cl.price, symbol) : String(Number(cl.price.toFixed(4)));
     scored.push({
       price: Number(cl.price.toFixed(4)),
@@ -856,7 +865,7 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
       hasMatureTouch,
       bodyCross,
       kind,
-      role: isFlip ? 'FLIP' : cl.price >= spot ? 'RES' : 'SUP',
+      role,
       label: `4H ${kind} ${priceLabel}`,
       score,
     });

@@ -19,7 +19,7 @@
     - 3 类事件全覆盖且独立开关（`新开单 A/AB`、`B/C 加仓`、`触 T1 保本 / T2 全盈 / 止损平仓`），基于 `wheel_crypto_notified_v5` 严格去重，日志落盘 `wheel_crypto_alert_log_v5`（绝不触碰 `v1–v5` 交易存档）。
     - 新增 API：`GET/POST /api/crypto-notify`（POST 需访问密码鉴权）、`POST /api/crypto-notify/test`（一键验证双通道送达）、`GET /api/crypto-alerts`。
     - 新增 GitHub Actions `.github/workflows/crypto-signal-cron.yml` 每 15 分钟（`:01/:16/:31/:46`）调用 `/api/cron/crypto-trades-1` 自动巡检 7 标的（绕开 Vercel Hobby 每日单次 Cron 限制）。
-- **v5 引擎升级（`770d07b`）**：15m EMA21 同侧 M顶/W底（两顶间不跌超 EMA21 下方 1%）+ C 批 50% 改为 1H 双顶/底右肩破 1H EMA21（48h 窗）+ 暗红/暗绿/暗黄 1px 4H 关键位 + Redis `wheel_crypto_trades_v5_<币>` 7 标的回补完成。
+- **v5 引擎升级（`770d07b`）**：15m EMA21 同侧 M顶/W底（两顶间不跌超 EMA21 下方 1%）+ C 批 50% 改为 1H 双顶/底右肩破 1H EMA21（48h 窗）+ 暗红/暗绿/暗黄 1px 4H 关键位 + Redis `wheel_crypto_trades_v5_<币>` 7 标的回补完成；并收紧 `detectMajor4hLevels` 的 `RES/SUP/FLIP` 归类（现行箱体绝对顶/底与高/低点压倒性主导 ≥2× 分别画暗红/暗绿，仅均衡顶底互换或有效破位反抽画暗黄）。
 
 ## 未验证
 - iPhone 17 Pro 真机 Safari「添加到主屏幕」后的首次 APNs / Web Push 锁屏弹窗需用户真机点一次「发送测试推送」验证。
