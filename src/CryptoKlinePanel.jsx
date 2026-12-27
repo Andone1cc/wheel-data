@@ -1291,7 +1291,7 @@ export default function CryptoKlinePanel({
             size: isSel ? 2 : 1.2,
             text: showId ? t.id : '',
           });
-          if (timeframe === '1h' && isSel && Array.isArray(t.tranches)) {
+          if (timeframe === '1h' && (isSel || t.source === 'LIVE') && Array.isArray(t.tranches)) {
             const cTr = t.tranches.find((tr) => tr.tag === 'C');
             const cBt = cTr ? Math.floor(cTr.ts / 3600) * 3600 : null;
             if (cBt && cBt !== barTime && barByTime.has(cBt)) {
@@ -1300,8 +1300,8 @@ export default function CryptoKlinePanel({
                 position: pos,
                 shape: 'circle',
                 color: '#f5b731',
-                size: 1.1,
-                text: 'C·过21',
+                size: isSel ? 1.25 : 0.95,
+                text: isSel ? 'C·1H二破21' : `${t.id}·C`,
               });
             }
           }

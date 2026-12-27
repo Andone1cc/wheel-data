@@ -11,8 +11,71 @@ function fmtShortDate(sec) {
 }
 
 /**
- * 紧凑型近 135 根 K 线走势缩略副图（Canvas 高清 Retina 渲染）
- * 目的：手机/桌面放大看局部 K 线时，一眼看清近 100-150 根大波段趋势、EMA21/EMA200 与当前视野位置。
+ * 提取近 135 根 K 线内的交替波段高低点（自适应 ZigZag），用于绘制清晰的高低点结构连线
+ */
+function buildOverviewZigZag(bars) {
+  if (!Array.isArray(bars) || bars.length < 12) return [];
+  const ranges = bars.map((b) => (b.high - b.low) / Math.max(b.close, 1e-9)).sort((a, b) => a - b);
+  const medRange = ranges[Math.floor(ranges.length / 2)] || 0.008;
+  const revPct = Math.max(0.006, Math.min(0.032, medRange * 2.1));
+
+  const pts = [];
+  let dir = 0; // 1 = seeking high, -1 = seeking low
+  let extIdx = 0;
+
+  for (let i = 1; i < bars.length; i += 1) {
+    const b = bars[i];
+    if (dir === 0) {
+      if (b.high >= bars[extIdx].low * (1 + revPct)) {
+        pts.push({ kind: 'L', idx: extIdx, price: bars[extIdx].low });
+        dir = 1;
+        extIdx = i;
+      } else if (b.low <= bars[extIdx].high * (1 - revPct)) {
+        pts.push({ kind: 'H', idx: extIdx, price: bars[extIdx].high });
+        dir = -1;
+        extIdx = i;
+      } else if (b.high > bars[extIdx].high) {
+        extIdx = i;
+      }
+    } else if (dir === 1) {
+      if (b.high > bars[extIdx].high) {
+        extIdx = i;
+      } else if (b.low <= bars[extIdx].high * (1 - revPct)) {
+        pts.push({ kind: 'H', idx: extIdx, price: bars[extIdx].high });
+        dir = -1;
+        extIdx = i;
+      }
+    } else {
+      if (b.low < bars[extIdx].low) {
+        extIdx = i;
+      } else if (b.high >= bars[extIdx].low * (1 + revPct)) {
+        pts.push({ kind: 'L', idx: extIdx, price: bars[extIdx].low });
+        dir = 1;
+        extIdx = i;
+      }
+    }
+  }
+  if (dir !== 0) {
+    pts.push({
+      kind: dir === 1 ? 'H' : 'L',
+      idx: extIdx,
+      price: dir === 1 ? bars[extIdx].high : bars[extIdx].low,
+    });
+  }
+  return pts;
+}
+
+function shortLevelKind(lv) {
+  if (lv.role === 'FLIP' || lv.kind === '支阻互换') return '互换';
+  if (lv.kind === '大前高') return '前高';
+  if (lv.kind === '大前低') return '前低';
+  if (lv.role === 'RES' || lv.kind === '箱体上沿') return '上沿';
+  return '下沿';
+}
+
+/**
+ * 近 135 根 K 线走势概览副图（Canvas 高清 Retina 渲染）
+ * 展示：迷你 K 线 + 波段高低点连线 + 4H 关键位水平线与简短文字标注 + EMA21/EMA200 + 当前视野高亮框 + 开单圆点。
  * 点击缩略图任意位置可将主图视野平滑定位至对应区域。
  */
 export default function CryptoMiniOverview({
@@ -24,7 +87,6 @@ export default function CryptoMiniOverview({
   theme = 'dark',
   mobileMode = false,
   showEma = true,
-  showKeyLevels = false,
   majorLevels4h = [],
   trades = [],
   tradeTfSec = 14400,
@@ -51,39 +113,52 @@ export default function CryptoMiniOverview({
     }
     if (!(hi > lo)) return null;
 
-    // 让 EMA21 尽量落入视野，EMA200 仅在合理距离内参与纵轴延展，防止极端远距压缩 K 线
+    const rawHigh = hi;
+    const rawLow = lo;
     const span = hi - lo;
+
+    // 让临近的 EMA21 / EMA200 与 4H 关键位自然落入视野（不把极远价位硬塞进来压缩 K 线）
     for (const b of bars) {
       const v21 = e21Map.get(b.time);
-      if (Number.isFinite(v21) && v21 <= hi + span * 0.15 && v21 >= lo - span * 0.15) {
+      if (Number.isFinite(v21) && v21 <= rawHigh + span * 0.14 && v21 >= rawLow - span * 0.14) {
         if (v21 > hi) hi = v21;
         if (v21 < lo) lo = v21;
       }
       const v200 = e200Map.get(b.time);
-      if (Number.isFinite(v200) && v200 <= hi + span * 0.25 && v200 >= lo - span * 0.25) {
+      if (Number.isFinite(v200) && v200 <= rawHigh + span * 0.22 && v200 >= rawLow - span * 0.22) {
         if (v200 > hi) hi = v200;
         if (v200 < lo) lo = v200;
       }
     }
+    const visibleLevels = (Array.isArray(majorLevels4h) ? majorLevels4h : []).filter(
+      (lv) => Number.isFinite(lv.price) && lv.price <= rawHigh + span * 0.14 && lv.price >= rawLow - span * 0.14
+    );
+    for (const lv of visibleLevels) {
+      if (lv.price > hi) hi = lv.price;
+      if (lv.price < lo) lo = lv.price;
+    }
 
-    const pad = Math.max((hi - lo) * 0.1, bars[bars.length - 1].close * 0.002);
+    const pad = Math.max((hi - lo) * 0.11, bars[bars.length - 1].close * 0.002);
+    const zigzag = buildOverviewZigZag(bars);
     return {
       bars,
       count,
       startOffset,
       e21Map,
       e200Map,
+      visibleLevels,
+      zigzag,
       minP: lo - pad,
       maxP: hi + pad,
-      rawHigh: Math.max(...bars.map((b) => b.high)),
-      rawLow: Math.min(...bars.map((b) => b.low)),
+      rawHigh,
+      rawLow,
       firstTime: bars[0].time,
       lastTime: bars[bars.length - 1].time,
       lastClose: bars[bars.length - 1].close,
     };
-  }, [candles, ema21, ema200]);
+  }, [candles, ema21, ema200, majorLevels4h]);
 
-  const height = mobileMode ? 94 : 106;
+  const height = mobileMode ? 138 : 156;
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -108,13 +183,13 @@ export default function CryptoMiniOverview({
       ctx.fillRect(0, 0, w, h);
 
       const padLeft = 6;
-      const padRight = mobileMode ? 52 : 60;
-      const padTop = 18;
-      const padBot = 6;
+      const padRight = mobileMode ? 54 : 64;
+      const padTop = 20;
+      const padBot = 8;
       const plotW = Math.max(40, w - padLeft - padRight);
-      const plotH = Math.max(30, h - padTop - padBot);
+      const plotH = Math.max(40, h - padTop - padBot);
 
-      const { bars, count, e21Map, e200Map, minP, maxP, rawHigh, rawLow, lastClose } = sliceData;
+      const { bars, count, e21Map, e200Map, visibleLevels, zigzag, minP, maxP, rawHigh, rawLow, lastClose } = sliceData;
       const rangeP = Math.max(maxP - minP, 1e-9);
       const step = plotW / count;
       const xAt = (i) => padLeft + (i + 0.5) * step;
@@ -129,42 +204,47 @@ export default function CryptoMiniOverview({
         if (i1 >= i0) {
           const rx0 = padLeft + i0 * step;
           const rx1 = padLeft + (i1 + 1) * step;
-          ctx.fillStyle = isLight ? 'rgba(245, 183, 49, 0.13)' : 'rgba(245, 183, 49, 0.10)';
+          ctx.fillStyle = isLight ? 'rgba(245, 183, 49, 0.11)' : 'rgba(245, 183, 49, 0.08)';
           ctx.fillRect(rx0, padTop - 2, Math.max(3, rx1 - rx0), plotH + 4);
-          ctx.strokeStyle = isLight ? 'rgba(217, 119, 6, 0.32)' : 'rgba(245, 183, 49, 0.30)';
+          ctx.strokeStyle = isLight ? 'rgba(217, 119, 6, 0.28)' : 'rgba(245, 183, 49, 0.26)';
           ctx.lineWidth = 1;
           ctx.strokeRect(rx0 + 0.5, padTop - 1.5, Math.max(2, rx1 - rx0 - 1), plotH + 3);
         }
       }
 
-      // 2) 若开启「4H 关键位」且当前在 4H，叠加暗色 1px 水平参考线
-      if (showKeyLevels && timeframe === '4h' && Array.isArray(majorLevels4h)) {
-        const roleColors = {
-          RES: isLight ? 'rgba(220, 38, 38, 0.32)' : 'rgba(248, 113, 113, 0.35)',
-          SUP: isLight ? 'rgba(5, 150, 105, 0.32)' : 'rgba(52, 211, 153, 0.35)',
-          FLIP: isLight ? 'rgba(180, 83, 9, 0.34)' : 'rgba(245, 183, 49, 0.36)',
-        };
-        ctx.save();
-        for (const lv of majorLevels4h) {
-          if (!Number.isFinite(lv.price) || lv.price < minP || lv.price > maxP) continue;
-          const y = Math.round(yAt(lv.price)) + 0.5;
-          ctx.strokeStyle = roleColors[lv.role] || roleColors.FLIP;
-          ctx.lineWidth = 1;
-          ctx.setLineDash(lv.role === 'FLIP' ? [] : [3, 3]);
-          ctx.beginPath();
-          ctx.moveTo(padLeft, y);
-          ctx.lineTo(padLeft + plotW, y);
-          ctx.stroke();
-        }
-        ctx.restore();
+      // 2) 4H 关键位水平线（暗红压力 / 暗绿支撑 / 暗黄支阻互换）
+      const roleLineColors = {
+        RES: isLight ? 'rgba(220, 38, 38, 0.36)' : 'rgba(248, 113, 113, 0.40)',
+        SUP: isLight ? 'rgba(5, 150, 105, 0.36)' : 'rgba(52, 211, 153, 0.40)',
+        FLIP: isLight ? 'rgba(180, 83, 9, 0.38)' : 'rgba(245, 183, 49, 0.42)',
+      };
+      const roleTextColors = {
+        RES: isLight ? 'rgba(185, 28, 28, 0.85)' : 'rgba(252, 165, 165, 0.86)',
+        SUP: isLight ? 'rgba(4, 120, 87, 0.85)' : 'rgba(110, 231, 183, 0.86)',
+        FLIP: isLight ? 'rgba(161, 98, 7, 0.88)' : 'rgba(252, 211, 77, 0.88)',
+      };
+      const levelYs = [];
+      ctx.save();
+      for (const lv of visibleLevels) {
+        const y = Math.round(yAt(lv.price)) + 0.5;
+        if (y < padTop - 4 || y > padTop + plotH + 4) continue;
+        ctx.strokeStyle = roleLineColors[lv.role] || roleLineColors.FLIP;
+        ctx.lineWidth = 1;
+        ctx.setLineDash(lv.role === 'FLIP' ? [] : [3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(padLeft, y);
+        ctx.lineTo(padLeft + plotW, y);
+        ctx.stroke();
+        levelYs.push({ lv, y });
       }
+      ctx.restore();
 
-      // 3) 135 根迷你 K 线（影线 + 实体）
-      const bodyW = Math.max(1.2, Math.min(4.2, step * 0.66));
+      // 3) 135 根迷你 K 线（柔和透明度让波段连线更清晰）
+      const bodyW = Math.max(1.2, Math.min(4.2, step * 0.64));
       for (let i = 0; i < count; i += 1) {
         const b = bars[i];
         const up = b.close >= b.open;
-        const color = up ? '#26a69a' : '#ef5350';
+        const color = up ? 'rgba(38, 166, 154, 0.82)' : 'rgba(239, 83, 80, 0.82)';
         const cx = xAt(i);
         const yH = yAt(b.high);
         const yL = yAt(b.low);
@@ -213,11 +293,66 @@ export default function CryptoMiniOverview({
           ctx.stroke();
           ctx.restore();
         };
-        drawLine(e21Map, isLight ? '#10b981' : '#6ee7b7', 1.15);
-        drawLine(e200Map, isLight ? '#dc2626' : '#f85e5e', 1.25);
+        drawLine(e21Map, isLight ? 'rgba(16, 185, 129, 0.72)' : 'rgba(110, 231, 183, 0.68)', 1.1);
+        drawLine(e200Map, isLight ? 'rgba(220, 38, 38, 0.78)' : 'rgba(248, 94, 94, 0.78)', 1.25);
       }
 
-      // 5) 开单小圆点（快速看清近 135 根波段上所有开单点位）
+      // 5) 波段高低点连线（ZigZag 结构折线 + 拐点小圆点）
+      if (zigzag.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.62)' : 'rgba(226, 232, 240, 0.68)';
+        ctx.lineWidth = 1.35;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        zigzag.forEach((pt, idx) => {
+          const x = xAt(pt.idx);
+          const y = yAt(pt.price);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        // 在拐点画微型红/绿圆点标识波段顶/底
+        for (const pt of zigzag) {
+          const x = xAt(pt.idx);
+          const y = yAt(pt.price);
+          ctx.fillStyle = pt.kind === 'H' ? '#f87171' : '#3dd68c';
+          ctx.beginPath();
+          ctx.arc(x, y, 2.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // 6) 4H 关键位简短文字标签（绘制在左侧内沿，自动防叠字，带半透明底胶囊确保清晰可读）
+      if (levelYs.length > 0) {
+        ctx.save();
+        ctx.font = '600 9.5px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const usedLabelYs = [];
+        // 优先保留高评分（箱体极值/触碰多）的标签，避免互挤
+        const byPrio = [...levelYs].sort((a, b) => (b.lv.score || 0) - (a.lv.score || 0));
+        for (const { lv, y } of byPrio) {
+          const preferBelow = y < padTop + 14;
+          const labelY = Math.max(padTop + 7, Math.min(padTop + plotH - 7, preferBelow ? y + 7 : y - 6));
+          if (usedLabelYs.some((uy) => Math.abs(uy - labelY) < 13)) continue;
+          usedLabelYs.push(labelY);
+
+          const text = `${shortLevelKind(lv)} ${formatCryptoPrice(lv.price, symbol)}`;
+          const tw = ctx.measureText(text).width;
+          const bx = padLeft + 3;
+          const by = labelY - 6.5;
+          ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.84)' : 'rgba(11, 17, 29, 0.78)';
+          ctx.fillRect(bx - 2, by, tw + 5, 13);
+          ctx.fillStyle = roleTextColors[lv.role] || roleTextColors.FLIP;
+          ctx.fillText(text, bx, labelY);
+        }
+        ctx.restore();
+      }
+
+      // 7) 开单小圆点（快速看清近 135 根波段上所有开单点位）
       if (Array.isArray(trades) && trades.length && tradeTfSec > 0) {
         const timeToIdx = new Map(bars.map((b, idx) => [b.time, idx]));
         for (const t of trades) {
@@ -227,17 +362,20 @@ export default function CryptoMiniOverview({
           const b = bars[idx];
           const isShort = t.side === 'SHORT';
           const cx = xAt(idx);
-          const cy = isShort ? Math.max(padTop + 3, yAt(b.high) - 3) : Math.min(padTop + plotH - 3, yAt(b.low) + 3);
+          const cy = isShort ? Math.max(padTop + 4, yAt(b.high) - 4) : Math.min(padTop + plotH - 4, yAt(b.low) + 4);
           ctx.fillStyle = t.status === 'OPEN' || t.status === 'OPEN_T1'
             ? '#f5b731'
             : t.realizedR > 0 ? '#2dd4bf' : '#f87171';
+          ctx.strokeStyle = isLight ? '#ffffff' : '#0b111d';
+          ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.arc(cx, cy, 2.3, 0, Math.PI * 2);
+          ctx.arc(cx, cy, 2.8, 0, Math.PI * 2);
           ctx.fill();
+          ctx.stroke();
         }
       }
 
-      // 6) 最新价水平虚线 + 右侧高低/现价刻度
+      // 8) 最新价水平虚线 + 右侧高低/现价刻度
       const yLast = Math.round(yAt(lastClose)) + 0.5;
       ctx.save();
       ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.25)' : 'rgba(226, 232, 240, 0.25)';
@@ -249,7 +387,6 @@ export default function CryptoMiniOverview({
       ctx.stroke();
       ctx.restore();
 
-      // 右侧分隔线与精简价格标签
       ctx.strokeStyle = isLight ? '#e2e8f0' : 'rgba(148, 163, 184, 0.16)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -266,8 +403,7 @@ export default function CryptoMiniOverview({
       ctx.fillText(formatCryptoPrice(rawHigh, symbol), axisX, padTop + 4);
       ctx.fillText(formatCryptoPrice(rawLow, symbol), axisX, padTop + plotH - 4);
 
-      // 现价胶囊（仅在不与高低点重叠时绘制，防叠字）
-      const clampLastY = Math.max(padTop + 15, Math.min(padTop + plotH - 15, yLast));
+      const clampLastY = Math.max(padTop + 16, Math.min(padTop + plotH - 16, yLast));
       ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
       ctx.fillText(formatCryptoPrice(lastClose, symbol), axisX, clampLastY);
 
@@ -283,7 +419,7 @@ export default function CryptoMiniOverview({
     return () => {
       if (ro) ro.disconnect();
     };
-  }, [sliceData, height, theme, mobileMode, showEma, showKeyLevels, timeframe, majorLevels4h, trades, tradeTfSec, visibleTimeRange, symbol]);
+  }, [sliceData, height, theme, mobileMode, showEma, timeframe, trades, tradeTfSec, visibleTimeRange, symbol]);
 
   if (!sliceData) return null;
 
@@ -291,12 +427,11 @@ export default function CryptoMiniOverview({
     if (!onSelectBarIndex || !wrapRef.current) return;
     const rect = wrapRef.current.getBoundingClientRect();
     const padLeft = 6;
-    const padRight = mobileMode ? 52 : 60;
+    const padRight = mobileMode ? 54 : 64;
     const plotW = Math.max(40, rect.width - padLeft - padRight);
     const relX = e.clientX - rect.left - padLeft;
     if (relX < 0 || relX > plotW) return;
     const localIdx = Math.max(0, Math.min(sliceData.count - 1, Math.floor((relX / plotW) * sliceData.count)));
-    // 映射到主图完整显示数组里的逻辑索引
     const displayStart = Math.max(0, (fullDisplayCount || candles.length) - sliceData.count);
     onSelectBarIndex(displayStart + localIdx);
   };
