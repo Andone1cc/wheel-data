@@ -23,6 +23,12 @@ function localApiPlugin() {
       process.env.LOCAL_DATA_FILE ||= new URL('./.local-data/wheel_data.json', import.meta.url).pathname;
 
       server.middlewares.use(async (req, res, next) => {
+        if (req.url === '/m' || req.url === '/m/' || req.url?.startsWith('/m?') || req.url === '/crypto' || req.url === '/crypto/' || req.url?.startsWith('/crypto?')) {
+          const q = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+          req.url = `/m.html${q}`;
+          next();
+          return;
+        }
         if (!req.url?.startsWith('/api/')) {
           next();
           return;
@@ -43,4 +49,12 @@ function localApiPlugin() {
 
 export default defineConfig({
   plugins: [react(), localApiPlugin()],
+  build: {
+    rollupOptions: {
+      input: {
+        main: new URL('./index.html', import.meta.url).pathname,
+        mobile: new URL('./m.html', import.meta.url).pathname,
+      },
+    },
+  },
 });

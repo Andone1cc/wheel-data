@@ -12,7 +12,7 @@ process.env.NODE_ENV ||= 'development';
 process.env.ACCESS_PASSWORD ||= 'local';
 process.env.LOCAL_DATA_FILE ||= path.join(ROOT, '.local-data', 'wheel_data.json');
 
-const CSP = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https: http:; img-src 'self' data: https:;";
+const CSP = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https: http:; img-src 'self' data: https:; worker-src 'self'; manifest-src 'self';";
 
 const SECURITY_HEADERS = {
   'Content-Security-Policy': CSP,
@@ -27,6 +27,7 @@ const TYPES = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.webp': 'image/webp',
@@ -80,6 +81,10 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/' || url.pathname === '/wheel-dashboard.html') {
       sendFile(res, path.join(root, 'index.html'));
+      return;
+    }
+    if (url.pathname === '/m' || url.pathname === '/m/' || url.pathname === '/crypto' || url.pathname === '/crypto/') {
+      sendFile(res, path.join(root, 'm.html'));
       return;
     }
 

@@ -1,0 +1,24 @@
+name: Crypto 15m Signal Check
+
+on:
+  schedule:
+    # Run 1 minute after every 15m OKX bar close to detect new A/B/C & TP/SL signals and push to iPhone
+    - cron: '1,16,31,46 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: crypto-signal-check
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Trigger 7-symbol v5 signal scan & iPhone push dispatch
+        run: |
+          code=$(curl -sS --max-time 60 -o /tmp/scan.json -w "%{http_code}" "https://wheel-data.vercel.app/api/cron/crypto-trades-1")
+          echo "HTTP $code"
+          cat /tmp/scan.json
+          echo ""
+          test "$code" -eq 200

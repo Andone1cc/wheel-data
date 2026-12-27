@@ -155,7 +155,7 @@ function TradeChartLightbox({ trade, mode, onChangeMode, onClose }) {
 }
 
 /** 点击进场点后的详情卡：内嵌 4H/1H/15m 复盘图 + 原单/新版对比 + 复盘与 Buff 明细 */
-export default function CryptoTradeCard({ trade, symbol, dock = 'right', timeframe = '4h', canInspect15m = false, onJumpTimeframe, onClose }) {
+export default function CryptoTradeCard({ trade, symbol, dock = 'right', timeframe = '4h', canInspect15m = false, mobileSheet = false, onJumpTimeframe, onClose }) {
   const [expanded, setExpanded] = useState(false);
   const [imgTf, setImgTf] = useState(timeframe === '1h' || timeframe === '15m' ? timeframe : '4h');
   const [lightboxMode, setLightboxMode] = useState(null); // null | 'all' | '4h' | '1h' | '15m'
@@ -179,7 +179,7 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
     { k: 'T2', v: trade.t2, note: `${trade.rr2.toFixed(1)}R`, c: '#3dd68c' },
   ];
 
-  return (
+  const cardBody = (
     <aside className={`crypto-trade-card dock-${dock}${hasCharts ? ' has-charts' : ''}`} aria-label={`开单详情 ${trade.id}`}>
       <header>
         <strong style={{ color: isShort ? '#f87171' : '#3dd68c' }}>{trade.id} {isShort ? '做空' : '做多'}</strong>
@@ -321,4 +321,17 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
       )}
     </aside>
   );
+
+  if (mobileSheet && typeof document !== 'undefined') {
+    return createPortal(
+      <div className="crypto-m-sheet-backdrop" role="dialog" aria-modal="true" aria-label={`开单详情 ${trade.id}`} onClick={onClose}>
+        <div className="crypto-m-sheet" onClick={(e) => e.stopPropagation()}>
+          <div className="crypto-m-sheet-handle" />
+          {cardBody}
+        </div>
+      </div>,
+      document.body
+    );
+  }
+  return cardBody;
 }

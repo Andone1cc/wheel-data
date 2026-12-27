@@ -22,6 +22,7 @@ import {
   pricePrecision,
 } from './cryptoQuant.js';
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeTone } from './CryptoTradeCard.jsx';
+import CryptoAlertSheet from './CryptoAlertSheet.jsx';
 import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
@@ -35,6 +36,8 @@ const DEFAULT_VISIBLE_BARS = 130;
 const RIGHT_OFFSET = 12;
 const CHART_HEIGHT = 640;
 const CHART_HEIGHT_NO_OSC = 540;
+const MOBILE_CHART_HEIGHT = 430;
+const MOBILE_CHART_HEIGHT_NO_OSC = 345;
 const PIVOT_WINDOW_BARS = 70;
 // 初始视野：小屏少放几根，保证每根 K 线看得清
 function defaultView(total, width) {
@@ -141,6 +144,27 @@ async function fetchCryptoKlines(symbol, intervals = ['4h', '1h', '15m', '5m'], 
   return data;
 }
 
+// 服务器全 7 标的信号动态与在途持仓汇总
+async function fetchCryptoAlerts() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/crypto-alerts`, { signal: AbortSignal.timeout(12000) });
+    const data = await res.json();
+    return res.ok && data ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchNotifySummary() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/crypto-notify`, { signal: AbortSignal.timeout(8000) });
+    const data = await res.json();
+    return res.ok && data ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 function formatQty(qty) {
   const n = Number(qty);
   if (!Number.isFinite(n) || n <= 0) return '0';
@@ -149,15 +173,31 @@ function formatQty(qty) {
   return n.toFixed(4);
 }
 
-export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
-  const [symbol, setSymbol] = useState('BTC');
+export default function CryptoKlinePanel({
+  active = true,
+  theme = 'dark',
+  mobileMode = false,
+  onToggleTheme = null,
+  initialSymbol = 'BTC',
+  initialTradeId = null,
+  initialTf = '4h',
+}) {
+  const [symbol, setSymbol] = useState(initialSymbol || 'BTC');
   const [customInput, setCustomInput] = useState('');
   const [watchlist, setWatchlist] = useState(CORE_CRYPTO_WATCHLIST);
-  const [timeframe, setTimeframe] = useState('4h'); // 4h | 1h | 15m | 5m
+  const [timeframe, setTimeframe] = useState(initialTf || '4h'); // 4h | 1h | 15m | 5m
   const [dataMap, setDataMap] = useState({}); // { [sym]: { price, change24hPct, source, timeframes, fetchedAt } }
   const [loadingSym, setLoadingSym] = useState('');
   const [scanLoading, setScanLoading] = useState(false);
   const [error, setError] = useState('');
+
+  // 手机版专属状态 & 双通道推送提醒中心
+  const [mobileTab, setMobileTab] = useState('plan'); // plan (三周期&仓位) | records (全部开单) | feed (全7币信号动态)
+  const [mobileAddOpen, setMobileAddOpen] = useState(false);
+  const [alertSheetOpen, setAlertSheetOpen] = useState(false);
+  const [notifyStatus, setNotifyStatus] = useState(null);
+  const [alertFeed, setAlertFeed] = useState({ alerts: [], openTrades: [], bySymbol: {} });
+  const pendingDeepTradeRef = useRef(initialTradeId ? { symbol: initialSymbol || 'BTC', id: initialTradeId } : null);
 
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
@@ -172,7 +212,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const [serverTrades, setServerTrades] = useState({}); // { [sym]: 存档 | null(不可用) }，未返回前为 undefined
   const [selectedTradeId, setSelectedTradeId] = useState(null);
   const [showRecords, setShowRecords] = useState(false);
-  const [btcArchiveMode, setBtcArchiveMode] = useState('CAUSAL'); // CAUSAL (严格因果56笔) | REVIEW (复盘案例23笔+75图)
+  const [btcArchiveMode, setBtcArchiveMode] = useState('CAUSAL'); // CAUSAL (严格因果) | REVIEW (复盘案例23笔+75图)
   const [layersOpen, setLayersOpen] = useState(false);
   const [cardDock, setCardDock] = useState('right');
   const [viewMoved, setViewMoved] = useState(false); // 视野离开默认位置时显示「回到最新」
@@ -219,6 +259,12 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     }
   }, [autoFitY]);
 
+  const refreshAlertsFeed = useCallback(async () => {
+    const [feed, notify] = await Promise.all([fetchCryptoAlerts(), fetchNotifySummary()]);
+    if (feed) setAlertFeed(feed);
+    if (notify) setNotifyStatus(notify);
+  }, []);
+
   const loadSymbol = useCallback(async (sym, refresh = false) => {
     const clean = String(sym || 'BTC').trim().toUpperCase().replace(/[-/]?(USDT|USD|PERP|SWAP)$/i, '').replace(/[^A-Z0-9]/g, '');
     if (!clean) return;
@@ -234,19 +280,34 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       if (refresh && serverData) {
         setServerTrades((prev) => ({ ...prev, [clean]: serverData }));
       }
+      if (refresh) refreshAlertsFeed();
     } catch (e) {
       setError(`${clean} K 线加载失败：${e.message}`);
     } finally {
       setLoadingSym('');
     }
-  }, []);
+  }, [refreshAlertsFeed]);
 
-  // 首次进入自动拉取默认标的（BTC）
+  // 首次进入自动拉取默认标的（支持推送通知深链 ?symbol=ETH&trade=N02）
   useEffect(() => {
     if (!active || autoLoadedRef.current) return;
     autoLoadedRef.current = true;
-    loadSymbol('BTC', false);
-  }, [active, loadSymbol]);
+    const initSym = String(initialSymbol || 'BTC').trim().toUpperCase() || 'BTC';
+    if (!CORE_CRYPTO_WATCHLIST.some((x) => x.symbol === initSym)) {
+      setWatchlist((prev) => (prev.some((x) => x.symbol === initSym) ? prev : [...prev, { symbol: initSym, name: '自选永续', color: '#94a3b8' }]));
+    }
+    loadSymbol(initSym, false);
+    refreshAlertsFeed();
+  }, [active, initialSymbol, loadSymbol, refreshAlertsFeed]);
+
+  // 定时刷新全 7 标的持仓与信号动态流（手机版每 60 秒）
+  useEffect(() => {
+    if (!active || !mobileMode) return undefined;
+    const timer = setInterval(() => {
+      if (!document.hidden) refreshAlertsFeed();
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [active, mobileMode, refreshAlertsFeed]);
 
   // 静默轮询：新 K 线生成后自动续标开单点（页面隐藏或正在拖拽时跳过）
   const hasDeepData = Boolean(dataMap[symbol]?._deepLoaded);
@@ -487,8 +548,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
   const ema21Color = theme === 'light' ? '#10b981' : '#6ee7b7'; // 浅绿色
   const ema200Color = theme === 'light' ? '#dc2626' : '#f85e5e'; // 鲜明红色
 
+  const resolvedChartHeight = mobileMode
+    ? (showOsc ? MOBILE_CHART_HEIGHT : MOBILE_CHART_HEIGHT_NO_OSC)
+    : (showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC);
+
   const chartDeps = [
     active,
+    mobileMode,
     symbol,
     timeframe,
     activeTfObj,
@@ -518,9 +584,9 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     const gridColor = isLight ? 'rgba(148,163,184,0.14)' : 'rgba(148,163,184,0.06)';
     const borderColor = isLight ? '#e2e8f0' : 'rgba(148,163,184,0.16)';
 
-    const chartHeight = showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC;
+    const chartHeight = resolvedChartHeight;
     const chart = createChart(host, {
-      width: host.clientWidth || 760,
+      width: host.clientWidth || (mobileMode ? 390 : 760),
       height: chartHeight,
       layout: {
         background: { type: ColorType.Solid, color: bgColor },
@@ -1470,111 +1536,299 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
     };
   };
 
-  return (
-    <div className="market-account-shell crypto-shell">
-      {/* 顶部 Hero */}
-      <div className="market-account-hero">
-        <div>
-          <div className="cnopt-kicker">CRYPTO · MULTI-TIMEFRAME BUFF &amp; AI RISK CONTROL</div>
-          <h2>虚拟币多周期叠 Buff &amp; AI 风控看板</h2>
-          <p>4H 定趋势与关键位 · 1H 验结构与空间 · 15m 双底/次低破立 EMA21 触发；AI 按「顺势 1% / 震荡逆势 0.5% / 红线 0%」自动控制止盈止损与以损定仓。</p>
-        </div>
-        <div className="market-account-hero-side">
-          <div className="market-account-hero-badges">
-            <span>顺势 1% · 逆势/震荡 0.5%</span>
-            <span>四道硬门禁</span>
-            <span>关键位 + 信号联动</span>
-          </div>
-        </div>
-      </div>
+  // 推送通知深链（/m?symbol=BTC&trade=N01）数据加载后自动定位并展开该单详情卡
+  useEffect(() => {
+    const pending = pendingDeepTradeRef.current;
+    if (!pending || pending.symbol !== symbol || !tradeRecords?.trades?.length) return;
+    const hit = tradeRecords.trades.find((t) => String(t.id).toUpperCase() === pending.id);
+    if (hit) {
+      pendingDeepTradeRef.current = null;
+      setSelectedTradeId(hit.id);
+    }
+  }, [symbol, tradeRecords]);
 
-      {/* 顶部操作条 + 核心 7 币种 AI 雷达栏 */}
-      <div className="glass-card crypto-watchlist-card">
-        <div className="crypto-watchlist-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>核心 4H 尊重标的池</strong>
-            <span style={{ fontSize: 11, color: 'var(--faint)' }}>自动标出 AI 下单状态（1% 顺势 / 0.5% 轻仓 / 等 15m / 观望）</span>
+  const activeChg = activePayload?.change24hPct;
+  const pushReady = Boolean(notifyStatus?.hasBark || (notifyStatus?.pushCount || 0) > 0);
+  const openCountAll = alertFeed?.openTrades?.length || 0;
+
+  const jumpToFeedTrade = (sym, tradeId) => {
+    const clean = String(sym || 'BTC').toUpperCase();
+    if (tradeId) pendingDeepTradeRef.current = { symbol: clean, id: String(tradeId).toUpperCase() };
+    if (clean === symbol) {
+      if (tradeId && tradeRecords?.trades?.length) {
+        const hit = tradeRecords.trades.find((t) => String(t.id).toUpperCase() === String(tradeId).toUpperCase());
+        if (hit) {
+          pendingDeepTradeRef.current = null;
+          jumpToTrade(hit);
+          return;
+        }
+      }
+      if (mobileMode) setMobileTab('plan');
+      return;
+    }
+    if (mobileMode) setMobileTab('plan');
+    if (dataMap[clean]) setSymbol(clean);
+    else loadSymbol(clean, false);
+  };
+
+  return (
+    <div className={`market-account-shell crypto-shell${mobileMode ? ' is-mobile' : ''}`}>
+      {mobileMode ? (
+        /* ── iPhone 17 Pro 专版：粘性双行头部（价格 + 提醒/主题/完整版 + 横滑 7 币种条） ── */
+        <div className="crypto-m-topbar">
+          <div className="crypto-m-head-row">
+            <div className="crypto-m-price-group">
+              <span className="crypto-m-sym">{symbol}</span>
+              <span className="crypto-m-price">
+                {activePayload?.price != null ? formatCryptoPrice(activePayload.price, symbol) : (loadingSym === symbol ? '加载中…' : '—')}
+              </span>
+              {activeChg != null && (
+                <span
+                  className="crypto-m-chg"
+                  style={{
+                    background: activeChg >= 0 ? 'rgba(61,214,140,0.14)' : 'rgba(248,113,113,0.14)',
+                    color: activeChg >= 0 ? '#3dd68c' : '#f87171',
+                  }}
+                >
+                  {activeChg >= 0 ? '+' : ''}{activeChg.toFixed(2)}%
+                </span>
+              )}
+            </div>
+            <div className="crypto-m-head-actions">
+              <button
+                type="button"
+                className={`crypto-m-icon-btn${pushReady ? ' is-active' : ''}`}
+                onClick={() => setAlertSheetOpen(true)}
+                aria-label="信号推送提醒设置"
+                title={pushReady ? 'iPhone 锁屏提醒已开启' : '点击配置 iPhone 锁屏提醒'}
+              >
+                <span>🔔</span>
+                <span>提醒</span>
+                {(pushReady || openCountAll > 0) && (
+                  <span className={`crypto-m-dot${!pushReady && openCountAll > 0 ? ' has-open' : ''}`} />
+                )}
+              </button>
+              {onToggleTheme && (
+                <button
+                  type="button"
+                  className="crypto-m-icon-btn"
+                  onClick={onToggleTheme}
+                  aria-label={theme === 'dark' ? '切换浅色' : '切换深色'}
+                >
+                  {theme === 'dark' ? '☀' : '🌙'}
+                </button>
+              )}
+              <a
+                href="/"
+                className="crypto-m-icon-btn"
+                title="切换到完整电脑版看板"
+                aria-label="完整看板"
+              >
+                💻
+              </a>
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'inline-flex', gap: 5 }}>
+
+          <div className="crypto-m-coins" role="tablist" aria-label="核心标的切换">
+            {watchlist.map((item) => {
+              const payload = dataMap[item.symbol];
+              const isSel = symbol === item.symbol;
+              const chg = payload?.change24hPct;
+              const hasOpen = (alertFeed?.bySymbol?.[item.symbol]?.open || 0) > 0;
+              return (
+                <button
+                  key={item.symbol}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSel}
+                  onClick={() => (dataMap[item.symbol] ? setSymbol(item.symbol) : loadSymbol(item.symbol, false))}
+                  className={`crypto-m-coin-pill${isSel ? ' active' : ''}`}
+                >
+                  <span className="coin-dot" style={{ background: item.color }} />
+                  <span>{item.symbol}</span>
+                  {chg != null && (
+                    <span className="chg-mini" style={{ color: chg >= 0 ? '#3dd68c' : '#f87171' }}>
+                      {chg >= 0 ? '+' : ''}{chg.toFixed(1)}%
+                    </span>
+                  )}
+                  {hasOpen && <span className="open-pip" title="有在途持仓" />}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className="crypto-m-coin-pill"
+              onClick={scanAllWatchlist}
+              disabled={scanLoading}
+              title="一键扫描全部 7 标的实时行情与 AI 信号"
+            >
+              {scanLoading ? '扫描中…' : '⚡扫7币'}
+            </button>
+            <button
+              type="button"
+              className="crypto-m-coin-pill add-btn"
+              onClick={() => setMobileAddOpen((v) => !v)}
+              aria-label="添加自选币种"
+            >
+              ＋自选
+            </button>
+          </div>
+
+          {mobileAddOpen && (
+            <div className="crypto-m-custom-bar">
               <input
                 value={customInput}
                 onChange={(e) => setCustomInput(e.target.value.toUpperCase())}
-                onKeyDown={(e) => e.key === 'Enter' && handleAddCustom()}
-                placeholder="＋ 币种如 SUI"
-                className="crypto-search-input"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    handleAddCustom();
+                    setMobileAddOpen(false);
+                  }
+                }}
+                placeholder="输入永续合约币种，如 SUI / DOGE"
+                autoCapitalize="characters"
               />
-              <button type="button" className="btn btn-ghost" onClick={handleAddCustom} style={{ fontSize: 11.5, padding: '5px 10px' }}>添加</button>
-            </div>
-            <button
-              type="button"
-              className="btn"
-              onClick={scanAllWatchlist}
-              disabled={scanLoading}
-              style={{
-                background: scanLoading ? 'var(--line)' : '#2dd4bf',
-                color: scanLoading ? 'var(--dim)' : '#090d16',
-                fontWeight: 700,
-                fontSize: 12,
-                padding: '6px 13px',
-              }}
-            >
-              {scanLoading ? '扫描 7 币种中…' : '⚡ 一键扫描 AI 信号'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => loadSymbol(symbol, true)}
-              disabled={Boolean(loadingSym)}
-              style={{ fontSize: 12, padding: '6px 12px' }}
-            >
-              {loadingSym === symbol ? '刷新中…' : `↻ 刷新 ${symbol}`}
-            </button>
-          </div>
-        </div>
-
-        <div className="crypto-watchlist-grid">
-          {watchlist.map((item) => {
-            const payload = dataMap[item.symbol];
-            const an = analysisMap[item.symbol];
-            const isSel = symbol === item.symbol;
-            const chg = payload?.change24hPct;
-            const buffBadge = getCoinRadarBadge(an);
-            return (
               <button
-                key={item.symbol}
                 type="button"
-                onClick={() => (dataMap[item.symbol] ? setSymbol(item.symbol) : loadSymbol(item.symbol, false))}
-                className={`crypto-coin-card${isSel ? ' active' : ''}`}
+                onClick={() => {
+                  handleAddCustom();
+                  setMobileAddOpen(false);
+                }}
               >
-                <div className="crypto-coin-top">
-                  <span className="crypto-coin-dot" style={{ background: item.color }} />
-                  <strong>{item.symbol}</strong>
-                  <span className="crypto-coin-name">{item.name}</span>
-                  {buffBadge && (
-                    <span className="crypto-coin-buff" style={{ background: buffBadge.bg, color: buffBadge.color }}>
-                      {buffBadge.text}
-                    </span>
-                  )}
-                </div>
-                <div className="crypto-coin-bottom">
-                  <span className="crypto-coin-price">
-                    {payload?.price != null ? formatCryptoPrice(payload.price, item.symbol) : (loadingSym === item.symbol ? '加载中…' : '点击加载')}
-                  </span>
-                  {chg != null && (
-                    <span style={{ fontSize: 11, fontWeight: 600, color: chg >= 0 ? '#3dd68c' : '#f87171' }}>
-                      {chg >= 0 ? '+' : ''}{chg.toFixed(2)}%
-                    </span>
-                  )}
-                </div>
+                添加
               </button>
-            );
-          })}
+            </div>
+          )}
         </div>
-      </div>
+      ) : (
+        <>
+          {/* 顶部 Hero */}
+          <div className="market-account-hero">
+            <div>
+              <div className="cnopt-kicker">CRYPTO · MULTI-TIMEFRAME BUFF &amp; AI RISK CONTROL</div>
+              <h2>虚拟币多周期叠 Buff &amp; AI 风控看板</h2>
+              <p>4H 定趋势与关键位 · 1H 验结构与空间 · 15m 双底/次低破立 EMA21 触发；AI 按「顺势 1% / 震荡逆势 0.5% / 红线 0%」自动控制止盈止损与以损定仓。</p>
+            </div>
+            <div className="market-account-hero-side">
+              <div className="market-account-hero-badges">
+                <span>顺势 1% · 逆势/震荡 0.5%</span>
+                <span>四道硬门禁</span>
+                <span>关键位 + 信号联动</span>
+              </div>
+            </div>
+          </div>
+
+          {/* 顶部操作条 + 核心 7 币种 AI 雷达栏 */}
+          <div className="glass-card crypto-watchlist-card">
+            <div className="crypto-watchlist-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>核心 4H 尊重标的池</strong>
+                <span style={{ fontSize: 11, color: 'var(--faint)' }}>自动标出 AI 下单状态（1% 顺势 / 0.5% 轻仓 / 等 15m / 观望）</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', gap: 5 }}>
+                  <input
+                    value={customInput}
+                    onChange={(e) => setCustomInput(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddCustom()}
+                    placeholder="＋ 币种如 SUI"
+                    className="crypto-search-input"
+                  />
+                  <button type="button" className="btn btn-ghost" onClick={handleAddCustom} style={{ fontSize: 11.5, padding: '5px 10px' }}>添加</button>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={scanAllWatchlist}
+                  disabled={scanLoading}
+                  style={{
+                    background: scanLoading ? 'var(--line)' : '#2dd4bf',
+                    color: scanLoading ? 'var(--dim)' : '#090d16',
+                    fontWeight: 700,
+                    fontSize: 12,
+                    padding: '6px 13px',
+                  }}
+                >
+                  {scanLoading ? '扫描 7 币种中…' : '⚡ 一键扫描 AI 信号'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => loadSymbol(symbol, true)}
+                  disabled={Boolean(loadingSym)}
+                  style={{ fontSize: 12, padding: '6px 12px' }}
+                >
+                  {loadingSym === symbol ? '刷新中…' : `↻ 刷新 ${symbol}`}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setAlertSheetOpen(true)}
+                  style={{
+                    fontSize: 12,
+                    padding: '6px 12px',
+                    borderColor: pushReady ? 'rgba(61,214,140,0.45)' : undefined,
+                    color: pushReady ? '#3dd68c' : undefined,
+                  }}
+                  title="配置 iPhone 锁屏信号推送（PWA 原生推送 + Bark）"
+                >
+                  {pushReady ? '🔔 提醒已开' : '🔔 手机提醒'}
+                </button>
+                <a
+                  href={`/m?symbol=${encodeURIComponent(symbol)}`}
+                  className="btn btn-ghost"
+                  style={{ fontSize: 12, padding: '6px 12px', textDecoration: 'none' }}
+                  title="打开 iPhone 17 Pro 专属手机版 K 线页面（可添加到主屏幕）"
+                >
+                  📱 手机版
+                </a>
+              </div>
+            </div>
+
+            <div className="crypto-watchlist-grid">
+              {watchlist.map((item) => {
+                const payload = dataMap[item.symbol];
+                const an = analysisMap[item.symbol];
+                const isSel = symbol === item.symbol;
+                const chg = payload?.change24hPct;
+                const buffBadge = getCoinRadarBadge(an);
+                return (
+                  <button
+                    key={item.symbol}
+                    type="button"
+                    onClick={() => (dataMap[item.symbol] ? setSymbol(item.symbol) : loadSymbol(item.symbol, false))}
+                    className={`crypto-coin-card${isSel ? ' active' : ''}`}
+                  >
+                    <div className="crypto-coin-top">
+                      <span className="crypto-coin-dot" style={{ background: item.color }} />
+                      <strong>{item.symbol}</strong>
+                      <span className="crypto-coin-name">{item.name}</span>
+                      {buffBadge && (
+                        <span className="crypto-coin-buff" style={{ background: buffBadge.bg, color: buffBadge.color }}>
+                          {buffBadge.text}
+                        </span>
+                      )}
+                    </div>
+                    <div className="crypto-coin-bottom">
+                      <span className="crypto-coin-price">
+                        {payload?.price != null ? formatCryptoPrice(payload.price, item.symbol) : (loadingSym === item.symbol ? '加载中…' : '点击加载')}
+                      </span>
+                      {chg != null && (
+                        <span style={{ fontSize: 11, fontWeight: 600, color: chg >= 0 ? '#3dd68c' : '#f87171' }}>
+                          {chg >= 0 ? '+' : ''}{chg.toFixed(2)}%
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
 
       {error && (
-        <div style={{ padding: '10px 14px', borderRadius: 10, background: 'rgba(248,113,113,0.12)', border: '1px solid rgba(248,113,113,0.35)', color: '#f87171', fontSize: 12 }}>
+        <div style={{ margin: mobileMode ? '0 10px' : 0, padding: '10px 14px', borderRadius: 10, background: 'rgba(248,113,113,0.12)', border: '1px solid rgba(248,113,113,0.35)', color: '#f87171', fontSize: 12 }}>
           {error}
         </div>
       )}
@@ -1583,7 +1837,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
       <div className="glass-card crypto-chart-card">
         <div className="crypto-chart-toolbar">
           <div className="crypto-chart-lead">
-            <strong>{symbol}</strong>
+            {!mobileMode && <strong>{symbol}</strong>}
             <div className="crypto-tf-seg" role="tablist" aria-label="K 线周期">
               {CRYPTO_TIMEFRAMES.map((tf) => (
                 <button
@@ -1598,7 +1852,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
                 </button>
               ))}
             </div>
-            {activeEval && (
+            {!mobileMode && activeEval && (
               <span
                 className="crypto-signal-verdict"
                 style={{ background: toneBg(activeEval.actionTone), color: toneColor(activeEval.actionTone) }}
@@ -1657,13 +1911,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
         </div>
 
-        <div className="crypto-chart-stage" style={{ minHeight: showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC }}>
+        <div className="crypto-chart-stage" style={{ minHeight: resolvedChartHeight }}>
           {!activeTfObj?.candles?.length ? (
-            <div className="crypto-chart-empty" style={{ height: showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC }}>
+            <div className="crypto-chart-empty" style={{ height: resolvedChartHeight }}>
               {loadingSym === symbol ? `正在拉取 ${symbol} 多周期实时 K 线（4H / 1H / 15m / 5m）…` : `点击上方币种加载 ${symbol} 交互式 K 线`}
             </div>
           ) : (
-            <div ref={chartHostRef} style={{ width: '100%', height: showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC }} />
+            <div ref={chartHostRef} style={{ width: '100%', height: resolvedChartHeight }} />
           )}
           {hoverInfo && activeTfObj?.candles?.length > 0 && (
             <div className="crypto-chart-legend">
@@ -1677,7 +1931,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             </div>
           )}
           {viewMoved && activeTfObj?.candles?.length > 0 && (
-            <button type="button" className="crypto-back-latest" style={{ top: (showOsc ? CHART_HEIGHT : CHART_HEIGHT_NO_OSC) - 72 }} onClick={resetChartView}>回到最新</button>
+            <button type="button" className="crypto-back-latest" style={{ top: resolvedChartHeight - 68 }} onClick={resetChartView}>回到最新</button>
           )}
           <CryptoTradeCard
             trade={selectedTrade}
@@ -1685,6 +1939,7 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             dock={cardDock}
             timeframe={timeframe}
             canInspect15m={canInspect15m}
+            mobileSheet={mobileMode}
             onJumpTimeframe={(tf) => switchTradeTimeframe(selectedTrade, tf)}
             onClose={() => setSelectedTradeId(null)}
           />
@@ -1697,25 +1952,131 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
             onStep={stepTrade}
             saved={serverRecord === undefined ? '' : serverRecord ? `已存档 ${formatCrosshairTime(Date.parse(serverRecord.updatedAt) / 1000).slice(5)}` : '仅存本机'}
             savedTitle={serverRecord?.error || (serverRecord ? '新单与止盈止损结果由服务器记录，换设备也一致' : '服务器存档暂不可用')}
-            recordsOpen={showRecords}
-            onToggleRecords={() => setShowRecords((v) => !v)}
+            recordsOpen={mobileMode ? mobileTab === 'records' : showRecords}
+            onToggleRecords={() => (mobileMode ? setMobileTab((t) => (t === 'records' ? 'plan' : 'records')) : setShowRecords((v) => !v))}
             archiveSwitch={symbol === 'BTC' ? {
               value: btcArchiveMode,
               onChange: (mode) => { setBtcArchiveMode(mode); setSelectedTradeId(null); },
               options: [
-                { key: 'CAUSAL', label: `严格因果 ${CAUSAL_ARCHIVE_BY_SYMBOL.BTC?.length || 56}`, title: '2026-10-01 至 12-20 逐根 15m 盲扫（零后验，与其余 6 标的同口径）' },
+                { key: 'CAUSAL', label: `严格因果 ${CAUSAL_ARCHIVE_BY_SYMBOL.BTC?.length || 26}`, title: '2026-10-01 至 12-20 逐根 15m 盲扫（零后验，与其余 6 标的同口径）' },
                 { key: 'REVIEW', label: `复盘案例 ${BTC_REVIEW_ARCHIVE_TRADES.length}`, title: '精选 23 笔标准形态复盘案例（含 75 张 4H/1H/15m 复盘图）' },
               ],
             } : null}
           />
         )}
-        {tradesOn && showRecords && tradeRecords && (
+        {!mobileMode && tradesOn && showRecords && tradeRecords && (
           <TradeRecordList trades={tradeRecords.trades} symbol={symbol} selectedId={selectedTrade?.id} onPick={jumpToTrade} />
         )}
       </div>
 
+      {/* 手机端 3-Tab 分栏：三周期&仓位 / 全部开单 / 全7币信号动态 */}
+      {mobileMode && (
+        <div className="crypto-m-tabs" role="tablist" aria-label="手机端视图切换">
+          <button type="button" role="tab" aria-selected={mobileTab === 'plan'} className={mobileTab === 'plan' ? 'active' : ''} onClick={() => setMobileTab('plan')}>
+            三周期 &amp; 仓位
+          </button>
+          <button type="button" role="tab" aria-selected={mobileTab === 'records'} className={mobileTab === 'records' ? 'active' : ''} onClick={() => setMobileTab('records')}>
+            全部开单
+            {tradeRecords?.stats?.total > 0 && <span className="tab-pill">{tradeRecords.stats.total}</span>}
+          </button>
+          <button type="button" role="tab" aria-selected={mobileTab === 'feed'} className={mobileTab === 'feed' ? 'active' : ''} onClick={() => { setMobileTab('feed'); refreshAlertsFeed(); }}>
+            信号动态
+            {openCountAll > 0 && <span className="tab-pill">{openCountAll}持仓</span>}
+          </button>
+        </div>
+      )}
+
+      {/* 手机端 Tab 2：全部开单记录 */}
+      {mobileMode && mobileTab === 'records' && tradesOn && tradeRecords && (
+        <TradeRecordList trades={tradeRecords.trades} symbol={symbol} selectedId={selectedTrade?.id} onPick={jumpToTrade} />
+      )}
+
+      {/* 手机端 Tab 3：全 7 标的持仓与推送信号动态 */}
+      {mobileMode && mobileTab === 'feed' && (
+        <div className="crypto-m-feed">
+          <div className="crypto-m-feed-card">
+            <div className="crypto-m-feed-head">
+              <strong>全 7 标的在途持仓（{openCountAll}）</strong>
+              <small>点击直达对应币种与详情卡</small>
+            </div>
+            {openCountAll === 0 ? (
+              <div className="crypto-m-empty-feed">当前 7 标的暂无在途持仓单</div>
+            ) : (
+              <div className="crypto-m-open-list">
+                {alertFeed.openTrades.map((t) => {
+                  const isShort = t.side === 'SHORT';
+                  const rColor = t.realizedR > 0 ? '#3dd68c' : t.realizedR < 0 ? '#f87171' : '#f5b731';
+                  return (
+                    <button
+                      key={`${t.symbol}-${t.id}`}
+                      type="button"
+                      className="crypto-m-open-item"
+                      onClick={() => jumpToFeedTrade(t.symbol, t.id)}
+                    >
+                      <div className="crypto-m-open-top">
+                        <span>
+                          <b>{t.symbol}</b>{' '}
+                          <span style={{ color: isShort ? '#f87171' : '#3dd68c', fontWeight: 700 }}>{t.id} {isShort ? '做空' : '做多'}</span>{' '}
+                          <span style={{ color: 'var(--faint)', fontSize: 11 }}>{t.combo}</span>
+                        </span>
+                        <span style={{ color: rColor, fontFamily: 'IBM Plex Mono, monospace', fontWeight: 700 }}>
+                          {t.realizedR > 0 ? '+' : ''}{Number(t.realizedR).toFixed(2)}R
+                        </span>
+                      </div>
+                      <div className="crypto-m-open-sub">
+                        <span>{t.keyLevelLabel}</span>
+                        <span>进 {formatCryptoPrice(t.entry, t.symbol)} · {t.dt.slice(5)}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="crypto-m-feed-card">
+            <div className="crypto-m-feed-head">
+              <strong>近期信号提醒日志（{alertFeed.alerts?.length || 0}）</strong>
+              <button
+                type="button"
+                className="crypto-chip"
+                onClick={() => setAlertSheetOpen(true)}
+              >
+                {pushReady ? '🔔 推送已开' : '🔔 配置推送'}
+              </button>
+            </div>
+            {!alertFeed.alerts?.length ? (
+              <div className="crypto-m-empty-feed">
+                每 15 分钟自动巡检 7 标的；有新的开单 / 加仓 / 止盈止损时会自动记录并推到你的 iPhone 锁屏。
+              </div>
+            ) : (
+              <div className="crypto-m-open-list">
+                {alertFeed.alerts.slice(0, 20).map((ev) => (
+                  <button
+                    key={ev.key}
+                    type="button"
+                    className="crypto-m-open-item"
+                    onClick={() => jumpToFeedTrade(ev.symbol, ev.tradeId)}
+                  >
+                    <div className="crypto-m-open-top">
+                      <span style={{ fontWeight: 700 }}>{ev.title}</span>
+                      <span style={{ color: 'var(--faint)', fontSize: 10.5, fontFamily: 'IBM Plex Mono, monospace' }}>
+                        {ev.ts ? formatCrosshairTime(ev.ts).slice(5) : ''}
+                      </span>
+                    </div>
+                    <div className="crypto-m-open-sub">
+                      <span>{ev.body}</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* 下方双卡：三周期位置与信号表（4H / 1H / 15m） + 分批控仓（A25 / B25 / C50） */}
-      {activeAnalysis && activeEval && activePlan && sizing && (() => {
+      {(!mobileMode || mobileTab === 'plan') && activeAnalysis && activeEval && activePlan && sizing && (() => {
         const tf4 = activeAnalysis.tf?.['4h'];
         const tf1 = activeAnalysis.tf?.['1h'];
         const tf15m = activeAnalysis.tf?.['15m'];
@@ -1942,6 +2303,13 @@ export default function CryptoKlinePanel({ active = true, theme = 'dark' }) {
           </div>
         );
       })()}
+
+      <CryptoAlertSheet
+        open={alertSheetOpen}
+        apiBase={getApiBase()}
+        onClose={() => setAlertSheetOpen(false)}
+        onStatusChange={(next) => setNotifyStatus((prev) => ({ ...(prev || {}), ...next }))}
+      />
     </div>
   );
 }

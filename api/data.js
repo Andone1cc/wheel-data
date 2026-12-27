@@ -3350,6 +3350,378 @@ async function writeCryptoTrades(sym, record) {
   await require('fs').promises.writeFile(file, JSON.stringify(record));
 }
 
+// ══════════════════════════════════════════════════
+// 虚拟币信号推送引擎（iPhone PWA 原生 Web Push + Bark 双通道）
+// 仅追加新键，绝不触碰 wheel_crypto_trades_v1..v5 历史开单存档
+// ══════════════════════════════════════════════════
+const CRYPTO_VAPID_KEY = 'wheel_crypto_vapid_v1';
+const CRYPTO_NOTIFY_CONFIG_KEY = 'wheel_crypto_notify_config_v1';
+const CRYPTO_NOTIFIED_KEY = 'wheel_crypto_notified_v5';
+const CRYPTO_ALERT_LOG_KEY = 'wheel_crypto_alert_log_v5';
+const CRYPTO_MOBILE_BASE_URL = 'https://wheel-data.vercel.app/m';
+
+function cryptoKvLocalFile(name) {
+  const path = require('path');
+  return path.join(path.dirname(process.env.LOCAL_DATA_FILE), `${name}.json`);
+}
+
+async function readCryptoKv(redisKey, localName, fallback) {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  let raw = null;
+  if (url && token) {
+    const r = await fetch(`${url}/get/${encodeURIComponent(redisKey)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(6000),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok && !data.error && 'result' in data) raw = data.result;
+  } else if (canUseLocalFileStorage()) {
+    raw = await require('fs').promises.readFile(cryptoKvLocalFile(localName), 'utf8').catch(() => null);
+  }
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeCryptoKv(redisKey, localName, value) {
+  const str = JSON.stringify(value);
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (url && token) {
+    const ok = await redisSet(url, token, redisKey, str);
+    if (!ok) throw new Error(`写入 ${redisKey} 失败`);
+    return;
+  }
+  if (!canUseLocalFileStorage()) throw new Error('服务器未配置 Redis，无法保存配置');
+  const file = cryptoKvLocalFile(localName);
+  await require('fs').promises.mkdir(require('path').dirname(file), { recursive: true });
+  await require('fs').promises.writeFile(file, str);
+}
+
+function defaultNotifyConfig() {
+  return {
+    barkUrl: '',
+    barkSound: 'bell',
+    barkLevel: 'timeSensitive',
+    events: { entry: true, addOn: true, exit: true },
+    subscriptions: [],
+    updatedAt: null,
+  };
+}
+
+async function readNotifyConfig() {
+  const raw = await readCryptoKv(CRYPTO_NOTIFY_CONFIG_KEY, CRYPTO_NOTIFY_CONFIG_KEY, null);
+  const base = defaultNotifyConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    barkUrl: typeof raw.barkUrl === 'string' ? raw.barkUrl : '',
+    barkSound: typeof raw.barkSound === 'string' && raw.barkSound ? raw.barkSound : 'bell',
+    barkLevel: ['active', 'timeSensitive', 'passive'].includes(raw.barkLevel) ? raw.barkLevel : 'timeSensitive',
+    events: {
+      entry: raw.events?.entry !== false,
+      addOn: raw.events?.addOn !== false,
+      exit: raw.events?.exit !== false,
+    },
+    subscriptions: Array.isArray(raw.subscriptions) ? raw.subscriptions.filter((s) => s?.endpoint && s?.keys?.p256dh && s?.keys?.auth) : [],
+    updatedAt: raw.updatedAt || null,
+  };
+}
+
+function normalizeBarkUrl(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  let candidate = raw;
+  if (!/^https?:\/\//i.test(candidate)) {
+    // 支持直接粘贴 Bark 设备 Key
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(candidate)) {
+      throw new Error('Bark 地址或 Key 格式不正确（请输入 https://api.day.app/你的Key 或直接填设备 Key）');
+    }
+    candidate = `https://api.day.app/${candidate}`;
+  }
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Bark URL 格式不正确');
+  }
+  if (parsed.protocol !== 'https:') throw new Error('Bark 地址必须使用 HTTPS');
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost'
+    || host.endsWith('.local')
+    || /^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    || host === '::1'
+    || host === '[::1]'
+  ) {
+    throw new Error('Bark 地址不能指向内网地址');
+  }
+  // 去掉末尾多余的占位路径或斜杠，仅保留协议+域名+设备Key前缀
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (!segments.length) throw new Error('Bark 地址缺少设备 Key');
+  return `${parsed.origin}/${segments[0]}`;
+}
+
+function maskBarkUrl(url) {
+  if (!url) return '';
+  try {
+    const u = new URL(url);
+    const key = u.pathname.replace(/^\/+/, '').split('/')[0] || '';
+    const masked = key.length <= 6 ? '***' : `${key.slice(0, 3)}***${key.slice(-3)}`;
+    return `${u.origin}/${masked}`;
+  } catch {
+    return '***';
+  }
+}
+
+async function getOrCreateVapidKeys() {
+  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+    return {
+      publicKey: String(process.env.VAPID_PUBLIC_KEY).trim(),
+      privateKey: String(process.env.VAPID_PRIVATE_KEY).trim(),
+      subject: String(process.env.VAPID_SUBJECT || 'mailto:alerts@wheel-data.vercel.app').trim(),
+    };
+  }
+  const existing = await readCryptoKv(CRYPTO_VAPID_KEY, CRYPTO_VAPID_KEY, null);
+  if (existing?.publicKey && existing?.privateKey) {
+    return {
+      publicKey: existing.publicKey,
+      privateKey: existing.privateKey,
+      subject: existing.subject || 'mailto:alerts@wheel-data.vercel.app',
+    };
+  }
+  const webpush = require('web-push');
+  const pair = webpush.generateVAPIDKeys();
+  const saved = {
+    publicKey: pair.publicKey,
+    privateKey: pair.privateKey,
+    subject: 'mailto:alerts@wheel-data.vercel.app',
+    createdAt: new Date().toISOString(),
+  };
+  await writeCryptoKv(CRYPTO_VAPID_KEY, CRYPTO_VAPID_KEY, saved).catch(() => {});
+  return saved;
+}
+
+async function dispatchCryptoNotification(event, config) {
+  const result = {
+    bark: { enabled: Boolean(config.barkUrl), ok: false, error: '' },
+    webPush: { enabled: config.subscriptions.length > 0, sent: 0, failed: 0, pruned: 0, error: '' },
+  };
+  const jumpUrl = event.url || CRYPTO_MOBILE_BASE_URL;
+
+  // 1) Bark 推送（iOS APNs 原生直达）
+  if (config.barkUrl) {
+    try {
+      const resp = await fetch(config.barkUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          title: event.title,
+          body: event.body,
+          group: '叠Buff信号',
+          sound: config.barkSound || 'bell',
+          level: config.barkLevel || 'timeSensitive',
+          url: jumpUrl,
+          icon: 'https://wheel-data.vercel.app/icon-crypto-192.png',
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && (data.code == null || data.code === 200)) {
+        result.bark.ok = true;
+      } else {
+        result.bark.error = data.message || `HTTP ${resp.status}`;
+      }
+    } catch (e) {
+      result.bark.error = e.message;
+    }
+  }
+
+  // 2) iPhone PWA 原生 Web Push
+  if (config.subscriptions.length > 0) {
+    try {
+      const webpush = require('web-push');
+      const vapid = await getOrCreateVapidKeys();
+      webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+      const payload = JSON.stringify({
+        title: event.title,
+        body: event.body,
+        tag: event.key || `crypto-${Date.now()}`,
+        url: jumpUrl,
+        symbol: event.symbol || '',
+        tradeId: event.tradeId || '',
+        kind: event.kind || 'entry',
+        ts: event.ts || Math.floor(Date.now() / 1000),
+      });
+      const deadEndpoints = new Set();
+      await Promise.all(config.subscriptions.map(async (sub) => {
+        try {
+          await webpush.sendNotification(sub, payload, { TTL: 3600, urgency: 'high' });
+          result.webPush.sent += 1;
+        } catch (err) {
+          result.webPush.failed += 1;
+          const code = Number(err?.statusCode || 0);
+          if (code === 404 || code === 410) {
+            deadEndpoints.add(sub.endpoint);
+          } else if (!result.webPush.error) {
+            result.webPush.error = err?.body || err?.message || `HTTP ${code || 'ERR'}`;
+          }
+        }
+      }));
+      if (deadEndpoints.size > 0) {
+        result.webPush.pruned = deadEndpoints.size;
+        const nextSubs = config.subscriptions.filter((s) => !deadEndpoints.has(s.endpoint));
+        await writeCryptoKv(CRYPTO_NOTIFY_CONFIG_KEY, CRYPTO_NOTIFY_CONFIG_KEY, {
+          ...config,
+          subscriptions: nextSubs,
+          updatedAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+    } catch (e) {
+      result.webPush.error = e.message;
+    }
+  }
+
+  return result;
+}
+
+async function detectAndNotifyTradeEvents(sym, prevTrades, nextTrades, nowSec) {
+  const { formatCryptoPrice } = await loadCryptoEngine();
+  const px = (v) => formatCryptoPrice(v, sym);
+  const prevByKey = new Map((prevTrades || []).map((t) => [t.dedupKey || `${sym}:${t.bar4hTime}:${t.side}`, t]));
+  const events = [];
+
+  for (const t of nextTrades || []) {
+    const tKey = t.dedupKey || `${sym}:${t.bar4hTime}:${t.side}`;
+    const prev = prevByKey.get(tKey);
+    const sideCn = t.side === 'SHORT' ? '做空' : '做多';
+    const jumpUrl = `${CRYPTO_MOBILE_BASE_URL}?symbol=${encodeURIComponent(sym)}&trade=${encodeURIComponent(t.id)}`;
+
+    // 1) 新开单信号（仅推送近 6 小时内新触发的 A/AB 信号，避免首次回补旧单刷屏）
+    if (!prev && nowSec - t.ts <= 6 * 3600) {
+      events.push({
+        key: `entry:${tKey}`,
+        category: 'entry',
+        kind: 'entry',
+        symbol: sym,
+        tradeId: t.id,
+        side: t.side,
+        ts: t.ts,
+        createdAt: new Date(nowSec * 1000).toISOString(),
+        title: `🔔 ${sym} ${sideCn} ${t.id} · ${t.sizingTag}`,
+        body: `${t.keyLevelLabel} · 进 ${px(t.entry)} · SL ${px(t.sl)} · T1 ${px(t.t1)} · T2 ${px(t.t2)}`,
+        url: jumpUrl,
+      });
+    }
+
+    if (prev) {
+      // 2) B 批破颈线 / C 批 1H 双顶右肩破 21 加仓提醒
+      const prevTags = new Set((prev.tranches || []).map((tr) => tr.tag));
+      const filledPct = Math.round((t.tranches || []).reduce((s, tr) => s + (tr.w || 0), 0) * 100);
+      for (const tr of t.tranches || []) {
+        if ((tr.tag === 'B' || tr.tag === 'C') && !prevTags.has(tr.tag) && nowSec - (tr.ts || t.ts) <= 6 * 3600) {
+          const reason = tr.tag === 'C' ? '1H双顶/底右肩破21' : '15m收盘破颈线';
+          events.push({
+            key: `addon:${tKey}:${tr.tag}`,
+            category: 'addOn',
+            kind: `addon_${tr.tag}`,
+            symbol: sym,
+            tradeId: t.id,
+            side: t.side,
+            ts: tr.ts || nowSec,
+            createdAt: new Date(nowSec * 1000).toISOString(),
+            title: `➕ ${sym} ${t.id} 触发 ${tr.tag}批(${Math.round((tr.w || 0) * 100)}%)`,
+            body: `${sideCn}加仓 · ${reason} @ ${px(tr.entry)} · 已成交 ${filledPct}%`,
+            url: jumpUrl,
+          });
+        }
+      }
+
+      // 3) 止盈 / 止损平仓提醒
+      const prevHitT1 = Boolean(prev.simHitT1 || prev.status === 'OPEN_T1');
+      const curHitT1 = Boolean(t.simHitT1 || t.status === 'OPEN_T1');
+      if (!prev.closed && t.closed) {
+        const unitU = t.riskAcctPct >= 1 ? 10 : 5;
+        const pnlU = (t.realizedR * unitU).toFixed(1);
+        const icon = t.realizedR > 0 ? '✅' : '🛑';
+        const rStr = `${t.realizedR > 0 ? '+' : ''}${Number(t.realizedR).toFixed(2)}R`;
+        events.push({
+          key: `close:${tKey}:${t.status}`,
+          category: 'exit',
+          kind: t.realizedR > 0 ? 'win' : 'loss',
+          symbol: sym,
+          tradeId: t.id,
+          side: t.side,
+          ts: nowSec,
+          createdAt: new Date(nowSec * 1000).toISOString(),
+          title: `${icon} ${sym} ${t.id} ${t.statusShort} ${rStr}`,
+          body: `${sideCn}离场 @ ${px(t.exitPrice)} · 1kU基准 ${t.realizedR > 0 ? '+' : ''}${pnlU}U`,
+          url: jumpUrl,
+        });
+      } else if (!prevHitT1 && curHitT1) {
+        events.push({
+          key: `t1:${tKey}`,
+          category: 'exit',
+          kind: 't1',
+          symbol: sym,
+          tradeId: t.id,
+          side: t.side,
+          ts: nowSec,
+          createdAt: new Date(nowSec * 1000).toISOString(),
+          title: `🎯 ${sym} ${t.id} 触及 T1(1.5R) 推保本`,
+          body: `${sideCn}半仓落袋 @ ${px(t.t1)} · 余仓止损移至各批成本保本`,
+          url: jumpUrl,
+        });
+      }
+    }
+  }
+
+  if (!events.length) return [];
+
+  const notified = await readCryptoKv(CRYPTO_NOTIFIED_KEY, CRYPTO_NOTIFIED_KEY, {});
+  const freshEvents = events.filter((e) => !notified[e.key]);
+  if (!freshEvents.length) return [];
+
+  const config = await readNotifyConfig();
+  const alertLog = await readCryptoKv(CRYPTO_ALERT_LOG_KEY, CRYPTO_ALERT_LOG_KEY, []);
+  const nextLog = Array.isArray(alertLog) ? [...alertLog] : [];
+
+  for (const ev of freshEvents) {
+    notified[ev.key] = nowSec;
+    nextLog.unshift({
+      key: ev.key,
+      category: ev.category,
+      kind: ev.kind,
+      symbol: ev.symbol,
+      tradeId: ev.tradeId,
+      side: ev.side,
+      ts: ev.ts,
+      createdAt: ev.createdAt,
+      title: ev.title,
+      body: ev.body,
+      url: ev.url,
+    });
+    if (config.events?.[ev.category] !== false && (config.barkUrl || config.subscriptions.length > 0)) {
+      await dispatchCryptoNotification(ev, config).catch(() => {});
+    }
+  }
+
+  // 裁剪去重表（保留最新 500 条）与提醒日志（保留最新 60 条）
+  const keptNotified = Object.fromEntries(
+    Object.entries(notified)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 500)
+  );
+  await Promise.all([
+    writeCryptoKv(CRYPTO_NOTIFIED_KEY, CRYPTO_NOTIFIED_KEY, keptNotified).catch(() => {}),
+    writeCryptoKv(CRYPTO_ALERT_LOG_KEY, CRYPTO_ALERT_LOG_KEY, nextLog.slice(0, 60)).catch(() => {}),
+  ]);
+  return freshEvents;
+}
+
 async function runCryptoTradeSync(sym, saved) {
   const sec = { '4h': 14400, '1h': 3600, '15m': 900 };
   const ivs = Object.keys(sec);
@@ -3371,6 +3743,8 @@ async function runCryptoTradeSync(sym, saved) {
   if (liveTrades.length < saved.trades.length) throw new Error('新结果比存档少，已拒绝覆盖');
   const record = { symbol: sym, trades: liveTrades, updatedAt: new Date(Date.now()).toISOString() };
   await writeCryptoTrades(sym, record);
+  // 异步检测并推送新开单 / 加仓 / 平仓事件（失败不影响主存档）
+  await detectAndNotifyTradeEvents(sym, saved.trades, liveTrades, nowSec).catch(() => {});
   return record;
 }
 
@@ -4194,6 +4568,194 @@ module.exports = async function handler(req, res) {
       return res.status(200).json(await getCryptoTrades(sym));
     } catch (e) {
       return res.status(503).json({ error: e.message });
+    }
+  }
+
+  // ══════════════════════════════════════════════════
+  // 虚拟币信号提醒配置与推送接口（iPhone PWA Web Push + Bark）
+  // GET  /api/crypto-notify       公开只读：返回 VAPID 公钥与脱敏状态
+  // POST /api/crypto-notify       需密码：保存 Bark / 开关 / 增删 Web Push 订阅
+  // POST /api/crypto-notify/test  需密码：向已启用通道发送测试推送
+  // GET  /api/crypto-alerts       公开只读：全 7 标的持仓与近期信号提醒流
+  // ══════════════════════════════════════════════════
+  if (reqUrl.startsWith('/api/crypto-notify/test')) {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    if (!requirePassword('请输入看板访问密码以发送测试推送')) return;
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const config = await readNotifyConfig();
+      if (!config.barkUrl && config.subscriptions.length === 0) {
+        return res.status(400).json({ error: '尚未配置 Bark 或开启 iPhone 原生推送' });
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      const result = await dispatchCryptoNotification({
+        key: `test:${nowSec}`,
+        kind: 'test',
+        symbol: 'BTC',
+        tradeId: '',
+        ts: nowSec,
+        title: '🔔 叠Buff 手机提醒测试成功',
+        body: '已连通 iPhone 17 Pro 信号推送 · 后续开单 / 加仓 / 止盈止损将自动直达锁屏',
+        url: `${CRYPTO_MOBILE_BASE_URL}?symbol=BTC`,
+      }, config);
+      return res.status(200).json({ ok: result.bark.ok || result.webPush.sent > 0, result });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  if (reqUrl.startsWith('/api/crypto-notify')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'GET') {
+      try {
+        const [config, vapid] = await Promise.all([
+          readNotifyConfig(),
+          getOrCreateVapidKeys().catch(() => null),
+        ]);
+        return res.status(200).json({
+          vapidPublicKey: vapid?.publicKey || '',
+          hasBark: Boolean(config.barkUrl),
+          barkMasked: maskBarkUrl(config.barkUrl),
+          barkSound: config.barkSound,
+          barkLevel: config.barkLevel,
+          pushCount: config.subscriptions.length,
+          events: config.events,
+          updatedAt: config.updatedAt,
+        });
+      } catch (e) {
+        return res.status(500).json({ error: e.message });
+      }
+    }
+    if (req.method === 'POST') {
+      if (!requirePassword('请输入看板访问密码以保存提醒设置')) return;
+      try {
+        const rawBody = typeof req.body === 'string' ? req.body : (req.body ? JSON.stringify(req.body) : await readRequestBody(req, 64 * 1024));
+        const body = JSON.parse(rawBody || '{}');
+        const config = await readNotifyConfig();
+        const action = String(body.action || 'save');
+
+        if (action === 'subscribe') {
+          const sub = body.subscription;
+          if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
+            return res.status(400).json({ error: '无效的浏览器推送订阅对象' });
+          }
+          const cleanSub = {
+            endpoint: String(sub.endpoint),
+            expirationTime: sub.expirationTime ?? null,
+            keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) },
+            ua: String(body.ua || req.headers['user-agent'] || '').slice(0, 120),
+            createdAt: new Date().toISOString(),
+          };
+          const others = config.subscriptions.filter((s) => s.endpoint !== cleanSub.endpoint);
+          config.subscriptions = [cleanSub, ...others].slice(0, 10);
+        } else if (action === 'unsubscribe') {
+          const ep = String(body.endpoint || '');
+          config.subscriptions = ep
+            ? config.subscriptions.filter((s) => s.endpoint !== ep)
+            : [];
+        } else {
+          // action === 'save'
+          if (body.barkUrl !== undefined) {
+            config.barkUrl = body.barkUrl === '' ? '' : normalizeBarkUrl(body.barkUrl);
+          }
+          if (typeof body.barkSound === 'string' && body.barkSound.trim()) {
+            config.barkSound = body.barkSound.trim().slice(0, 32);
+          }
+          if (['active', 'timeSensitive', 'passive'].includes(body.barkLevel)) {
+            config.barkLevel = body.barkLevel;
+          }
+          if (body.events && typeof body.events === 'object') {
+            config.events = {
+              entry: body.events.entry !== false,
+              addOn: body.events.addOn !== false,
+              exit: body.events.exit !== false,
+            };
+          }
+        }
+
+        config.updatedAt = new Date().toISOString();
+        await writeCryptoKv(CRYPTO_NOTIFY_CONFIG_KEY, CRYPTO_NOTIFY_CONFIG_KEY, config);
+        return res.status(200).json({
+          ok: true,
+          hasBark: Boolean(config.barkUrl),
+          barkMasked: maskBarkUrl(config.barkUrl),
+          barkSound: config.barkSound,
+          barkLevel: config.barkLevel,
+          pushCount: config.subscriptions.length,
+          events: config.events,
+          updatedAt: config.updatedAt,
+        });
+      } catch (e) {
+        return res.status(400).json({ error: e.message });
+      }
+    }
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (reqUrl.startsWith('/api/crypto-alerts')) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const [alerts, records] = await Promise.all([
+        readCryptoKv(CRYPTO_ALERT_LOG_KEY, CRYPTO_ALERT_LOG_KEY, []),
+        Promise.all(CRYPTO_TRADE_SYMBOLS.map((sym) => readCryptoTrades(sym).catch(() => ({ symbol: sym, trades: [], updatedAt: null })))),
+      ]);
+      const bySymbol = {};
+      const openTrades = [];
+      for (const rec of records) {
+        const list = Array.isArray(rec?.trades) ? rec.trades : [];
+        const openList = list.filter((t) => !t.closed && (t.status === 'OPEN' || t.status === 'OPEN_T1'));
+        const latest = list.length ? list[list.length - 1] : null;
+        bySymbol[rec.symbol] = {
+          total: list.length,
+          open: openList.length,
+          updatedAt: rec.updatedAt || null,
+          latest: latest ? {
+            id: latest.id,
+            side: latest.side,
+            dt: latest.dt,
+            ts: latest.ts,
+            status: latest.status,
+            statusShort: latest.statusShort,
+            realizedR: latest.realizedR,
+            sizingTag: latest.sizingTag,
+            combo: latest.combo,
+            entry: latest.entry,
+            sl: latest.sl,
+            t1: latest.t1,
+            t2: latest.t2,
+            keyLevelLabel: latest.keyLevelLabel,
+          } : null,
+        };
+        for (const t of openList) {
+          openTrades.push({
+            symbol: rec.symbol,
+            id: t.id,
+            side: t.side,
+            dt: t.dt,
+            ts: t.ts,
+            status: t.status,
+            statusShort: t.statusShort,
+            realizedR: t.realizedR,
+            sizingTag: t.sizingTag,
+            combo: t.combo,
+            entry: t.entry,
+            sl: t.sl,
+            t1: t.t1,
+            t2: t.t2,
+            keyLevelLabel: t.keyLevelLabel,
+          });
+        }
+      }
+      openTrades.sort((a, b) => b.ts - a.ts);
+      return res.status(200).json({
+        alerts: Array.isArray(alerts) ? alerts : [],
+        openTrades,
+        bySymbol,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
     }
   }
 

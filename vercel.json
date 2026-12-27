@@ -57,6 +57,9 @@
     { "source": "/api/cn-futures",     "destination": "/api/data" },
     { "source": "/api/crypto-klines",  "destination": "/api/data" },
     { "source": "/api/crypto-trades",  "destination": "/api/data" },
+    { "source": "/api/crypto-notify/test", "destination": "/api/data" },
+    { "source": "/api/crypto-notify",  "destination": "/api/data" },
+    { "source": "/api/crypto-alerts",  "destination": "/api/data" },
     { "source": "/api/cron/crypto-trades-:slot", "destination": "/api/data?cronCryptoTrades=1" },
     { "source": "/api/cron/cn-options-preclose-510500", "destination": "/api/data?cronSymbol=510500&cronMode=preclose" },
     { "source": "/api/cron/cn-options-preclose-159922", "destination": "/api/data?cronSymbol=159922&cronMode=preclose" },
@@ -78,6 +81,10 @@
     { "source": "/api/capitol-trades", "destination": "/api/data" },
     { "source": "/api/ai-wheel-advice", "destination": "/api/data" },
     { "source": "/api/futu/:path*",     "destination": "/api/data" },
+    { "source": "/m",                   "destination": "/m.html" },
+    { "source": "/m/",                  "destination": "/m.html" },
+    { "source": "/crypto",              "destination": "/m.html" },
+    { "source": "/crypto/",             "destination": "/m.html" },
     { "source": "/(.*)",                "destination": "/index.html" }
   ],
   "headers": [
@@ -86,7 +93,7 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https:; img-src 'self' data: https:;"
+          "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https:; img-src 'self' data: https:; worker-src 'self'; manifest-src 'self';"
         },
         {
           "key": "X-Content-Type-Options",
