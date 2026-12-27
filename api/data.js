@@ -3477,6 +3477,12 @@ function maskBarkUrl(url) {
   }
 }
 
+let webPushPromise = null;
+function loadWebPush() {
+  webPushPromise ||= import('web-push').then((m) => m.default || m);
+  return webPushPromise;
+}
+
 async function getOrCreateVapidKeys() {
   if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
     return {
@@ -3493,7 +3499,7 @@ async function getOrCreateVapidKeys() {
       subject: existing.subject || 'mailto:alerts@wheel-data.vercel.app',
     };
   }
-  const webpush = require('web-push');
+  const webpush = await loadWebPush();
   const pair = webpush.generateVAPIDKeys();
   const saved = {
     publicKey: pair.publicKey,
@@ -3543,7 +3549,7 @@ async function dispatchCryptoNotification(event, config) {
   // 2) iPhone PWA 原生 Web Push
   if (config.subscriptions.length > 0) {
     try {
-      const webpush = require('web-push');
+      const webpush = await loadWebPush();
       const vapid = await getOrCreateVapidKeys();
       webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
       const payload = JSON.stringify({
