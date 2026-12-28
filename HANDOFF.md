@@ -1,6 +1,14 @@
 # 当前进度
 
-最后更新：2026-12-28 · Gemini
+最后更新：2026-12-28 · Codex（独立研究分支）
+
+## BTC 回放交接
+
+- `research/btc-replay-2026q4` 从 PR #3 分出。仅用于公开历史行情研究，未修改线上引擎、归档或交易参数。不要直接合并研究工作流到 main。
+- [12 月 25 日复盘及对照结果](docs/btc-replay-2026.md)。Node 24 运行 `node research/btc-replay.mjs` 和加 `--q3` 的版本。GitHub Actions 52282787153 两段回放、npm run check 和 npm run build 通过。
+- 保留 v10 正式信号。严格过滤在第三季度漏掉盈利多单。下一步用未参与选择规则的行情验证仅减半独立 A 批和支阻互换。不要把这次复盘当成实盘成绩。
+
+## 此前进度 · Gemini
 
 ## 刚完成
 - **修复 A 股期权链实时行情超时回退为历史缓存问题（`src/cnOptionDirect.js`、`src/App.jsx`、`api/data.js`、`vercel.json`、`server.js`）**：
