@@ -928,15 +928,18 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
     if (kept.length >= 6) break;
   }
 
-  // v9：不挤掉已有多次确认位的前提下，若不足 6 条线则补充清晰、未穿烂、波段显著的单次 4H 大前高/大前低
-  if (kept.length < 6 && pivots.length >= 2) {
+  // v9.1：不挤掉近处（≤12%）多次确认位的前提下，补充清晰、波段显著的单次 4H 大前高/大前低；
+  // 若 6 个槽位已满，仅允许距现价 ≤12% 的近期清晰前高/前低替换掉距现价 >12% 的远期非极值老线
+  if (pivots.length >= 2) {
     const orderedPivots = [...pivots].sort((a, b) => a.idx - b.idx);
+    const recent8 = win.slice(-8);
     const singleExtras = [];
     for (let i = 0; i < orderedPivots.length; i += 1) {
       const p = orderedPivots[i];
       const age = win.length - 1 - p.idx;
       if (age < 8 || age > 120) continue;
-      if (Math.abs(p.price - spot) / spot > 0.22) continue;
+      const distSpot = Math.abs(p.price - spot) / spot;
+      if (distSpot > 0.22) continue;
       if (p.kind === 'H' && p.price < spot * 0.994) continue;
       if (p.kind === 'L' && p.price > spot * 1.006) continue;
       const prev = i > 0 ? orderedPivots[i - 1] : null;
@@ -945,7 +948,16 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
       const rightAmp = next ? Math.abs(next.price - p.price) / p.price : Math.abs(spot - p.price) / p.price;
       const prominence = Math.min(leftAmp, rightAmp);
       const maxSwing = Math.max(leftAmp, rightAmp);
-      if (prominence < zzPct * 1.2 || maxSwing < zzPct * 1.85) continue;
+      if (prominence < zzPct * 1.2 || maxSwing < zzPct * 1.75) continue;
+
+      // 近 8 根（~32h）必须彻底未被实体穿过；近 24 根与形成后累计实体穿过 ≤ 2 次（允许单次假突破回落，排除横盘穿烂）
+      let recent8Cross = 0;
+      for (const b of recent8) {
+        const lo = Math.min(b.open, b.close);
+        const hi = Math.max(b.open, b.close);
+        if (lo < p.price * 0.998 && hi > p.price * 1.002) recent8Cross += 1;
+      }
+      if (recent8Cross > 0) continue;
 
       let recentCross = 0;
       for (const b of recent24) {
@@ -953,7 +965,7 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
         const hi = Math.max(b.open, b.close);
         if (lo < p.price * 0.998 && hi > p.price * 1.002) recentCross += 1;
       }
-      if (recentCross > 0) continue;
+      if (recentCross > 2) continue;
 
       let slicedAfter = 0;
       for (let j = p.idx + 2; j < win.length; j += 1) {
@@ -962,7 +974,7 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
         const hi = Math.max(b.open, b.close);
         if (lo < p.price * 0.998 && hi > p.price * 1.002) slicedAfter += 1;
       }
-      if (slicedAfter > 1) continue;
+      if (slicedAfter > 2) continue;
 
       const kind = p.kind === 'H' ? '大前高' : '大前低';
       const role = p.kind === 'H' ? 'RES' : 'SUP';
@@ -979,18 +991,33 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
         isSinglePivot: true,
         isRangeExtreme: false,
         hasMatureTouch: true,
-        bodyCross: 0,
+        bodyCross: recentCross,
         kind,
         role,
         label: `4H ${kind} ${priceLabel}`,
         score: prominence * 100 + maxSwing * 30,
+        distSpot,
       });
     }
-    singleExtras.sort((a, b) => b.score - a.score);
+    singleExtras.sort((a, b) => a.distSpot - b.distSpot || b.score - a.score);
     for (const lv of singleExtras) {
-      if (kept.length >= 6) break;
       if (kept.some((k) => Math.abs(k.price - lv.price) / k.price < minSpacing)) continue;
-      kept.push(lv);
+      if (kept.length < 6) {
+        kept.push(lv);
+      } else if (lv.distSpot <= 0.12) {
+        // 仅替换距现价 >12% 且非箱体绝对极值的远期老线，绝不挤掉近处多次确认位
+        let farIdx = -1;
+        let farDist = 0.12;
+        for (let k = 0; k < kept.length; k += 1) {
+          if (kept[k].isRangeExtreme) continue;
+          const d = Math.abs(kept[k].price - spot) / spot;
+          if (d > farDist) {
+            farDist = d;
+            farIdx = k;
+          }
+        }
+        if (farIdx >= 0) kept[farIdx] = lv;
+      }
     }
   }
   return kept.sort((a, b) => b.price - a.price);
