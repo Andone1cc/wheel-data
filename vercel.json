@@ -1,7 +1,7 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
-  "regions": ["hkg1"],
+  "regions": ["hnd1"],
   "crons": [
     {
       "path": "/api/cron/cn-options-preclose-510500",

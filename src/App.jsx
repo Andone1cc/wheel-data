@@ -3744,7 +3744,15 @@ function CnOptionStudioPanel({active,cnPositions=[],cnClosed=[],onQuickAddOption
                 <span>标的现价：<strong style={{color:ACC.teal,fontFamily:'IBM Plex Mono,monospace'}}>{chainSymbol==='MO'?fmt(chainData.payload.underlyingPrice,2):`¥${fmt(chainData.payload.underlyingPrice,3)}`}</strong></span>
                 {chainData.payload.indexPrice&&chainSymbol!=='MO'&&<span>{chainData.payload.indexName}：<strong style={{color:ACC.amber,fontFamily:'IBM Plex Mono,monospace'}}>{fmt(chainData.payload.indexPrice,1)}</strong></span>}
                 <span>合约乘数：<strong style={{fontFamily:'IBM Plex Mono,monospace'}}>{fmt(chainData.payload.multiplier,0)}</strong></span>
-                <span style={{marginLeft:'auto',fontSize:11,color:V('faint')}}>数据源：{chainData.payload.source} · {chainData.payload.quoteTime}</span>
+                <span
+                  style={{marginLeft:'auto',fontSize:11,color:chainData.payload.stale?ACC.amber:V('faint'),display:'inline-flex',alignItems:'center',gap:6}}
+                  title={chainData.payload.stale?(chainData.payload.upstreamErrors||[]).join(' | '):chainData.payload.notice||''}
+                >
+                  {chainData.payload.stale
+                    ?<span style={{padding:'1px 6px',borderRadius:4,background:'rgba(245,183,49,0.16)',color:ACC.amber,fontWeight:600}}>历史缓存（实时源超时）</span>
+                    :<span style={{color:ACC.teal,fontWeight:600}}>● 实时</span>}
+                  <span>数据源：{chainData.payload.source} · {chainData.payload.quoteTime}</span>
+                </span>
               </div>
             )}
           </div>

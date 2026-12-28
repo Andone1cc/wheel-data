@@ -2528,7 +2528,7 @@ async function fetchSinaOptionChain(config, month, months) {
     `https://hq.sinajs.cn/list=${listQuery}`,
     {
       headers: { Accept: '*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://finance.sina.com.cn/' },
-      timeoutMs: 4000,
+      timeoutMs: 6000,
       attempts: 1,
     },
     'arrayBuffer',
@@ -2572,7 +2572,7 @@ async function fetchSinaOptionChain(config, month, months) {
       `https://hq.sinajs.cn/list=${chunk.join(',')}`,
       {
         headers: { Accept: '*/*', 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://finance.sina.com.cn/' },
-        timeoutMs: 4500,
+        timeoutMs: 6000,
         attempts: 1,
       },
       'arrayBuffer',
