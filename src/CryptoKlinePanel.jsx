@@ -117,7 +117,8 @@ function formatCrosshairTime(time) {
 }
 
 const DEEP_KLINE_LIMITS = { '4h': 800, '1h': 420, '15m': 900, '5m': 380 };
-const SCAN_KLINE_LIMITS = { '4h': 300, '1h': 260, '15m': 260 };
+// 为未收盘的末根预留一个位置，避免恰好缺少一根已收盘样本。
+const SCAN_KLINE_LIMITS = { '4h': 601, '1h': 261, '15m': 261 };
 
 function fetchWithTimeout(url, options = {}, timeoutMs = 14000, outerSignal = null) {
   const controller = new AbortController();
@@ -741,9 +742,12 @@ export default function CryptoKlinePanel({
           const prevTf = next[s]?.timeframes || {};
           const mergedTf = { ...prevTf };
           Object.entries(res.value.timeframes || {}).forEach(([k, arr]) => {
-            if (!mergedTf[k]?.length || (arr?.length || 0) >= mergedTf[k].length) {
-              mergedTf[k] = arr;
-            }
+            if (!arr?.length) return;
+            const prev = mergedTf[k] || [];
+            if (prev.length && prev.at(-1).time > arr.at(-1).time) return;
+            // 浅扫也要替换重叠区，防止用新时间戳把旧缓存的未收盘值当成终值。
+            const prefix = prev.filter((bar) => bar.time < arr[0].time);
+            mergedTf[k] = [...prefix, ...arr].slice(-Math.max(prev.length, arr.length));
           });
           next[s] = {
             ...res.value,
@@ -884,7 +888,10 @@ export default function CryptoKlinePanel({
   }, [timeframe]);
 
   // 当前查看的方向（默认跟随 AI 综合推荐，也可手动切换审视做多 / 做空预案）
-  const setup = useMemo(() => inspectClosedSetup(activePayload?.timeframes, symbol, snapshotTime(activePayload)), [activePayload, symbol]);
+  const setups = useMemo(() => Object.fromEntries(Object.entries(dataMap).map(([sym, data]) =>
+    [sym, inspectClosedSetup(data?.timeframes, sym, snapshotTime(data))]
+  )), [dataMap]);
+  const setup = setups[symbol] || { reason: '等待行情', closeTs: 0 };
   const activeSide = buffTab === 'AUTO'
     ? (setup.candidate?.side || activeAnalysis?.aiAdvice?.side || 'LONG')
     : buffTab;
@@ -942,6 +949,7 @@ export default function CryptoKlinePanel({
     symbol,
     timeframe,
     activeTfObj,
+    setup,
     activeAnalysis,
     activePlan,
     activeEval,
@@ -1226,7 +1234,7 @@ export default function CryptoKlinePanel({
       }
 
       // 15m（含 A 破21 / B 破颈线 / C 1H过21）与 1H（保留双顶/双底）活跃形态折线与标注
-      const activePatObj = timeframe === '15m' ? activeTfObj.pattern15m : (timeframe === '1h' ? activeTfObj.pattern1h : null);
+      const activePatObj = timeframe === '15m' ? setup.tf15?.pattern15m : (timeframe === '1h' ? setup.tf1?.pattern1h : null);
       if (activePatObj) {
         const pObj = activePatObj;
         const is1h = timeframe === '1h';
@@ -2633,35 +2641,17 @@ export default function CryptoKlinePanel({
     </button>
   );
 
-  const getCoinRadarBadge = (an) => {
-    if (!an?.aiAdvice) return null;
-    const ai = an.aiAdvice;
-    const dirCn = ai.side === 'SHORT' ? '空' : '多';
-    if (ai.actionCode === 'EXECUTE_FULL') {
-      return {
-        text: `✅ 顺势${dirCn} 1%`,
-        bg: ai.side === 'SHORT' ? 'rgba(248,113,113,0.18)' : 'rgba(61,214,140,0.18)',
-        color: ai.side === 'SHORT' ? '#f87171' : '#3dd68c',
-      };
-    }
-    if (ai.actionCode === 'EXECUTE_HALF') {
-      return {
-        text: `⚡ 轻仓${dirCn} 0.5%`,
-        bg: 'rgba(245,183,49,0.18)',
-        color: '#f5b731',
-      };
-    }
-    if (ai.actionCode === 'PREPARE') {
-      return {
-        text: `👀 等15m·${dirCn}`,
-        bg: 'rgba(45,212,191,0.16)',
-        color: '#2dd4bf',
-      };
-    }
+  const getCoinRadarBadge = (snapshot) => {
+    const c = snapshot?.candidate;
+    if (!c) return { text: snapshot?.reason ? '待补数据' : '等待条件', bg: 'rgba(148,163,184,0.12)', color: 'var(--dim)' };
+    if (c.isCounterProbe) return {
+      text: snapshot.comparison.excludeProbe ? '单触点·仅复核' : '仅观察',
+      bg: 'rgba(167,139,250,0.16)', color: '#c4b5fd',
+    };
     return {
-      text: `观望 ${an.longCount}多/${an.shortCount}空`,
-      bg: 'rgba(148,163,184,0.12)',
-      color: 'var(--dim)',
+      text: c.side === 'SHORT' ? '空头候选' : '多头候选',
+      bg: c.side === 'SHORT' ? 'rgba(248,113,113,0.18)' : 'rgba(61,214,140,0.18)',
+      color: c.side === 'SHORT' ? '#f87171' : '#3dd68c',
     };
   };
 
@@ -2916,10 +2906,9 @@ export default function CryptoKlinePanel({
             <div className="crypto-watchlist-grid">
               {watchlist.map((item) => {
                 const payload = dataMap[item.symbol];
-                const an = analysisMap[item.symbol];
                 const isSel = symbol === item.symbol;
                 const chg = payload?.change24hPct;
-                const buffBadge = getCoinRadarBadge(an);
+                const buffBadge = getCoinRadarBadge(setups[item.symbol]);
                 return (
                   <button
                     key={item.symbol}
@@ -3014,7 +3003,7 @@ export default function CryptoKlinePanel({
             {!mobileMode && activeEval && (
               <span
                 className="crypto-signal-verdict"
-                style={{ background: toneBg(activeEval.actionTone), color: toneColor(activeEval.actionTone) }}
+                style={{ background: getCoinRadarBadge(setup).bg, color: getCoinRadarBadge(setup).color }}
               >
                 {candidate ? (candidate.isCounterProbe ? '仅观察' : '收盘候选') : '等待收盘条件'}
               </span>
@@ -3406,9 +3395,9 @@ export default function CryptoKlinePanel({
         if (candidate?.wick4) sig4hList.push(isShort ? '长上影' : '长下影');
         if (candidate?.hitEma200Overlap) sig4hList.push('叠EMA200');
         if (candidate?.hitEma21Overlap) sig4hList.push('叠EMA21');
-        const aHit = Boolean(candidate);
-        const bHit = Boolean(candidate?.bAlready);
-        const cHit = Boolean(candidate?.cAlready);
+        const aHit = Boolean(candidate && !candidate.isCounterProbe);
+        const bHit = aHit && candidate.bAlready;
+        const cHit = aHit && candidate.cAlready;
         const pos1h = tf1 ? 'EMA21 ' + px(tf1.lastEma21) : '—';
         const h1Pat = isShort ? tf1?.pattern1h?.doubleTop : tf1?.pattern1h?.doubleBottom;
         const sig1hList = [h1Pat ? (isShort ? 'M顶' : 'W底') : '待结构', cHit ? '右肩收破21' : 'C批待确认'];
@@ -3416,11 +3405,12 @@ export default function CryptoKlinePanel({
         const pat = isShort ? p15?.doubleTop : p15?.doubleBottom;
         const pos15 = tf15m ? 'EMA21 ' + px(tf15m.lastEma21) + (pat ? ' · 颈线 ' + px(pat.neckline) : '') : '—';
         const sig15List = [pat ? (isShort ? 'M顶' : 'W底') : '等待三点形态'];
-        if (candidate) sig15List.push(bHit ? 'AB 条件满足' : 'A 条件满足', candidate.rsi15Strong ? '强背离' : '无强背离');
+        if (candidate) sig15List.push(candidate.isCounterProbe ? '仅观察' : bHit ? 'AB 条件满足' : 'A 条件满足', candidate.rsi15Strong ? '强背离' : '无强背离');
         else if (pat) sig15List.push('未通过全部条件');
         const isCounterProbeLive = Boolean(candidate?.isCounterProbe);
         const tierLabel = setup.reason || (!candidate ? '等待收盘候选'
-          : isCounterProbeLive ? '仅观察 · ' + candidate.missingReason
+          : setup.comparison.excludeProbe ? '单触点 · 试算排除'
+            : isCounterProbeLive ? '仅观察 · ' + candidate.missingReason
             : stopTier === 'WIDE' ? '宽档模拟' : 'v10 候选 · ' + candidate.sizingTag);
         const batchRiskPct = effectiveRiskPct;
         const totalRiskU = sizing.riskAmountU;

@@ -3194,13 +3194,15 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
 // 独立证据试算。极值无论跨几个周期只算一次，EMA 与影线属于同一组位置确认。
 // 仅供复核。保持 v10 clarityHits、风险、持久化和通知路径不变。
 export function compareBuffEvidence(c) {
+  // v10 只排除补位的 isSinglePivot，箱体极值还可能通过主聚类产生单触点。
+  const excludeProbe = Boolean(c.isCounterProbe && c.matched?.touchCount === 1);
   const divergence = Boolean(c.rsi15Strong);
   const extreme = Boolean(c.ob4 || c.ob15);
   const confluence = Boolean(c.hitEma200Overlap || c.hitEma21Overlap || c.wick4);
   const hits = [divergence, extreme, confluence].filter(Boolean).length;
   return {
-    divergence, extreme, confluence, hits,
-    grade: c.isTrend ? (hits >= 2 ? 'A' : 'B') : (c.isCounterProbe ? '观察' : '逆势'),
+    divergence, extreme, confluence, hits, excludeProbe,
+    grade: excludeProbe ? '排除单触点' : c.isTrend ? (hits >= 2 ? 'A' : 'B') : (c.isCounterProbe ? '观察' : '逆势'),
   };
 }
 

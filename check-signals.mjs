@@ -66,3 +66,8 @@ assert.match(inspectClosedSetup(gap, 'BTC', end).reason, /缺线/);
 assert.match(inspectClosedSetup(frames, 'BTC', end + 1800).reason, /缺线/);
 assert.match(inspectClosedSetup({ ...frames, '4h': [] }, 'BTC', end).reason, /历史不足/);
 console.log('OK：4H 多空共振、收盘、波段确认、历史回放、缺线保护与去重评分');
+
+assert.equal(compareBuffEvidence({ isCounterProbe: true, matched: { touchCount: 1 } }).excludeProbe, true);
+assert.equal(compareBuffEvidence({ isCounterProbe: true, matched: { touchCount: 2 } }).excludeProbe, false);
+assert.equal(compareBuffEvidence({ isCounterProbe: true, matched: { kind: 'EMA200' } }).excludeProbe, false);
+assert.equal(compareBuffEvidence({ isTrend: true, matched: { touchCount: 1 } }).excludeProbe, false);

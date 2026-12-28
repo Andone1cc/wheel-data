@@ -6,6 +6,7 @@ import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF
 import { BTC_REVIEW_ARCHIVE_TRADES as REVIEW_ARCHIVE } from './src/cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL as CAUSAL_ARCHIVE, CAUSAL_ARCHIVE_CUTOFF_TS as CAUSAL_CUTOFF } from './src/cryptoCausalArchive.js';
 import './check-signals.mjs';
+import './audit-v10.mjs';
 import { buildSymbolTradeRecords, scanLiveForwardTrades, inspectClosedSetup } from './src/cryptoQuant.js';
 
 // ── 1. 归档（原单 T01–T25 + 新版优化 23 笔 + 6 标的 10–12 月因果前向归档）──
