@@ -2636,10 +2636,10 @@ export function is1hMTopCBatchTriggered(candles1h, closeTs, isLong, entryTs) {
 }
 
 /**
- * v9 规则评估器（方案 A + 0.2% 观察轨保留真实触达互换）：
+ * v10 规则评估器（收窄真实触达范围 + 方案 A + 0.2% 观察轨保留真实触达互换）：
  * - 4H 大级别真硬位（detectMajor4hLevels 最多 6 条水平线 + 补空位清晰单次大前高/大前低 + 600 根预热 EMA200；不认孤立 EMA21）
  * - 单次大前高/大前低仅限正式单（防 0.2% 观察轨盲接飞刀）；支阻互换：正式单仅限 4H 顺势，0.2% 观察轨允许记录真实触达互换
- * - 真实触达关键位校验：按本次 15m W底/M顶 真实极点 ①/② 对齐画线中心价，未触达 ≤ 0.60%、刺破收回 ≤ 0.85%，杜绝悬空抢跑与深破废位
+ * - 真实触达关键位校验（v10 收窄）：W/M 最深极点对齐画线中心价，未触达 ≤ 0.35%、刺破收回 ≤ 0.65%，且右脚 ② 距画线 ≤ 0.80%，杜绝悬空抬脚追单与深破废位
  * - 4H 同一关键位全轨共享锁：未触及另一个 4H 水平关键位前只开单一次
  * - 15m EMA21 同侧真三点 W底/M顶 + A25 / B25 / C50(1H二破21) + 固定 1.5R/2.0R
  * 严格因果：只读取 an（由 higherTfAsOf 还原）与已收盘 K 线。
@@ -2771,15 +2771,16 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
       hardLevels.push({ kind: 'EMA200', isFlip: false, label: `4H EMA200 ${formatCryptoPrice(tf4.lastEma200, symbol)}`, price: tf4.lastEma200 });
     }
 
-    // 真实触达校验：直接以 W/M 真实极点 patExt 对比画线价格 lv.price（未触达 ≤ 0.60%，刺破收回 ≤ 0.85%）
+    // 真实触达校验（v10 收窄）：W/M 最深极点 patExt 未触达 ≤ 0.35%、刺破收回 ≤ 0.65%，且第二脚（右脚 ②）距画线 ≤ 0.80%（杜绝抬脚悬空追单）
     let matched = null;
     for (const lv of hardLevels) {
       const shortfall = isLong ? (patExt - lv.price) / lv.price : (lv.price - patExt) / lv.price;
       const pierce = Math.max(0, -shortfall);
+      const p2Shortfall = isLong ? (pt2.price - lv.price) / lv.price : (lv.price - pt2.price) / lv.price;
       const dist = Math.abs(patExt - lv.price) / lv.price;
       const rightSide = isLong ? entry >= lv.price * 0.995 : entry <= lv.price * 1.005;
-      if (shortfall <= 0.006 && pierce <= 0.0085 && rightSide && (!matched || dist < matched.dist)) {
-        matched = { ...lv, dist, shortfall };
+      if (shortfall <= 0.0035 && pierce <= 0.0065 && p2Shortfall <= 0.008 && rightSide && (!matched || dist < matched.dist)) {
+        matched = { ...lv, dist, shortfall, p2Shortfall };
       }
     }
     if (!matched) continue;
