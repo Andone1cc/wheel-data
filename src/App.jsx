@@ -8,6 +8,7 @@ import {
   buildShortPutPayoff,
   buildTickerStrategies,
 } from './usOptionStrategies';
+import { canFetchCnOptionDirect, fetchCnOptionDirectJsonp } from './cnOptionDirect';
 const CryptoKlinePanel = React.lazy(() => import('./CryptoKlinePanel'));
 const CnFuturesBasisPanel = React.lazy(() => import('./CnFuturesBasisPanel'));
 
@@ -5511,12 +5512,41 @@ const cnOptionMark=(contract)=>{
   return Number.isFinite(settlement)&&settlement>0?settlement:null;
 };
 async function fetchCnOptionSnapshot(symbol,month,force=false,realtime=false,opts={}){
-  const response=await cnOptionFetch(symbol,month,{refresh:force,realtime,...opts});
-  const raw=await response.text();
-  let payload;
-  try{payload=JSON.parse(raw);}catch{throw new Error('期权行情返回格式异常');}
-  if(!response.ok)throw new Error(payload?.detail||payload?.error||`HTTP ${response.status}`);
-  return payload;
+  const norm=String(symbol||'').trim().toUpperCase();
+  const preferDirect=realtime&&(norm==='588000'||norm==='510500')&&canFetchCnOptionDirect(norm);
+  if(preferDirect){
+    try{
+      const direct=await fetchCnOptionDirectJsonp(norm,month);
+      if(direct?.contracts?.length)return direct;
+    }catch{
+      // 浏览器直连受限时静默回退至后端通道
+    }
+  }
+  let backendErr=null;
+  try{
+    const response=await cnOptionFetch(symbol,month,{refresh:force,realtime,...opts});
+    const raw=await response.text();
+    let payload;
+    try{payload=JSON.parse(raw);}catch{throw new Error('期权行情返回格式异常');}
+    if(!response.ok)throw new Error(payload?.detail||payload?.error||`HTTP ${response.status}`);
+    // 若后端因云端 IP 限流回退为历史缓存，自动补走浏览器直连获取实时盘口
+    if(payload?.stale&&canFetchCnOptionDirect(norm)){
+      try{
+        const direct=await fetchCnOptionDirectJsonp(norm,month||payload.selectedMonth||'');
+        if(direct?.contracts?.length)return direct;
+      }catch{}
+    }
+    return payload;
+  }catch(e){
+    backendErr=e;
+  }
+  if(!preferDirect&&canFetchCnOptionDirect(norm)){
+    try{
+      const direct=await fetchCnOptionDirectJsonp(norm,month);
+      if(direct?.contracts?.length)return direct;
+    }catch{}
+  }
+  throw backendErr||new Error('期权行情请求失败');
 }
 
 function calcCnOption(p,markPrice=p.currentPrice){

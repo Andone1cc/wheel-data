@@ -12,7 +12,7 @@ process.env.NODE_ENV ||= 'development';
 process.env.ACCESS_PASSWORD ||= 'local';
 process.env.LOCAL_DATA_FILE ||= path.join(ROOT, '.local-data', 'wheel_data.json');
 
-const CSP = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https: http:; img-src 'self' data: https:; worker-src 'self'; manifest-src 'self';";
+const CSP = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' https://cdnjs.cloudflare.com https://yunhq.sse.com.cn:32042 https://stock.finance.sina.com.cn; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; connect-src 'self' https: http:; img-src 'self' data: https:; worker-src 'self'; manifest-src 'self';";
 
 const SECURITY_HEADERS = {
   'Content-Security-Policy': CSP,

@@ -2662,12 +2662,12 @@ async function fetchSseOfficialChain(config, month, months) {
   const expiry = fourthWednesday(month);
   const [chain, underlying] = await Promise.all([
     fetchJson(sseHqUrl(`v1/sho/list/tstyle/${config.symbol}_${month.slice(-2)}`, {
-      select: 'contractid,last,chg_rate,presetpx,exepx',
+      select: 'contractid,last,chg_rate,presetpx,exepx,bidpx1,askpx1,volume,open_interest',
       order: 'contractid,ase',
-    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }).catch((err) => { throw new Error(`上交所期权链: ${err.message}`); }),
+    }), { headers: SSE_HEADERS, timeoutMs: 6500, attempts: 1 }).catch((err) => { throw new Error(`上交所期权链: ${err.message}`); }),
     fetchJson(sseHqUrl(`v1/sh1/list/self/${config.symbol}`, {
       select: 'code,cpxxextendname,last,change,chg_rate,amp_rate,volume,amount,prev_close',
-    }), { headers: SSE_HEADERS, timeoutMs: 5000, attempts: 1 }).catch((err) => { throw new Error(`上交所标的: ${err.message}`); }),
+    }), { headers: SSE_HEADERS, timeoutMs: 6500, attempts: 1 }).catch((err) => { throw new Error(`上交所标的: ${err.message}`); }),
   ]);
   const underlyingRow = underlying?.list?.[0];
   const underlyingPrice = marketNumber(underlyingRow?.[2]);
@@ -2677,6 +2677,8 @@ async function fetchSseOfficialChain(config, month, months) {
     const contractId = String(row?.[0] || '');
     const type = contractId.includes('P') ? 'P' : 'C';
     const contractStyle = contractId.slice(11, 12) || 'M';
+    const bid = marketNumber(row?.[5]);
+    const ask = marketNumber(row?.[6]);
     return {
       code: contractId,
       name: contractId,
@@ -2686,14 +2688,14 @@ async function fetchSseOfficialChain(config, month, months) {
       expiry,
       dte: daysUntil(expiry),
       bidSize: null,
-      bid: null,
-      ask: null,
+      bid: bid > 0 ? bid : null,
+      ask: ask > 0 ? ask : null,
       askSize: null,
       last: marketNumber(row?.[1]),
       previousSettlement: marketNumber(row?.[3]),
       changePct: marketNumber(row?.[2]),
-      volume: null,
-      openInterest: null,
+      volume: marketNumber(row?.[7]),
+      openInterest: marketNumber(row?.[8]),
       quoteTime: formatSseQuoteTime(chain.date, chain.time),
       contractStyle,
       priceSource: 'sse-official-realtime',
@@ -2713,8 +2715,8 @@ async function fetchSseOfficialChain(config, month, months) {
     source: 'sse-official-realtime',
     freshness: 'realtime',
     receivedAt: new Date().toISOString(),
-    notice: '上交所官方实时行情；官方公网接口不含 Bid/Ask、成交量和持仓量。',
-    greekNote: 'IV/Delta 由上交所官方实时最新价按 Black-Scholes 反推，仅供研究。',
+    notice: '上交所官方实时行情（含买卖一档、成交量与持仓量）。',
+    greekNote: 'IV/Delta 优先按买卖中间价（无盘口时取最新价）以 Black-Scholes 反推，仅供研究。',
   };
 }
 

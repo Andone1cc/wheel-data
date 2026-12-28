@@ -3,6 +3,12 @@
 最后更新：2026-12-28 · Gemini
 
 ## 刚完成
+- **修复 A 股期权链实时行情超时回退为历史缓存问题（`src/cnOptionDirect.js`、`src/App.jsx`、`api/data.js`、`vercel.json`、`server.js`）**：
+  - 根因：原 Vercel `hkg1` 机房访问国内期权源（新浪/上交所/深交所/中金所）大面积超时，切至 `hnd1`（东京）后 **`MO`（中证1000期权）** 后端实时通道（`stock.finance.sina.com.cn`）立即恢复 100% 实时且虚拟币 OKX 保持高速，但 `hq.sinajs.cn`（返回 403）与 `yunhq.sse.com.cn:32042`（超时）仍拦截云端 AWS IP，导致 `588000` / `510500` 服务端静默回退到旧的 Redis 快照。
+  - 浏览器直连实时 JSONP（`src/cnOptionDirect.js` + CSP `script-src` 放行 `https://yunhq.sse.com.cn:32042` 与 `https://stock.finance.sina.com.cn`）：
+    - **`588000`（科创50ETF）与 `510500`（中证500ETF）** 实时模式优先走浏览器直连上交所官方 JSONP，并补全 `bidpx1,askpx1,volume,open_interest` 字段（同步补全服务端 `fetchSseOfficialChain`），秒级直出含买卖一档、成交量、持仓量、实时标的价、实时基准指数（异常时自动兜底 `/api/cn-options?indexOnly=1`）及本地 Black-Scholes IV/Delta 的真实时期权链；若浏览器直连受限则自动回退后端。
+    - **`MO`（中证1000股指期权）** 优先走已恢复实时的 `hnd1` 后端，若偶发 `stale` 则自动切换浏览器直连新浪中金所 JSONP。
+  - 前端单标的期权链头部明确区分 **`● 实时`**（绿标）与 **`历史缓存（实时源超时）`**（琥珀警示标，悬浮显示 `upstreamErrors`），不再把旧缓存伪装成实时数据；注：`159922`（深交所中证500ETF）因深交所无 JSONP 公开接口且拦截海外 IP，超时回退时将以琥珀标明确提示。
 - **v10 升级：收窄 4H 关键位真实触达范围 + 限制右脚抬高追单（`src/cryptoQuant.js`、`src/cryptoCausalArchive.js`、`api/data.js`、`src/CryptoKlinePanel.jsx`、`AGENTS.md`）**：
   - 按用户选定的「收窄 A」收紧真实触达校验：15m W/M 最深极点 `patExt` 距 4H 画线中心价未触达从 `≤ 0.60%` 收窄至 **`≤ 0.35%`**、刺破收回从 `≤ 0.85%` 收窄至 **`≤ 0.65%`**，并新增第二脚（右脚 `②`）距画线约束 **`p2Shortfall ≤ 0.80%`**，清掉左脚触线后右脚抬高悬空追单（如 BTC `NP01` 右脚 `+1.18%` / 入场 `+2.04%`）及未触线悬空单（如 BTC `NP02` 差 `+0.39%` / 右脚 `+0.86%`、XAG `N01` 差 `+0.59%`）。
   - 7 标的 10–12 月严格因果全量重算（v10）：正式单 **`38` 单（胜率 `57.9%`，`+114.2U`，PF `3.34`）**，较 v9.1（`50单 44.0% +62.7U PF 1.65`）净利接近翻倍、PF 翻倍（其中 BTC `6单 66.7% +27.2U PF 6.44`、ETH `100% +18.4U`、SOL `50.0% +9.9U`、HYPE `+10.1U`、XAU `100% +17.5U`、XAG `85.7% +43.4U`）；0.2% 观察轨 `34` 单（`-15.7U`）；合计 `72` 单 **`+98.4U`（PF `2.23`）**。
