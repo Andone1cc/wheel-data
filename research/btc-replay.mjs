@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
-import { inspectClosedSetup, calcEMA, calcOscillator, detectMajor4hLevels, scanLiveForwardTrades } from '../src/cryptoQuant.js';
+import { detect15mPattern, inspectClosedSetup, calcEMA, calcOscillator, detectMajor4hLevels, scanLiveForwardTrades } from '../src/cryptoQuant.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from '../src/cryptoCausalArchive.js';
 
 const utc8 = s => Date.parse('2026-' + s + ':00+08:00') / 1000;
@@ -197,12 +197,34 @@ function pivots(rows,i,d,width,n){
   }
   return pts;
 }
-const near=[], flips=[];
+const near=[], flips=[], engineNear=[];
 for(let i=260;i<c15.length;i++){
   const b=c15[i], t=b.time+900, entry=b.close;
   const h4=closedAt(c4,14400,t), h1=closedAt(c1,3600,t);
   const d=entry>slow4.get(h4.time)?1:-1;
   if(d*(e4.get(h4.time)-slow4.get(h4.time))<=0||d*(entry-e15.get(b.time))<=0)continue;
+  // The existing engine can see broader swings than the two most recent 2+2 pivots.
+  // Keep both definitions distinct. Reconstruct the exact 260-bar window for the engine.
+  if(d*(c15[i-1].close-e15.get(c15[i-1].time))<=0){
+    const w=c15.slice(i-259,i+1);
+    const pattern=detect15mPattern(w,calcEMA(w,21),calcOscillator(w));
+    const pat=d===1?pattern.doubleBottom:pattern.doubleTop;
+    if(pat && pattern.emaCross?.barsAgo===0 && pattern.emaCross?.side===(d===1?'LONG':'SHORT')){
+      const left=d===1?pat.l1:pat.h1, right=d===1?pat.l2:pat.h2;
+      const neck=(d===1?pat.peak:pat.trough).price;
+      const ext=d===1?Math.min(left.price,right.price):Math.max(left.price,right.price);
+      const sl=ext*(1-d*.003), risk=d*(entry-sl);
+      const lv=levelsAt(left.time).filter(l=>d*(entry-l.price)>0)
+        .sort((u,v)=>Math.abs(u.price-ext)-Math.abs(v.price-ext))[0];
+      const opp=levelsAt(t).map(l=>d*(l.price-entry)).filter(x=>x>0);
+      if(lv && opp.length && risk/entry>=.004 && risk/entry<=.065 &&
+        Math.abs(ext/lv.price-1)<=.0065 && Math.abs(right.price/lv.price-1)<=.012 &&
+        d*(entry-neck)>0 && i-(right.time-c15[0].time)/900<=6 &&
+        w.slice(right.index,-1).every(x=>d*(x.close-neck)<=0)){
+          engineNear.push({i,d,sl,entry,neck,lv,room:Math.min(...opp)/risk,tag:'engineBreak'});
+      }
+    }
+  }
   const [a,z]=pivots(c15,i,d,2,30);
   if(z==null||z-a<4||z-a>23||i-z>6)continue;
   const p=c15[a], q=c15[z], val=x=>d===1?x.low:x.high;
@@ -259,8 +281,20 @@ report('near break',combine([],near),true);
 report('near retest',combine([],retries),true);
 report('A+retest',combine(filtered,retries));
 log('COUNT',[flips.length,near.length,retries.length]);
-for(const s of near.filter(x=>c15[x.i].time>=event&&c15[x.i].time<event+86400)){
+const engineRetests=engineNear.map(retest).filter(Boolean);
+report('engine break',combine([],engineNear),true);
+report('engine break with room',combine([],engineNear.filter(s=>s.room>=1.6)));
+report('engine retest',combine([],engineRetests),true);
+report('A+engine retest',combine(filtered,engineRetests));
+for(const s of engineNear.filter(x=>c15[x.i].time>=event&&c15[x.i].time<event+86400)){
   const alt=retest(s);
+  log('CASE',[fmt(c15[s.i].time+900),s.lv.price,s.room]);
+  for(const b of c15.slice(s.i+1,s.i+49)){
+    const h=closedAt(c1,3600,b.time);
+    if(s.d*((s.d===1?b.low:b.high)-s.neck)>0)continue;
+    const opp=levelsAt(b.time+900).map(x=>s.d*(x.price-b.close)).filter(x=>x>0);
+    log('RETEST',[fmt(b.time+900),b.close,h.close,rnd(e1.get(h.time)),rnd(Math.min(...opp)/(s.d*(b.close-s.sl)))]);
+  }
   for(const q of [s,alt].filter(Boolean)){
     const x=settle(q), r=q.d*(q.entry-q.sl);
     log('EVENT',[q.tag||'break',fmt(x.t),q.entry,q.sl,q.neck,q.entry+q.d*1.5*r,q.entry+q.d*2*r,x.legs[0].hitT1,x.done?fmt(x.until):null,x.done?rnd(x.net(5)):null]);
