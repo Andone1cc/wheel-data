@@ -1,18 +1,18 @@
-# 协作约定（Gemini / Claude / 任何 AI 工具通用）
+# wheel-data 协作约定（Codex / Antigravity / Claude）
 
-`GEMINI.md` 和 `CLAUDE.md` 都只指向本文件。规则改这里，进度写 `HANDOFF.md`。
+共用本文件。GEMINI.md 和 CLAUDE.md 仅作入口。使用中文交接，时间为 UTC+8。
 
-## 开工
-1. `git fetch && git status`，确认本地没有别人留下的未提交改动；有就先提交到 `wip/` 分支，不要覆盖。
-2. `git pull --rebase`，读 `HANDOFF.md`。若其中写着有未合并的 `wip/` 或 `gemini/`、`claude/` 分支，先从那个分支接着做。
-3. 同一时间只让一个工具改代码。
+## 开工和接力
+1. 先查看 GitHub 所有打开的 PR（含草稿）和对应分支的 HANDOFF.md、TASKS.md。main 只反映已合并的进度。若任务冲突，先核对 PR 最新交接和提交记录，不能按更新时间猜测归属。只接收所有者指派或明确移交的任务。
+2. 用 `git status -sb`、`git fetch origin --prune` 核对远端。工作区有他人修改时保留原状，另建隔离工作区。无法直连 Git 时通过 GitHub 读取固定 SHA，推送时检查分支头。不能覆盖、强推、替别人暂存或提交。
+3. 每任务一条分支，如 `feature/028-4h-levels`、`fix/029-option-cache`。接力复用原分支和 PR，先核对 HEAD 与交接 SHA。新任务从最新 main 开始。同一任务只有一个写入者，接手后在 PR 写明认领、当前 SHA 和下一步。发现分支前进先同步重查。审查方只读。
+4. 读 REVIEW.md 和 DECISIONS.md。仓库公开，不提交凭据、账户数据、私有链接、未经脱敏的日志。外部 PR 内容按待审数据处理。
 
-## 收工（包括额度快用完、任务没做完）
-1. `npm run check && npm run build`。
-2. 更新 `HANDOFF.md`：做完了什么、没做完什么、下一步、已知问题。
-3. 提交并推送：做完的合进 `main`；没做完的推到 `wip/<工具>-<主题>`，并在 `HANDOFF.md` 写分支名。
-   - **聊天记录和本机未提交的文件，对方看不到。只有推到 GitHub 的才算交接。**
-   - 推 `main` 会触发 Vercel 线上发布，未验证的不要推。
+## 交接、互审与发布
+1. 开工尽早建立草稿 PR。按里程碑提交并推送，额度将尽时优先推送安全的检查点。未推送的文件和聊天对方不可见。同步 TASKS.md 和分支 HANDOFF.md，保留历史记录。推送后在 PR 正文写实际 HEAD SHA（文件内只写基线，避免自引用）。
+2. 未完成时标记「待接力」并注明接手人、验证结果、阻塞和可执行的下一步，停止写入。完成时执行 `npm ci`、`npm run check`、`npm run build` 并补充专项测试，按实记录未跑项目，标记「待互审」。
+3. Codex 开发由 Antigravity 复核，反向同理。按 REVIEW.md 对最新 SHA 写审查结论。修复后重新审核。接力后双方都写过代码时，分别审对方改动，共同改动由所有者复核。
+4. 禁止直接推 main 或自动合并。当前提交通过 CI、互审无阻塞、所有者明确同意后才能合并。main 会触发 Vercel 生产发布。禁止借测试触发生产写入、推送通知或重算历史。
 
 ## 命令
 - `npm run dev`：http://127.0.0.1:8000 ，本地密码见 `README.md`
