@@ -2,12 +2,14 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
-import { calcEMA, calcOscillator, detectMajor4hLevels, scanLiveForwardTrades } from '../src/cryptoQuant.js';
+import { inspectClosedSetup, calcEMA, calcOscillator, detectMajor4hLevels, scanLiveForwardTrades } from '../src/cryptoQuant.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from '../src/cryptoCausalArchive.js';
 
 const utc8 = s => Date.parse('2026-' + s + ':00+08:00') / 1000;
 const fmt = t => new Date((t+28800)*1000).toISOString().slice(5,16).replace('T',' ');
-const start = utc8('10-01T00:00'), end = utc8('12-28T16:00'), event = utc8('12-25T16:00');
+const earlier = process.argv.includes('--q3');
+const start = utc8(earlier?'07-01T00:00':'10-01T00:00'), end = utc8(earlier?'10-01T00:00':'12-28T16:00'), event = utc8('12-25T16:00');
+const months=earlier?['07','08','09']:['10','11','12'];
 const log = (k, a) => console.log(k, JSON.stringify(a));
 const rnd = n => +n.toFixed(3);
 async function history(bar, sec, since, until) {
@@ -77,6 +79,7 @@ function snap(bars,sec,from,to) {
     log('BAR'+sec,[fmt(b.time),b.open,b.high,b.low,b.close,rnd(e21.get(b.time)),rnd(e200.get(b.time)),o.rsi,o.value]);
   }
 }
+if(!earlier){
 snap(c4,14400,event-10*86400,end);
 snap(c1,3600,event-12*3600,event+32*3600);
 snap(c15,900,event-6*3600,event+20*3600);
@@ -84,13 +87,17 @@ for(const close of [event,event+14400,event+28800]) {
   const lv=detectMajor4hLevels(c4,close,'BTC');
   log('LEVELS',[fmt(close),lv.map(l=>[l.kind,l.price,l.touchCount,l.hasMatureTouch,l.touches.map(t=>fmt(t.time))])]);
 }
+}
 const trades=scanLiveForwardTrades(frames,'BTC',{nowSec:end,afterTs:start-1,fullHistory:true,archive:true});
 for(const t of trades)log('TRADE',[t.dt,t.side,t.keyLevelLabel,t.isCounterProbe?'P':'T',t.signals,t.tfTable[1].pos,t.entry,t.sl,t.t1,t.t2,t.status,t.realizedR,t.tranches.map(k=>[k.tag,k.dt,k.entry,k.w,k.r,k.res,k.closed])]);
+if(!earlier){
 const prior=CAUSAL_ARCHIVE_BY_SYMBOL.BTC;
 const matches=prior.filter(a=>trades.some(t=>a.ts===t.ts&&a.side===t.side&&a.entry===t.entry&&a.realizedR===t.realizedR));
 log('MATCH',[matches.length,prior.length,prior.filter(t=>!matches.includes(t)).map(t=>t.id)]);
 
-import { inspectClosedSetup } from '../src/cryptoQuant.js';
+assert.equal(matches.length,prior.length);
+}
+
 const ema = (bars,n=21)=>new Map(calcEMA(bars,n).map(x=>[x.time,x.value]));
 const e4=ema(c4), slow4=ema(c4,200), e1=ema(c1), e15=ema(c15);
 const closedAt=(bars,sec,t)=>bars[Math.floor((t-bars[0].time)/sec)-1];
@@ -100,6 +107,7 @@ function levelsAt(ts){
   if(!levelsCache.has(t)) levelsCache.set(t,detectMajor4hLevels(c4.filter(b=>b.time+14400<=t),t,'BTC').filter(x=>x.hasMatureTouch));
   return levelsCache.get(t);
 }
+if(!earlier){
 let raw=[];
 for(let t=event;t<=event+20*3600;t+=900){
   const snap=inspectClosedSetup(frames,'BTC',t);
@@ -111,6 +119,7 @@ for(let t=event;t<=event+20*3600;t+=900){
   }
 }
 log('RAW',[raw.length,raw]);
+}
 
 // Units are planned risk per full setup, not percent equity. Exit price is the final half after T1.
 function account(id,d,legs,sl,t1){
@@ -154,7 +163,7 @@ function report(name,arr,detail=false){
   }
   log('RESULT',[name,closed.length,arr.length-closed.length,closed.filter(x=>x.net(5)>0).length,
     sum(x=>x.gross),...[5,7,10].map(bp=>sum(x=>x.net(bp))),rnd(dd),
-    ...['10','11','12'].map(m=>sum(x=>fmt(x.t).startsWith(m)?x.net(5):0))]);
+    ...months.map(m=>sum(x=>fmt(x.t).startsWith(m)?x.net(5):0))]);
   if(detail)for(const x of arr) log('LEG',[name,fmt(x.t),x.d,x.legs.map(k=>[k.tag,k.entry]),x.done?fmt(x.until):null,x.done?rnd(x.net(5)):null]);
 }
 report('v10',base,true);

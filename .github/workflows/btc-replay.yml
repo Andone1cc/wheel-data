@@ -19,3 +19,7 @@ jobs:
         with:
           node-version: '24'
       - run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON research/btc-replay.mjs
+      - run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON research/btc-replay.mjs --q3
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
