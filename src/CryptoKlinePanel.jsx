@@ -1365,7 +1365,7 @@ export default function CryptoKlinePanel({
       const CIRCLED = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧'];
       const firstCandleTime = candles[0].time;
       const lastCandleTime = candles[candles.length - 1].time;
-      const tfSecCur = TF_SEC[timeframe] || 14400;
+      const tfSecCur = TRADE_TF_SEC[timeframe] || (timeframe === '5m' ? 300 : 14400);
 
       // 将 4H 触碰点映射到当前周期的最精确 K 线索引（4H 直接对齐，1H/15m/5m 定位该 4H 区间内的最高/最低极值柱）
       const mapTouchToBarIdx = (pt) => {
