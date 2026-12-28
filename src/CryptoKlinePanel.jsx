@@ -465,7 +465,7 @@ export default function CryptoKlinePanel({
 
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
-  const [showKeyLevels, setShowKeyLevels] = useState(false); // 默认不画水平线，关键位看下方卡片
+  const [showKeyLevels, setShowKeyLevels] = useState(true); // 默认标注 4H 关键位（从最早形成点向右画线并标注形成点，可一键显隐）
   // 信号默认全部打开；各周期可在「图层」里单独关
   const [signalsByTf, setSignalsByTf] = useState({});
   const showSignals = signalsByTf[timeframe] ?? true;
@@ -1099,12 +1099,17 @@ export default function CryptoKlinePanel({
       if (nearTrade(m)) return;
       const existing = markerByKey.get(key);
       if (existing) {
-        if (!existing.text.includes(m.text)) {
-          existing.text = `${m.text} · ${existing.text}`;
+        const higher = Boolean(m.priority && (!existing.priority || m.priority > existing.priority));
+        if (higher && existing.replaceOnHigher) {
+          existing.text = m.text;
+          existing.replaceOnHigher = Boolean(m.replaceOnHigher);
+        } else if (m.text && !existing.text.includes(m.text)) {
+          existing.text = existing.text ? `${m.text} · ${existing.text}` : m.text;
         }
-        if (m.priority && (!existing.priority || m.priority > existing.priority)) {
+        if (higher) {
           existing.color = m.color;
           existing.shape = m.shape;
+          existing.size = m.size ?? existing.size;
           existing.priority = m.priority;
         }
       } else {
@@ -1162,6 +1167,7 @@ export default function CryptoKlinePanel({
               shape: 'circle',
               text: p.tag,
               priority: 1,
+              replaceOnHigher: true,
             });
           });
         }
@@ -1333,48 +1339,255 @@ export default function CryptoKlinePanel({
     }
 
     const addContextLine = (options) => {
-      contextLinesRef.current.push({ line: candleSeries.createPriceLine(options), label: options.axisLabelVisible });
+      contextLinesRef.current.push({ type: 'priceLine', line: candleSeries.createPriceLine(options), label: options.axisLabelVisible });
     };
 
-    // 3) 4H 大级别真关键位叠加（前高/压力暗红、前低/支撑暗绿、支阻互换暗黄，统一 1px 细线不抢主图 K 线，默认关闭，点击「4H 关键位」显隐）
-    if (showKeyLevels) {
-      const major4h = activeAnalysis?.tf?.['4h']?.majorLevels4h || [];
+    // 3) 4H 大级别真关键位叠加（默认开启；从最早形成点向右延伸至价格轴，绝不画形成之前的历史延长线，并清晰标出构成该关键位的具体高低点）
+    if (showKeyLevels && candles.length >= 2) {
+      const rawMajor4h = activeAnalysis?.tf?.['4h']?.majorLevels4h || [];
       const roleColors = {
-        RES: isLight ? 'rgba(220, 38, 38, 0.38)' : 'rgba(248, 113, 113, 0.42)',
-        SUP: isLight ? 'rgba(5, 150, 105, 0.38)' : 'rgba(52, 211, 153, 0.42)',
-        FLIP: isLight ? 'rgba(180, 83, 9, 0.40)' : 'rgba(245, 183, 49, 0.45)',
+        RES: isLight ? 'rgba(220, 38, 38, 0.50)' : 'rgba(248, 113, 113, 0.54)',
+        SUP: isLight ? 'rgba(5, 150, 105, 0.50)' : 'rgba(52, 211, 153, 0.54)',
+        FLIP: isLight ? 'rgba(180, 83, 9, 0.52)' : 'rgba(245, 183, 49, 0.56)',
       };
-      const barTimeSet = new Set(candles.map((c) => c.time));
+      const roleDotColors = {
+        RES: isLight ? '#dc2626' : '#f87171',
+        SUP: isLight ? '#059669' : '#34d399',
+        FLIP: isLight ? '#b45309' : '#f5b731',
+      };
+      const roleTextColors = {
+        RES: isLight ? '#b91c1c' : '#fca5a5',
+        SUP: isLight ? '#047857' : '#6ee7b7',
+        FLIP: isLight ? '#a16207' : '#fcd34d',
+      };
+      const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
+      const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
+      const CIRCLED = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧'];
+      const firstCandleTime = candles[0].time;
+      const lastCandleTime = candles[candles.length - 1].time;
+      const tfSecCur = TF_SEC[timeframe] || 14400;
 
-      major4h.forEach((lv) => {
-        if (!isNearVisible(lv.price, 0.45)) return;
-        const color = roleColors[lv.role] || roleColors.FLIP;
-        const touchTag = lv.touchCount >= 2 ? `(${lv.touchCount}触)` : '';
-        addContextLine({
-          price: lv.price,
-          color,
-          lineWidth: 1,
-          lineStyle: lv.role === 'FLIP' ? LineStyle.Solid : LineStyle.Dashed,
-          axisLabelVisible: false,
-          title: `${lv.kind}${touchTag} ${formatCryptoPrice(lv.price, symbol)}`,
+      // 将 4H 触碰点映射到当前周期的最精确 K 线索引（4H 直接对齐，1H/15m/5m 定位该 4H 区间内的最高/最低极值柱）
+      const mapTouchToBarIdx = (pt) => {
+        if (!Number.isFinite(pt?.time) || pt.time > lastCandleTime) return -1;
+        if (pt.time + 14400 <= firstCandleTime) return -1;
+        if (tfSecCur >= 14400) {
+          let exact = candles.findIndex((c) => c.time === pt.time);
+          if (exact < 0 && pt.time >= firstCandleTime) {
+            exact = candles.findIndex((c) => c.time >= pt.time);
+          }
+          return exact;
+        }
+        let bestIdx = -1;
+        let bestVal = pt.kind === 'H' ? -Infinity : Infinity;
+        const winEnd = pt.time + 14400;
+        for (let i = 0; i < candles.length; i += 1) {
+          const c = candles[i];
+          if (c.time < pt.time) continue;
+          if (c.time >= winEnd) break;
+          const v = pt.kind === 'H' ? c.high : c.low;
+          if (pt.kind === 'H' ? v > bestVal : v < bestVal) {
+            bestVal = v;
+            bestIdx = i;
+          }
+        }
+        return bestIdx;
+      };
+
+      const preparedLevels = [];
+      // 先对全量 4H 关键位按价格由高到低统一编号（压1/换1/撑1），确保 4H/1H/15m 与缩略副图编号 100% 一致
+      rawMajor4h.forEach((lv) => {
+        if (!Number.isFinite(lv?.price)) return;
+        const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
+        roleCounter[role] += 1;
+        const code = `${rolePrefix[role]}${roleCounter[role]}`;
+        const color = roleColors[role];
+        const dotColor = roleDotColors[role];
+        const textColor = roleTextColors[role];
+
+        const sortedTouches = Array.isArray(lv.touches)
+          ? [...lv.touches].filter((pt) => Number.isFinite(pt?.time)).sort((a, b) => a.time - b.time)
+          : [];
+        const originTouchTime = sortedTouches.length ? sortedTouches[0].time : firstCandleTime;
+        if (originTouchTime > lastCandleTime) return;
+
+        const mappedTouches = [];
+        sortedTouches.forEach((pt, ti) => {
+          const barIdx = mapTouchToBarIdx(pt);
+          if (barIdx < 0) return;
+          const num = CIRCLED[ti] || String(ti + 1);
+          const bar = candles[barIdx];
+          mappedTouches.push({
+            barIdx,
+            time: bar.time,
+            price: pt.kind === 'H' ? Math.max(bar.high, pt.price || bar.high) : Math.min(bar.low, pt.price || bar.low),
+            rawPrice: pt.price,
+            kind: pt.kind,
+            num,
+            isOrigin: ti === 0,
+          });
+          // 在 K 线上标注形成点编号（压1①/换1②/撑1①），优先级高于普通 HH/HL 并自动避让开单箭头
+          upsertMarker({
+            time: bar.time,
+            position: pt.kind === 'H' ? 'aboveBar' : 'belowBar',
+            color: dotColor,
+            shape: 'circle',
+            size: 0.45,
+            text: `${code}${num}`,
+            priority: 2,
+          });
         });
 
-        // 在 4H 图上标出形成该关键位的确认触碰点（弱化圆点避免干扰主图）
-        if (timeframe === '4h' && Array.isArray(lv.touches)) {
-          lv.touches.forEach((pt) => {
-            if (!barTimeSet.has(pt.time)) return;
-            upsertMarker({
-              time: pt.time,
-              position: pt.kind === 'H' ? 'aboveBar' : 'belowBar',
-              color,
-              shape: 'circle',
-              size: 0.6,
-              text: '',
-              priority: 1,
-            });
-          });
+        let startsBeforeData = false;
+        let startIdx = 0;
+        if (originTouchTime < firstCandleTime) {
+          startsBeforeData = true;
+          startIdx = 0;
+        } else if (mappedTouches.length && mappedTouches[0].isOrigin) {
+          startIdx = mappedTouches[0].barIdx;
+        } else {
+          const idx = candles.findIndex((c) => c.time >= originTouchTime);
+          if (idx < 0) return;
+          startIdx = idx;
         }
+
+        const priceShort = formatCryptoPrice(lv.price, symbol).replace(/\.0+$/, '');
+        preparedLevels.push({
+          price: lv.price,
+          score: lv.score || 0,
+          role,
+          code,
+          label: `${code} ${priceShort}`,
+          color,
+          dotColor,
+          textColor,
+          startsBeforeData,
+          startIdx,
+          mappedTouches,
+        });
       });
+
+      if (preparedLevels.length && typeof candleSeries.attachPrimitive === 'function') {
+        const keyLevelsState = { visible: true, requestUpdate: null };
+        const pillBg = isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(11, 17, 29, 0.84)';
+        const ringStroke = isLight ? '#ffffff' : '#0b111d';
+        const keyLevelsRenderer = {
+          draw(target) {
+            if (!keyLevelsState.visible) return;
+            const timeScale = chart.timeScale();
+            const curPriceY = latestCandle ? candleSeries.priceToCoordinate(latestCandle.close) : null;
+            target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+              const W = mediaSize.width;
+              const H = mediaSize.height;
+              const drawnLabels = [];
+
+              context.save();
+              for (const lv of preparedLevels) {
+                const y = candleSeries.priceToCoordinate(lv.price);
+                if (y == null || y < 6 || y > H - 6) continue;
+                const rawStartX = lv.startsBeforeData ? 0 : timeScale.logicalToCoordinate(lv.startIdx);
+                if (rawStartX == null || rawStartX >= W) continue;
+                const x0 = Math.max(0, rawStartX);
+                const py = Math.round(y) + 0.5;
+
+                // 1) 从最早形成点向右延伸至价格轴的水平射线（不向左侧画任何历史延长线）
+                context.strokeStyle = lv.color;
+                context.lineWidth = 1;
+                context.setLineDash(lv.role === 'FLIP' ? [] : [4, 4]);
+                context.beginPath();
+                context.moveTo(x0, py);
+                context.lineTo(W, py);
+                context.stroke();
+
+                // 2) 起点小竖刻，直观标明该线从哪根 K 线开始生效
+                if (!lv.startsBeforeData && rawStartX >= 0 && rawStartX <= W) {
+                  context.setLineDash([]);
+                  context.strokeStyle = lv.dotColor;
+                  context.lineWidth = 1.25;
+                  context.beginPath();
+                  context.moveTo(Math.round(rawStartX) + 0.5, py - 3.5);
+                  context.lineTo(Math.round(rawStartX) + 0.5, py + 3.5);
+                  context.stroke();
+                }
+
+                // 3) 构成该关键位的每一个形成高低点：画带描边圆点 + 极值到水平线的短虚连接线
+                for (const pt of lv.mappedTouches) {
+                  const tx = timeScale.logicalToCoordinate(pt.barIdx);
+                  if (tx == null || tx < -6 || tx > W + 6) continue;
+                  const tyRaw = candleSeries.priceToCoordinate(pt.rawPrice ?? pt.price);
+                  const ty = tyRaw != null ? Math.max(4, Math.min(H - 4, tyRaw)) : py;
+                  if (Math.abs(ty - py) > 3) {
+                    context.strokeStyle = lv.color;
+                    context.lineWidth = 1;
+                    context.setLineDash([2, 2]);
+                    context.beginPath();
+                    context.moveTo(Math.round(tx) + 0.5, ty);
+                    context.lineTo(Math.round(tx) + 0.5, py);
+                    context.stroke();
+                  }
+                  context.setLineDash([]);
+                  context.fillStyle = lv.dotColor;
+                  context.strokeStyle = ringStroke;
+                  context.lineWidth = 1.3;
+                  context.beginPath();
+                  context.arc(tx, ty, 3.1, 0, Math.PI * 2);
+                  context.fill();
+                  context.stroke();
+                }
+
+                drawnLabels.push({ lv, py });
+              }
+
+              // 4) 在射线右端空白区绘制紧凑防叠字短标签（压1 50,874），不占用右侧价格轴
+              const usedYs = curPriceY != null ? [curPriceY] : [];
+              context.font = '600 10px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+              context.textAlign = 'right';
+              context.textBaseline = 'middle';
+              const byPrio = [...drawnLabels].sort((a, b) => b.lv.score - a.lv.score);
+              for (const { lv, py } of byPrio) {
+                let ly = lv.role === 'SUP' ? py + 8 : py - 8;
+                if (ly < 10) ly = py + 8;
+                if (ly > H - 10) ly = py - 8;
+                if (usedYs.some((uy) => Math.abs(uy - ly) < 13)) {
+                  const alt = ly < py ? py + 8 : py - 8;
+                  if (alt >= 10 && alt <= H - 10 && !usedYs.some((uy) => Math.abs(uy - alt) < 13)) {
+                    ly = alt;
+                  } else {
+                    continue;
+                  }
+                }
+                usedYs.push(ly);
+                const tw = context.measureText(lv.label).width;
+                const rx = W - 4;
+                const bx = rx - tw - 6;
+                const by = Math.round(ly) - 6.5;
+                context.fillStyle = pillBg;
+                context.fillRect(bx, by, tw + 6, 13);
+                context.fillStyle = lv.textColor;
+                context.fillText(lv.label, rx - 3, Math.round(ly) + 0.5);
+              }
+              context.restore();
+            });
+          },
+        };
+        const keyLevelsView = { zOrder: () => 'normal', renderer: () => keyLevelsRenderer };
+        candleSeries.attachPrimitive({
+          attached({ requestUpdate }) {
+            keyLevelsState.requestUpdate = requestUpdate;
+          },
+          detached() {
+            keyLevelsState.requestUpdate = null;
+          },
+          paneViews: () => [keyLevelsView],
+        });
+        contextLinesRef.current.push({
+          type: 'primitive',
+          setVisible: (vis) => {
+            keyLevelsState.visible = vis;
+            keyLevelsState.requestUpdate?.();
+          },
+        });
+      }
 
       // 非 4H 周期叠加 4H EMA200 水平参考线（在可见范围附近时显示）
       const ema200_4h = activeAnalysis?.tf?.['4h']?.lastEma200;
@@ -1438,7 +1651,7 @@ export default function CryptoKlinePanel({
       markers.sort((a, b) => a.time - b.time);
       createSeriesMarkers(
         candleSeries,
-        markers.map(({ priority: _p, ...m }) => m)
+        markers.map(({ priority: _p, replaceOnHigher: _r, ...m }) => m)
       );
     }
 
@@ -1811,11 +2024,24 @@ export default function CryptoKlinePanel({
       });
     }
 
+    const setContextVisible = (vis) => {
+      contextLinesRef.current.forEach((item) => {
+        if (item.type === 'primitive') {
+          item.setVisible?.(vis);
+        } else if (item.type === 'series') {
+          item.series?.applyOptions({ visible: vis });
+          item.markerApi?.setMarkers(vis ? item.markers : []);
+        } else if (item.line) {
+          item.line.applyOptions({ lineVisible: vis, axisLabelVisible: vis ? item.label : false });
+        }
+      });
+    };
+
     const selEntryBt = selectedTrade ? tradeBarTime(selectedTrade, tradeTfSec) : null;
     if (selectedTrade && selEntryBt != null && barByTime.has(selEntryBt)) {
       const t = selectedTrade;
       const selExitBt = tradeExitBarTime(t, tradeTfSec);
-      contextLinesRef.current.forEach(({ line: l }) => l.applyOptions({ lineVisible: false, axisLabelVisible: false }));
+      setContextVisible(false);
       const entryIdx = bars.findIndex((b) => b.time === selEntryBt);
       const minEnd = bars[Math.min(bars.length - 1, entryIdx + 8)].time;
       const end = Math.min(latestTime, Math.max(selExitBt || latestTime, minEnd));
@@ -1897,7 +2123,7 @@ export default function CryptoKlinePanel({
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRange);
       overlay.forEach((s) => chart.removeSeries(s));
       markerApi.detach();
-      contextLinesRef.current.forEach(({ line: l, label }) => l.applyOptions({ lineVisible: true, axisLabelVisible: label }));
+      setContextVisible(true);
     };
   }, [...chartDeps, selectedTrade]);
 

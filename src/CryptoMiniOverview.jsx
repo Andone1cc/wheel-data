@@ -122,8 +122,17 @@ export default function CryptoMiniOverview({
         if (v200 < lo) lo = v200;
       }
     }
-    const visibleLevels = (Array.isArray(majorLevels4h) ? majorLevels4h : []).filter(
-      (lv) => Number.isFinite(lv.price) && lv.price <= rawHigh + span * 0.14 && lv.price >= rawLow - span * 0.14
+    const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
+    const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
+    const codedLevels = (Array.isArray(majorLevels4h) ? majorLevels4h : [])
+      .filter((lv) => Number.isFinite(lv?.price))
+      .map((lv) => {
+        const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
+        roleCounter[role] += 1;
+        return { ...lv, _role: role, _code: `${rolePrefix[role]}${roleCounter[role]}` };
+      });
+    const visibleLevels = codedLevels.filter(
+      (lv) => lv.price <= rawHigh + span * 0.14 && lv.price >= rawLow - span * 0.14
     );
     for (const lv of visibleLevels) {
       if (lv.price > hi) hi = lv.price;
@@ -204,30 +213,92 @@ export default function CryptoMiniOverview({
         }
       }
 
-      // 2) 4H 关键位水平线（暗红压力 / 暗绿支撑 / 暗黄支阻互换）
+      // 2) 4H 关键位水平线（暗红压力 / 暗绿支撑 / 暗黄支阻互换：严格从最早形成点向右画线，不画形成之前的历史线）
       const roleLineColors = {
-        RES: isLight ? 'rgba(220, 38, 38, 0.36)' : 'rgba(248, 113, 113, 0.40)',
-        SUP: isLight ? 'rgba(5, 150, 105, 0.36)' : 'rgba(52, 211, 153, 0.40)',
-        FLIP: isLight ? 'rgba(180, 83, 9, 0.38)' : 'rgba(245, 183, 49, 0.42)',
+        RES: isLight ? 'rgba(220, 38, 38, 0.44)' : 'rgba(248, 113, 113, 0.48)',
+        SUP: isLight ? 'rgba(5, 150, 105, 0.44)' : 'rgba(52, 211, 153, 0.48)',
+        FLIP: isLight ? 'rgba(180, 83, 9, 0.46)' : 'rgba(245, 183, 49, 0.50)',
       };
       const roleTextColors = {
         RES: isLight ? '#b91c1c' : '#fca5a5',
         SUP: isLight ? '#047857' : '#6ee7b7',
         FLIP: isLight ? '#a16207' : '#fcd34d',
       };
+      const firstBarTime = bars[0].time;
+      const lastBarTime = bars[count - 1].time;
+      const barStepSec = count >= 2 ? Math.max(60, bars[1].time - bars[0].time) : 14400;
+      const mapTouchIdx = (pt) => {
+        if (!Number.isFinite(pt?.time) || pt.time > lastBarTime || pt.time + 14400 <= firstBarTime) return -1;
+        if (barStepSec >= 14400) {
+          let exact = bars.findIndex((b) => b.time === pt.time);
+          if (exact < 0 && pt.time >= firstBarTime) exact = bars.findIndex((b) => b.time >= pt.time);
+          return exact;
+        }
+        let bestIdx = -1;
+        let bestVal = pt.kind === 'H' ? -Infinity : Infinity;
+        for (let i = 0; i < count; i += 1) {
+          const b = bars[i];
+          if (b.time < pt.time) continue;
+          if (b.time >= pt.time + 14400) break;
+          const v = pt.kind === 'H' ? b.high : b.low;
+          if (pt.kind === 'H' ? v > bestVal : v < bestVal) {
+            bestVal = v;
+            bestIdx = i;
+          }
+        }
+        return bestIdx;
+      };
+
       const levelYs = [];
+      const levelTouchDots = [];
+      const ringStroke = isLight ? '#ffffff' : '#0b111d';
       ctx.save();
       for (const lv of visibleLevels) {
         const y = Math.round(yAt(lv.price)) + 0.5;
         if (y < padTop - 4 || y > padTop + plotH + 4) continue;
-        ctx.strokeStyle = roleLineColors[lv.role] || roleLineColors.FLIP;
+        const role = lv._role;
+        const code = lv._code;
+
+        const touches = Array.isArray(lv.touches)
+          ? [...lv.touches].filter((pt) => Number.isFinite(pt?.time)).sort((a, b) => a.time - b.time)
+          : [];
+        const originTs = touches.length ? touches[0].time : firstBarTime;
+        let startX = padLeft;
+        let originInWin = false;
+        if (originTs > firstBarTime) {
+          const oi = mapTouchIdx(touches[0]);
+          if (oi < 0) continue;
+          startX = xAt(oi);
+          originInWin = true;
+        }
+
+        ctx.strokeStyle = roleLineColors[role];
         ctx.lineWidth = 1;
-        ctx.setLineDash(lv.role === 'FLIP' ? [] : [3, 3]);
+        ctx.setLineDash(role === 'FLIP' ? [] : [3, 3]);
         ctx.beginPath();
-        ctx.moveTo(padLeft, y);
+        ctx.moveTo(startX, y);
         ctx.lineTo(padLeft + plotW, y);
         ctx.stroke();
-        levelYs.push({ lv, y });
+
+        if (originInWin) {
+          ctx.setLineDash([]);
+          ctx.strokeStyle = roleTextColors[role];
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(Math.round(startX) + 0.5, y - 2.5);
+          ctx.lineTo(Math.round(startX) + 0.5, y + 2.5);
+          ctx.stroke();
+        }
+
+        for (const pt of touches) {
+          const ti = mapTouchIdx(pt);
+          if (ti < 0) continue;
+          const tx = xAt(ti);
+          const ty = Math.max(padTop + 2, Math.min(padTop + plotH - 2, yAt(pt.price)));
+          levelTouchDots.push({ tx, ty, color: roleTextColors[role] });
+        }
+
+        levelYs.push({ lv, y, code, role });
       }
       ctx.restore();
 
@@ -254,6 +325,21 @@ export default function CryptoMiniOverview({
         const bh = Math.max(1, Math.abs(yC - yO));
         ctx.fillStyle = color;
         ctx.fillRect(cx - bodyW / 2, top, bodyW, bh);
+      }
+
+      // 3b) 4H 关键位形成高低点锚点圆点（画在 K 线之上，清晰辨认由哪几个波段点构筑）
+      if (levelTouchDots.length) {
+        ctx.save();
+        for (const d of levelTouchDots) {
+          ctx.fillStyle = d.color;
+          ctx.strokeStyle = ringStroke;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(d.tx, d.ty, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
       // 4) EMA21（浅绿）与 EMA200（鲜红）
@@ -380,18 +466,13 @@ export default function CryptoMiniOverview({
       ctx.fillText(formatCryptoPrice(lastClose, symbol), axisX + 1, curPriceY + 0.5);
       ctx.restore();
 
-      // 再按优先级放置 4H 关键位短标签（单字前缀「上/换/下」+ 价格，精简紧凑不超栏宽）
-      const shortPrefix = (lv) => {
-        if (lv.role === 'FLIP' || lv.kind === '支阻互换') return '换';
-        if (lv.role === 'RES' || lv.kind === '箱体上沿' || lv.kind === '大前高') return '上';
-        return '下';
-      };
+      // 再按优先级放置 4H 关键位短标签（与主图一致的「压1/换1/撑1」+ 价格，精简紧凑不超栏宽）
       ctx.save();
       ctx.font = '600 9px "IBM Plex Mono", "Noto Sans SC", sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       const byPrio = [...levelYs].sort((a, b) => (b.lv.score || 0) - (a.lv.score || 0));
-      for (const { lv, y } of byPrio) {
+      for (const { lv, y, code, role } of byPrio) {
         let ty = Math.max(9, Math.min(h - 9, y));
         // 若与现价胶囊仅差 1~3px，向远离现价方向微移以完整露出核心关键位（如上沿 50,874）
         if (Math.abs(ty - curPriceY) < 12.5) {
@@ -400,16 +481,16 @@ export default function CryptoMiniOverview({
         if (usedAxisYs.some((uy) => Math.abs(uy - ty) < 11.5)) continue;
         usedAxisYs.push(ty);
         // 左侧短连接刻度线指向水平关键位
-        ctx.strokeStyle = roleLineColors[lv.role] || roleLineColors.FLIP;
+        ctx.strokeStyle = roleLineColors[role] || roleLineColors.FLIP;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(padLeft + plotW, Math.round(y) + 0.5);
         ctx.lineTo(axisX - 1, Math.round(ty) + 0.5);
         ctx.stroke();
 
-        ctx.fillStyle = roleTextColors[lv.role] || roleTextColors.FLIP;
+        ctx.fillStyle = roleTextColors[role] || roleTextColors.FLIP;
         const pTxt = formatCryptoPrice(lv.price, symbol).replace(/\.0+$/, '');
-        ctx.fillText(`${shortPrefix(lv)} ${pTxt}`, axisX, ty + 0.5);
+        ctx.fillText(`${code} ${pTxt}`, axisX, ty + 0.5);
       }
 
       // 若顶部/底部无关键位标签占用，则补上波段极值参考价
