@@ -476,8 +476,14 @@ export default function CryptoMiniOverview({
         let ty = Math.max(9, Math.min(h - 9, y));
         // 若与现价胶囊仅差 1~3px，向远离现价方向微移以完整露出核心关键位（如上沿 50,874）
         if (Math.abs(ty - curPriceY) < 12.5) {
-          ty = ty <= curPriceY ? Math.max(9, curPriceY - 13) : Math.min(h - 9, curPriceY + 13);
+          const tryAbove = curPriceY - 13;
+          const tryBelow = curPriceY + 13;
+          ty = ty <= curPriceY
+            ? (tryAbove >= 9 ? tryAbove : tryBelow)
+            : (tryBelow <= h - 9 ? tryBelow : tryAbove);
+          ty = Math.max(9, Math.min(h - 9, ty));
         }
+        if (Math.abs(ty - curPriceY) < 11.5) continue;
         if (usedAxisYs.some((uy) => Math.abs(uy - ty) < 11.5)) continue;
         usedAxisYs.push(ty);
         // 左侧短连接刻度线指向水平关键位

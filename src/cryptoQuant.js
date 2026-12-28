@@ -719,6 +719,7 @@ export function analyzeSingleTimeframe(candles, tfKey) {
   const pattern15m = tfKey === '15m' ? detect15mPattern(candles, ema21, osc) : null;
   const pattern1h = tfKey === '1h' ? detect15mPattern(candles, ema21, osc) : null;
   const majorLevels4h = tfKey === '4h' ? detectMajor4hLevels(candles) : null;
+  const watchSignals4h = tfKey === '4h' ? detect4hWatchSignals(candles, osc, ema200, majorLevels4h) : null;
 
   return {
     tfKey,
@@ -733,6 +734,7 @@ export function analyzeSingleTimeframe(candles, tfKey) {
     structurePivots,
     sr,
     majorLevels4h,
+    watchSignals4h,
     wicks,
     lastEma21,
     lastEma55,
@@ -1021,6 +1023,186 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
     }
   }
   return kept.sort((a, b) => b.price - a.price);
+}
+
+/**
+ * 识别 4H 主图交互式「观察信号点」（供用户自行切 1H / 15m 观察判断是否入场，不影响自动开单引擎）：
+ * 1) 关键位 + 4H 超买/超卖共振（hasLevel: true）：4H 超买/超卖波段同时触及已有 4H 支撑/阻力/前高/前低/支阻互换或 4H EMA200；
+ * 2) 纯 4H 超买/超卖（hasLevel: false）：4H 已进入超买/超卖区，但尚未遇到前高/前低/关键位（附带最近关键位距离供参考）。
+ */
+export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [], majorLevels4h = []) {
+  if (!Array.isArray(candles4h) || candles4h.length < 20 || !Array.isArray(osc4h) || !osc4h.length) return [];
+  const candleByTime = new Map(candles4h.map((c) => [c.time, c]));
+  const ema200ByTime = new Map((ema200_4h || []).map((x) => [x.time, x.value]));
+
+  // 与主图和概览副图完全一致的关键位编号（按价格从高到低：压1/换1/撑1）
+  const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
+  const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
+  const codedLevels = (Array.isArray(majorLevels4h) ? majorLevels4h : [])
+    .filter((lv) => Number.isFinite(lv?.price))
+    .map((lv) => {
+      const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
+      roleCounter[role] += 1;
+      const touches = Array.isArray(lv.touches)
+        ? lv.touches.filter((pt) => Number.isFinite(pt?.time)).sort((a, b) => a.time - b.time)
+        : [];
+      return {
+        ...lv,
+        role,
+        code: `${rolePrefix[role]}${roleCounter[role]}`,
+        originTime: touches.length ? touches[0].time : -Infinity,
+      };
+    });
+
+  // 扫描近 220 根 4H（约 36 天，与 detectMajor4hLevels 回看窗一致）内的全部超买/超卖波段
+  const recentOsc = osc4h.slice(-220);
+  const clusters = [];
+  let i = 0;
+  while (i < recentOsc.length) {
+    const pt = recentOsc[i];
+    if (!pt.oversold && !pt.overbought) {
+      i += 1;
+      continue;
+    }
+    const isOS = Boolean(pt.oversold);
+    const items = [pt];
+    let j = i + 1;
+    let gap = 0;
+    while (j < recentOsc.length) {
+      const cur = recentOsc[j];
+      const same = isOS ? Boolean(cur.oversold) : Boolean(cur.overbought);
+      const opposite = isOS ? Boolean(cur.overbought) : Boolean(cur.oversold);
+      if (opposite) break;
+      if (same) {
+        items.push(cur);
+        gap = 0;
+      } else {
+        gap += 1;
+        if (gap > 1) break;
+      }
+      j += 1;
+    }
+    clusters.push({ isOS, items });
+    i = j;
+  }
+
+  const results = [];
+  for (const cl of clusters) {
+    const { isOS, items } = cl;
+    const side = isOS ? 'BULL' : 'BEAR';
+    const startTime = items[0].time;
+    const endTime = items[items.length - 1].time;
+
+    let peakBar = null;
+    let peakOsc = isOS ? Infinity : -Infinity;
+    let peakRsi = isOS ? Infinity : -Infinity;
+    let extPrice = isOS ? Infinity : -Infinity;
+    for (const pt of items) {
+      const bar = candleByTime.get(pt.time);
+      if (!bar) continue;
+      if (isOS) {
+        if (pt.value < peakOsc) peakOsc = pt.value;
+        if ((pt.rsi ?? 50) < peakRsi) peakRsi = pt.rsi ?? 50;
+        if (bar.low < extPrice || (bar.low === extPrice && !peakBar)) {
+          extPrice = bar.low;
+          peakBar = bar;
+        }
+      } else {
+        if (pt.value > peakOsc) peakOsc = pt.value;
+        if ((pt.rsi ?? 50) > peakRsi) peakRsi = pt.rsi ?? 50;
+        if (bar.high > extPrice || (bar.high === extPrice && !peakBar)) {
+          extPrice = bar.high;
+          peakBar = bar;
+        }
+      }
+    }
+    if (!peakBar || !Number.isFinite(extPrice)) continue;
+
+    // 仅匹配在该 4H 波段之前已经存在的老关键位（originTime < startTime）及当下 4H EMA200，避免把新创第一脚误判成「遇到前高/前低」
+    const candidates = [];
+    for (const lv of codedLevels) {
+      if (lv.originTime >= startTime) continue;
+      candidates.push(lv);
+    }
+    const e200 = ema200ByTime.get(peakBar.time);
+    if (Number.isFinite(e200) && e200 > 0) {
+      candidates.push({
+        code: 'EMA200',
+        kind: '4H EMA200',
+        role: 'EMA200',
+        price: e200,
+        highCount: 1,
+        lowCount: 1,
+      });
+    }
+
+    let hitLevel = null;
+    let nearestLevel = null;
+    for (const lv of candidates) {
+      const shortfall = isOS ? (extPrice - lv.price) / lv.price : (lv.price - extPrice) / lv.price;
+      const pierce = Math.max(0, -shortfall);
+      const absDist = Math.abs(extPrice - lv.price) / lv.price;
+      const dirOk = isOS
+        ? (lv.role === 'SUP' || lv.role === 'FLIP' || lv.role === 'EMA200' || (lv.lowCount || 0) >= 1 || peakBar.close >= lv.price * 0.992)
+        : (lv.role === 'RES' || lv.role === 'FLIP' || lv.role === 'EMA200' || (lv.highCount || 0) >= 1 || peakBar.close <= lv.price * 1.008);
+
+      // 4H 支撑/阻力/互换区观察容差：未触达 ≤ 1.00%，刺破收回 ≤ 1.20%
+      if (dirOk && shortfall <= 0.01 && pierce <= 0.012) {
+        if (!hitLevel || absDist < hitLevel._absDist) {
+          hitLevel = {
+            code: lv.code,
+            kind: lv.kind || (lv.role === 'RES' ? '阻力位' : lv.role === 'SUP' ? '支撑位' : '支阻互换'),
+            role: lv.role,
+            price: lv.price,
+            distPct: Number((absDist * 100).toFixed(2)),
+            shortfallPct: Number((shortfall * 100).toFixed(2)),
+            _absDist: absDist,
+          };
+        }
+      }
+
+      // 记录尚未到达时最近的顺方向关键位（给纯超买/超卖卡片提供参考距离）
+      if (lv.role !== 'EMA200' && shortfall > 0) {
+        if (!nearestLevel || shortfall < nearestLevel._shortfall) {
+          nearestLevel = {
+            code: lv.code,
+            kind: lv.kind || (lv.role === 'RES' ? '前高/阻力' : lv.role === 'SUP' ? '前低/支撑' : '支阻互换'),
+            role: lv.role,
+            price: lv.price,
+            distPct: Number((shortfall * 100).toFixed(2)),
+            _shortfall: shortfall,
+          };
+        }
+      }
+    }
+
+    if (hitLevel) delete hitLevel._absDist;
+    if (nearestLevel) delete nearestLevel._shortfall;
+
+    const hasLevel = Boolean(hitLevel);
+    const badge = hasLevel
+      ? (isOS ? `★${hitLevel.code}+超卖` : `★${hitLevel.code}+超买`)
+      : (isOS ? '超卖' : '超买');
+
+    results.push({
+      id: `W4H_${peakBar.time}_${side}`,
+      time: peakBar.time,
+      startTime,
+      endTime,
+      side,
+      price: extPrice,
+      close: peakBar.close,
+      osc: Number(peakOsc.toFixed(1)),
+      rsi: Math.round(peakRsi),
+      barCount: items.length,
+      hasLevel,
+      hitLevel,
+      nearestLevel,
+      badge,
+    });
+  }
+
+  return results;
 }
 
 /**

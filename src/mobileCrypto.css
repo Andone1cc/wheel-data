@@ -848,3 +848,368 @@ html[data-mobile-crypto="1"] body {
   color: var(--dim);
   font-weight: 700;
 }
+
+/* ── 4H 交互式观察点（关键位+超买超卖共振 & 纯超买超卖，支持切 1H / 15m 观察） ── */
+.crypto-watch-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 92%, var(--bg));
+  overflow: hidden;
+}
+
+.cw-strip-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--faint);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.cw-strip-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cw-strip-list::-webkit-scrollbar {
+  display: none;
+}
+
+.cw-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.cw-pill.is-bull.has-lv {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.62);
+  color: #6ee7b7;
+}
+
+.cw-pill.is-bear.has-lv {
+  background: rgba(244, 63, 94, 0.16);
+  border: 1px solid rgba(251, 113, 133, 0.62);
+  color: #fda4af;
+}
+
+.cw-pill.is-bull.is-pure {
+  background: rgba(16, 185, 129, 0.06);
+  border: 1px dashed rgba(110, 231, 183, 0.45);
+  color: #6ee7b7;
+}
+
+.cw-pill.is-bear.is-pure {
+  background: rgba(244, 63, 94, 0.06);
+  border: 1px dashed rgba(252, 165, 165, 0.45);
+  color: #fca5a5;
+}
+
+[data-theme="light"] .cw-pill.is-bull.has-lv {
+  background: rgba(5, 150, 105, 0.10);
+  border-color: rgba(5, 150, 105, 0.55);
+  color: #047857;
+}
+
+[data-theme="light"] .cw-pill.is-bear.has-lv {
+  background: rgba(225, 29, 72, 0.10);
+  border-color: rgba(225, 29, 72, 0.55);
+  color: #be123c;
+}
+
+[data-theme="light"] .cw-pill.is-bull.is-pure {
+  background: rgba(13, 148, 136, 0.05);
+  border-color: rgba(5, 150, 105, 0.42);
+  color: #0f766e;
+}
+
+[data-theme="light"] .cw-pill.is-bear.is-pure {
+  background: rgba(220, 38, 38, 0.05);
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #b91c1c;
+}
+
+.cw-pill.active {
+  border-style: solid;
+  border-color: #f5b731 !important;
+  box-shadow: 0 0 0 1px rgba(245, 183, 49, 0.35);
+}
+
+.cw-pill-badge {
+  font-weight: 700;
+}
+
+.cw-pill-dt {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px;
+  opacity: 0.78;
+}
+
+/* 4H 观察点浮卡（桌面停靠主图左/右侧，手机底部轻浮不遮主图） */
+.crypto-watch-card {
+  position: absolute;
+  z-index: 8;
+  top: 34px;
+  width: 306px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #101827;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+[data-theme="light"] .crypto-watch-card {
+  background: #ffffff;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+
+.crypto-watch-card.dock-left { left: 10px; }
+.crypto-watch-card.dock-right { right: 106px; }
+.crypto-watch-card.is-bull.has-lv { border-color: rgba(52, 211, 153, 0.55); }
+.crypto-watch-card.is-bear.has-lv { border-color: rgba(251, 113, 133, 0.55); }
+
+.crypto-watch-card header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.crypto-watch-card header strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.crypto-watch-card.is-bull header strong { color: #34d399; }
+.crypto-watch-card.is-bear header strong { color: #fb7185; }
+[data-theme="light"] .crypto-watch-card.is-bull header strong { color: #047857; }
+[data-theme="light"] .crypto-watch-card.is-bear header strong { color: #be123c; }
+
+.crypto-watch-card header button {
+  margin-left: auto;
+  width: 26px;
+  height: 26px;
+  border: none;
+  background: none;
+  color: var(--dim);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cw-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--faint);
+  font-family: 'IBM Plex Mono', monospace;
+}
+
+.cw-meta b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cw-level {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.cw-level b {
+  color: var(--ink);
+}
+
+.cw-tag {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.cw-tag.hit {
+  background: rgba(245, 183, 49, 0.18);
+  color: #f5b731;
+}
+
+[data-theme="light"] .cw-tag.hit {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+.cw-tag.pure {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--dim);
+}
+
+.cw-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.cw-jump {
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(148, 163, 184, 0.10);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.cw-jump.primary {
+  border-color: rgba(245, 183, 49, 0.55);
+  background: rgba(245, 183, 49, 0.14);
+  color: #fcd34d;
+}
+
+[data-theme="light"] .cw-jump.primary {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.10);
+}
+
+.cw-jump:hover:not(:disabled) {
+  border-color: #f5b731;
+}
+
+.cw-jump:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  font-weight: 500;
+  font-size: 11px;
+}
+
+/* 手机端浮卡：底部轻悬浮，留出上方 4H K 线视野 */
+.crypto-watch-card.is-mobile-dock {
+  position: fixed;
+  top: auto;
+  left: 10px;
+  right: 10px;
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  width: auto;
+  max-width: 440px;
+  margin: 0 auto;
+  z-index: 65;
+  animation: cryptoSheetUp 0.18s ease-out;
+}
+
+/* 切入 1H / 15m 后的顶部轻量观察条 */
+.crypto-watch-banner {
+  position: absolute;
+  z-index: 7;
+  top: 28px;
+  left: 10px;
+  max-width: calc(100% - 92px);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(16, 24, 39, 0.90);
+  backdrop-filter: blur(6px);
+  font-size: 11px;
+  color: var(--ink);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.30);
+}
+
+[data-theme="light"] .crypto-watch-banner {
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+}
+
+.crypto-watch-banner.is-bull { border-color: rgba(52, 211, 153, 0.55); }
+.crypto-watch-banner.is-bear { border-color: rgba(251, 113, 133, 0.55); }
+
+.cw-b-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 700;
+}
+
+.cw-b-title small {
+  font-weight: 500;
+  font-size: 10.5px;
+  color: var(--faint);
+  font-family: 'IBM Plex Mono', monospace;
+}
+
+.cw-b-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cw-b-btns button {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cw-b-btns button.active {
+  border-color: rgba(245, 183, 49, 0.65);
+  background: rgba(245, 183, 49, 0.16);
+  color: var(--ink);
+}
+
+.cw-b-btns button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.cw-b-btns button.cw-close {
+  border: none;
+  padding: 2px 5px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+@media (max-width: 760px) {
+  .crypto-watch-card:not(.is-mobile-dock) {
+    position: static;
+    width: auto;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    box-shadow: none;
+  }
+}
+

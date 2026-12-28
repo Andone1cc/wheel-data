@@ -466,6 +466,7 @@ export default function CryptoKlinePanel({
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
   const [showKeyLevels, setShowKeyLevels] = useState(true); // 默认标注 4H 关键位（从最早形成点向右画线并标注形成点，可一键显隐）
+  const [showWatchSignals, setShowWatchSignals] = useState(true); // 默认标注 4H 观察点（关键位+超买/超卖共振 & 纯超买/超卖，点击切 1H/15m）
   // 信号默认全部打开；各周期可在「图层」里单独关
   const [signalsByTf, setSignalsByTf] = useState({});
   const showSignals = signalsByTf[timeframe] ?? true;
@@ -477,6 +478,7 @@ export default function CryptoKlinePanel({
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
   const [serverTrades, setServerTrades] = useState({}); // { [sym]: 存档 | null(不可用) }，未返回前为 undefined
   const [selectedTradeId, setSelectedTradeId] = useState(null);
+  const [selectedWatchId, setSelectedWatchId] = useState(null);
   const [showRecords, setShowRecords] = useState(false);
   const [btcArchiveMode, setBtcArchiveMode] = useState('CAUSAL'); // CAUSAL (严格因果) | REVIEW (复盘案例23笔+75图)
   const [tradeFilter, setTradeFilter] = useState('ALL'); // ALL (含逆势0.2%) | FORMAL (仅正式单) | PROBE (仅逆势0.2%)
@@ -500,6 +502,8 @@ export default function CryptoKlinePanel({
   const autoFitYRef = useRef(true);
   const autoLoadedRef = useRef(false);
   const contextLinesRef = useRef([]); // 关键位 / 计划线：选中某笔开单时临时隐藏
+  const watchHitBoxesRef = useRef([]); // 4H 观察点徽章像素命中框，用于点击/悬浮检测
+  const hitWatchRef = useRef(null);
   const viewportRef = useRef(null); // 重建图表时保留用户当前视野
   const pointerDownRef = useRef(false);
   const layersRef = useRef(null);
@@ -837,8 +841,34 @@ export default function CryptoKlinePanel({
     selectedTrade && tf15Candles.length && selectedTrade.ts >= tf15Start && selectedTrade.ts <= tf15End
   );
 
+  // 4H 交互式观察点（关键位+4H超买/超卖共振 & 纯4H超买/超卖），以及该时段在 1H/15m 可见窗口内是否可直接跳转
+  const watchSignals4h = useMemo(
+    () => (Array.isArray(activeAnalysis?.tf?.['4h']?.watchSignals4h) ? activeAnalysis.tf['4h'].watchSignals4h : []),
+    [activeAnalysis]
+  );
+  const selectedWatch = useMemo(
+    () => (selectedWatchId ? watchSignals4h.find((w) => w.id === selectedWatchId) || null : null),
+    [watchSignals4h, selectedWatchId]
+  );
+  const tfDisplayBounds = (tfObj) => {
+    const raw = tfObj?.candles || [];
+    if (!raw.length) return { start: Infinity, end: -Infinity };
+    const trim = raw.length >= 360 && (tfObj?.ema200?.length || 0) >= 160;
+    const start = trim ? tfObj.ema200[0].time : raw[0].time;
+    const end = raw[raw.length - 1].time;
+    return { start, end };
+  };
+  const tf1hBounds = tfDisplayBounds(activeAnalysis?.tf?.['1h']);
+  const tf15Bounds = tfDisplayBounds(activeAnalysis?.tf?.['15m']);
+  const canWatchInBounds = (wp, bounds) => Boolean(
+    wp && Number.isFinite(bounds.start) && (wp.endTime + 14400) > bounds.start && wp.startTime <= bounds.end
+  );
+  const canWatch1h = canWatchInBounds(selectedWatch, tf1hBounds);
+  const canWatch15m = canWatchInBounds(selectedWatch, tf15Bounds);
+
   useEffect(() => {
     setSelectedTradeId(null);
+    setSelectedWatchId(null);
     pendingJumpRef.current = null;
   }, [symbol]);
 
@@ -1173,19 +1203,7 @@ export default function CryptoKlinePanel({
         }
       }
 
-      // 4H 近期超买 / 超卖极值信号标注
-      if (timeframe === '4h' && activeTfObj.extremePoints?.length) {
-        activeTfObj.extremePoints.slice(tradesOn ? -1 : -3).forEach((ep) => {
-          upsertMarker({
-            time: ep.time,
-            position: ep.side === 'BULL' ? 'belowBar' : 'aboveBar',
-            color: ep.side === 'BULL' ? '#3dd68c' : '#f87171',
-            shape: 'circle',
-            text: ep.side === 'BULL' ? `超卖(${ep.rsi})` : `超买(${ep.rsi})`,
-            priority: 3,
-          });
-        });
-      }
+      // 4H 超买 / 超卖与关键位共振观察点由下方独立的 4H Watch 交互层绘制（支持点击切换 1H / 15m）
 
       // 4H / 1H 近期显著长影线信号标注（近 8 根内最新 2 根）
       if (timeframe === '4h' || timeframe === '1h') {
@@ -1700,14 +1718,31 @@ export default function CryptoKlinePanel({
     };
     const viewKey = `${symbol}:${timeframe}`;
     const pendingJump = pendingJumpRef.current?.tf === timeframe ? pendingJumpRef.current : null;
-    const jumpTrade = pendingJump ? chartTrades.find((t) => t.id === pendingJump.tradeId) : null;
-    const jumpBt = jumpTrade && tradeTfSec ? tradeBarTime(jumpTrade, tradeTfSec) : null;
-    const jumpIdx = jumpBt != null ? candles.findIndex((b) => b.time === jumpBt) : -1;
+    let jumpIdx = -1;
+    let jumpSpanOverride = null;
+    if (pendingJump?.watchTime != null) {
+      const idx = candles.findIndex((b) => b.time >= pendingJump.watchTime);
+      if (idx >= 0) {
+        jumpIdx = idx;
+        jumpSpanOverride = timeframe === '15m' ? 96 : (timeframe === '1h' ? 76 : null);
+      } else if (pendingJump.watchEndTime != null) {
+        const idx2 = candles.findIndex((b) => b.time >= pendingJump.watchEndTime);
+        if (idx2 >= 0) {
+          jumpIdx = idx2;
+          jumpSpanOverride = timeframe === '15m' ? 96 : (timeframe === '1h' ? 76 : null);
+        }
+      }
+    } else if (pendingJump?.tradeId) {
+      const jumpTrade = chartTrades.find((t) => t.id === pendingJump.tradeId) || null;
+      const jumpBt = jumpTrade && tradeTfSec ? tradeBarTime(jumpTrade, tradeTfSec) : null;
+      jumpIdx = jumpBt != null ? candles.findIndex((b) => b.time === jumpBt) : -1;
+    }
     const savedView = !pendingJump && viewportRef.current?.key === viewKey ? viewportRef.current : null;
     if (jumpIdx >= 0) {
       pendingJumpRef.current = null;
-      const span = Math.max(45, Math.min(DEFAULT_VISIBLE_BARS, (host.clientWidth || 1000) / 8.5));
-      const from = Math.max(0, jumpIdx - span * 0.32);
+      const baseSpan = Math.max(45, Math.min(DEFAULT_VISIBLE_BARS, (host.clientWidth || 1000) / 8.5));
+      const span = jumpSpanOverride ? Math.min(jumpSpanOverride, Math.max(45, baseSpan)) : baseSpan;
+      const from = Math.max(0, jumpIdx - span * 0.34);
       candleSeries.priceScale().setAutoScale(true);
       chart.timeScale().setVisibleLogicalRange({ from, to: from + span });
       setCardDock(jumpIdx - from > span / 2 ? 'left' : 'right');
@@ -2105,12 +2140,16 @@ export default function CryptoKlinePanel({
       return best;
     };
     const onClick = (param) => {
+      if (hitWatchRef.current?.(param.point)) return;
       const hit = hitTest(param.point);
-      if (hit) setCardDock(hit.x > host.clientWidth / 2 ? 'left' : 'right');
+      if (hit) {
+        setSelectedWatchId(null);
+        setCardDock(hit.x > host.clientWidth / 2 ? 'left' : 'right');
+      }
       setSelectedTradeId(hit ? hit.t.id : null);
     };
     const onMove = (param) => {
-      host.style.cursor = hitTest(param.point) ? 'pointer' : '';
+      host.style.cursor = (hitWatchRef.current?.(param.point) || hitTest(param.point)) ? 'pointer' : '';
     };
     chart.subscribeClick(onClick);
     chart.subscribeCrosshairMove(onMove);
@@ -2127,9 +2166,351 @@ export default function CryptoKlinePanel({
     };
   }, [...chartDeps, selectedTrade]);
 
+  // ── 4H 交互式观察点层（关键位+4H超买/超卖共振 & 纯4H超买/超卖；点击切 1H / 15m 并在小周期高亮对应 4H 时段）──
+  useEffect(() => {
+    const chart = chartApiRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const host = chartHostRef.current;
+    watchHitBoxesRef.current = [];
+    hitWatchRef.current = null;
+    if (!chart || !candleSeries || !host || typeof candleSeries.attachPrimitive !== 'function') return undefined;
+
+    const bars = candleSeries.data();
+    if (!bars.length) return undefined;
+    const isLight = theme === 'light';
+
+    const drawRoundRect = (ctx, x, y, w, h, r) => {
+      const rr = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rr, y);
+      ctx.lineTo(x + w - rr, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+      ctx.lineTo(x + w, y + h - rr);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+      ctx.lineTo(x + rr, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+      ctx.lineTo(x, y + rr);
+      ctx.quadraticCurveTo(x, y, x + rr, y);
+      ctx.closePath();
+    };
+
+    // 模式 A：4H 主图绘制全部观察点徽章（共振点实框高亮 / 纯超买超卖虚框提示，避让开单箭头且可点击）
+    if (timeframe === '4h' && showWatchSignals && watchSignals4h.length) {
+      const barIdxByTime = new Map(bars.map((b, idx) => [b.time, idx]));
+      const tradeBarIndices = [];
+      if (tradesOn && chartTrades.length) {
+        chartTrades.forEach((t) => {
+          const bt = tradeBarTime(t, 14400);
+          const idx = bt != null ? barIdxByTime.get(bt) : undefined;
+          if (idx != null) tradeBarIndices.push({ idx, side: t.side === 'SHORT' ? 'BEAR' : 'BULL' });
+        });
+      }
+      const hasNearTradeOnSide = (idx, side) => tradeBarIndices.some(
+        (tb) => tb.side === side && Math.abs(tb.idx - idx) <= 2
+      );
+
+      const prepared = watchSignals4h
+        .map((wp) => {
+          const barIdx = barIdxByTime.get(wp.time);
+          if (barIdx == null) return null;
+          return { wp, barIdx, bar: bars[barIdx], nearTrade: hasNearTradeOnSide(barIdx, wp.side) };
+        })
+        .filter(Boolean);
+
+      if (!prepared.length) return undefined;
+
+      const watchRenderer = {
+        draw(target) {
+          const timeScale = chart.timeScale();
+          const boxes = [];
+          target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+            const W = mediaSize.width;
+            const H = mediaSize.height;
+            const placedBySide = { BULL: [], BEAR: [] };
+
+            context.save();
+            context.font = '600 10px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+            context.textAlign = 'center';
+            context.textBaseline = 'middle';
+
+            for (const item of prepared) {
+              const { wp, barIdx, bar, nearTrade } = item;
+              const cx = timeScale.logicalToCoordinate(barIdx);
+              if (cx == null || cx < -24 || cx > W + 24) continue;
+              const isBull = wp.side === 'BULL';
+              const anchorPrice = isBull ? bar.low : bar.high;
+              const anchorY = candleSeries.priceToCoordinate(anchorPrice);
+              if (anchorY == null || anchorY < -10 || anchorY > H + 10) continue;
+
+              const isSel = selectedWatch?.id === wp.id;
+              const txt = wp.badge;
+              const tw = context.measureText(txt).width;
+              const bw = Math.ceil(tw + 10);
+              const bh = 16;
+
+              // 避让同侧开单箭头 + 防相邻观察点横向重叠
+              const baseOffset = nearTrade ? 38 : 18;
+              let cy = isBull ? anchorY + baseOffset : anchorY - baseOffset;
+              const x0Raw = cx - bw / 2;
+              const x0 = Math.max(4, Math.min(W - bw - 4, x0Raw));
+              const x1 = x0 + bw;
+              const sameSide = placedBySide[wp.side];
+              for (let tries = 0; tries < 3; tries += 1) {
+                const collide = sameSide.some(
+                  (b) => !(x1 + 3 < b.x0 || x0 - 3 > b.x1) && Math.abs(cy - b.cy) < bh + 2
+                );
+                if (!collide) break;
+                cy += isBull ? (bh + 3) : -(bh + 3);
+              }
+              cy = Math.max(bh / 2 + 4, Math.min(H - bh / 2 - 4, cy));
+              const y0 = Math.round(cy - bh / 2) + 0.5;
+              const y1 = y0 + bh;
+              sameSide.push({ x0, x1, cy });
+
+              // 选中时画淡垂直参考线
+              if (isSel) {
+                context.save();
+                context.strokeStyle = isBull ? 'rgba(52, 211, 153, 0.36)' : 'rgba(251, 113, 133, 0.36)';
+                context.lineWidth = 1;
+                context.setLineDash([3, 3]);
+                context.beginPath();
+                context.moveTo(Math.round(cx) + 0.5, 0);
+                context.lineTo(Math.round(cx) + 0.5, H);
+                context.stroke();
+                context.restore();
+              }
+
+              // 连接 K 线高低点与徽章的细短引导线
+              const stemFromY = isBull ? Math.min(y0, anchorY + 2) : Math.max(y1, anchorY - 2);
+              const stemToY = isBull ? y0 : y1;
+              if (Math.abs(stemToY - stemFromY) > 2) {
+                context.save();
+                context.strokeStyle = wp.hasLevel
+                  ? (isBull ? 'rgba(52, 211, 153, 0.55)' : 'rgba(251, 113, 133, 0.55)')
+                  : (isBull ? 'rgba(45, 212, 191, 0.35)' : 'rgba(248, 113, 113, 0.35)');
+                context.lineWidth = 1;
+                context.setLineDash([2, 2]);
+                context.beginPath();
+                context.moveTo(Math.round(cx) + 0.5, stemFromY);
+                context.lineTo(Math.round(cx) + 0.5, stemToY);
+                context.stroke();
+                context.restore();
+              }
+
+              // 徽章配色：关键位+4H超买超卖共振用高对比实框，纯4H超买超卖用柔和虚框
+              let bg;
+              let border;
+              let fg;
+              if (wp.hasLevel) {
+                bg = isBull
+                  ? (isLight ? 'rgba(5, 150, 105, 0.14)' : 'rgba(16, 185, 129, 0.22)')
+                  : (isLight ? 'rgba(225, 29, 72, 0.14)' : 'rgba(244, 63, 94, 0.22)');
+                border = isSel
+                  ? '#f5b731'
+                  : (isBull ? (isLight ? '#059669' : '#34d399') : (isLight ? '#e11d48' : '#fb7185'));
+                fg = isBull ? (isLight ? '#047857' : '#a7f3d0') : (isLight ? '#be123c' : '#fecdd3');
+              } else {
+                bg = isBull
+                  ? (isLight ? 'rgba(13, 148, 136, 0.08)' : 'rgba(15, 23, 42, 0.80)')
+                  : (isLight ? 'rgba(220, 38, 38, 0.08)' : 'rgba(15, 23, 42, 0.80)');
+                border = isSel
+                  ? '#f5b731'
+                  : (isBull ? (isLight ? 'rgba(5, 150, 105, 0.60)' : 'rgba(110, 231, 183, 0.55)') : (isLight ? 'rgba(220, 38, 38, 0.60)' : 'rgba(252, 165, 165, 0.55)'));
+                fg = isBull ? (isLight ? '#0f766e' : '#6ee7b7') : (isLight ? '#b91c1c' : '#fca5a5');
+              }
+
+              context.save();
+              drawRoundRect(context, Math.round(x0) + 0.5, y0, bw, bh, 4);
+              context.fillStyle = bg;
+              context.fill();
+              context.strokeStyle = border;
+              context.lineWidth = isSel ? 1.8 : (wp.hasLevel ? 1.2 : 1);
+              context.setLineDash(wp.hasLevel || isSel ? [] : [2.5, 2]);
+              context.stroke();
+              context.setLineDash([]);
+              context.fillStyle = fg;
+              context.fillText(txt, x0 + bw / 2, y0 + bh / 2 + 0.5);
+              context.restore();
+
+              boxes.push({ x0, y0, x1, y1, cx, wp });
+            }
+            context.restore();
+          });
+          watchHitBoxesRef.current = boxes;
+        },
+      };
+
+      const watchView = { zOrder: () => 'top', renderer: () => watchRenderer };
+      const primitive = { paneViews: () => [watchView] };
+      candleSeries.attachPrimitive(primitive);
+
+      const hitWatch = (point) => {
+        if (!point) return null;
+        for (let i = watchHitBoxesRef.current.length - 1; i >= 0; i -= 1) {
+          const b = watchHitBoxesRef.current[i];
+          if (point.x >= b.x0 - 5 && point.x <= b.x1 + 5 && point.y >= b.y0 - 5 && point.y <= b.y1 + 5) {
+            return b;
+          }
+        }
+        return null;
+      };
+      hitWatchRef.current = hitWatch;
+
+      const onWatchClick = (param) => {
+        const hit = hitWatch(param.point);
+        if (hit) {
+          setSelectedTradeId(null);
+          setCardDock(hit.cx > host.clientWidth / 2 ? 'left' : 'right');
+          setSelectedWatchId((prev) => (prev === hit.wp.id ? null : hit.wp.id));
+        } else {
+          setSelectedWatchId(null);
+        }
+      };
+      const onWatchMove = (param) => {
+        if (hitWatch(param.point)) host.style.cursor = 'pointer';
+      };
+      chart.subscribeClick(onWatchClick);
+      chart.subscribeCrosshairMove(onWatchMove);
+
+      return () => {
+        hitWatchRef.current = null;
+        watchHitBoxesRef.current = [];
+        if (chartApiRef.current !== chart) return;
+        chart.unsubscribeClick(onWatchClick);
+        chart.unsubscribeCrosshairMove(onWatchMove);
+        try {
+          candleSeries.detachPrimitive?.(primitive);
+        } catch {
+          // chart may already be disposed
+        }
+      };
+    }
+
+    // 模式 B：已切到 1H / 15m / 5m 观察某个 4H 观察点时，在主图上高亮标出该 4H 信号对应的精确时段
+    if (timeframe !== '4h' && selectedWatch) {
+      const winStart = selectedWatch.startTime;
+      const winEnd = selectedWatch.endTime + 14400;
+      let i0 = bars.findIndex((b) => b.time >= winStart);
+      if (i0 < 0) return undefined;
+      let i1 = i0;
+      for (let k = i0; k < bars.length; k += 1) {
+        if (bars[k].time < winEnd) i1 = k;
+        else break;
+      }
+      const isBull = selectedWatch.side === 'BULL';
+      const bandFill = isBull
+        ? (isLight ? 'rgba(16, 185, 129, 0.11)' : 'rgba(52, 211, 153, 0.10)')
+        : (isLight ? 'rgba(244, 63, 94, 0.11)' : 'rgba(251, 113, 133, 0.10)');
+      const bandEdge = isBull
+        ? (isLight ? 'rgba(5, 150, 105, 0.42)' : 'rgba(52, 211, 153, 0.40)')
+        : (isLight ? 'rgba(225, 29, 72, 0.42)' : 'rgba(251, 113, 133, 0.40)');
+      const bandFg = isBull ? (isLight ? '#047857' : '#a7f3d0') : (isLight ? '#be123c' : '#fecdd3');
+      const bandLabel = `4H ${selectedWatch.badge} 时段`;
+
+      const bandRenderer = {
+        draw(target) {
+          const timeScale = chart.timeScale();
+          const halfStep = Math.max(2, (timeScale.options().barSpacing || 6.5) * 0.5);
+          target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+            const xCenterL = timeScale.logicalToCoordinate(i0);
+            const xCenterR = timeScale.logicalToCoordinate(i1);
+            if (xCenterL == null && xCenterR == null) return;
+            const W = mediaSize.width;
+            const H = mediaSize.height;
+            const xL = Math.max(0, (xCenterL != null ? xCenterL - halfStep : 0));
+            const xR = Math.min(W, (xCenterR != null ? xCenterR + halfStep : W));
+            if (xR <= xL) return;
+
+            context.save();
+            context.fillStyle = bandFill;
+            context.fillRect(xL, 0, Math.max(4, xR - xL), H);
+            context.strokeStyle = bandEdge;
+            context.lineWidth = 1;
+            context.setLineDash([3, 3]);
+            context.beginPath();
+            context.moveTo(Math.round(xL) + 0.5, 0);
+            context.lineTo(Math.round(xL) + 0.5, H);
+            context.moveTo(Math.round(xR) + 0.5, 0);
+            context.lineTo(Math.round(xR) + 0.5, H);
+            context.stroke();
+
+            context.setLineDash([]);
+            context.font = '600 10px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+            context.textAlign = 'center';
+            context.textBaseline = 'middle';
+            const tw = context.measureText(bandLabel).width + 12;
+            const lx = Math.max(tw / 2 + 6, Math.min(W - tw / 2 - 6, (xL + xR) / 2));
+            const topY = 10;
+            drawRoundRect(context, lx - tw / 2, topY, tw, 18, 4);
+            context.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(11,17,29,0.88)';
+            context.fill();
+            context.strokeStyle = bandEdge;
+            context.stroke();
+            context.fillStyle = bandFg;
+            context.fillText(bandLabel, lx, topY + 9.5);
+            context.restore();
+          });
+        },
+      };
+      const bandView = { zOrder: () => 'normal', renderer: () => bandRenderer };
+      const bandPrimitive = {
+        attached({ requestUpdate }) {
+          requestUpdate();
+        },
+        paneViews: () => [bandView],
+      };
+      candleSeries.attachPrimitive(bandPrimitive);
+      return () => {
+        if (chartApiRef.current !== chart) return;
+        try {
+          candleSeries.detachPrimitive?.(bandPrimitive);
+        } catch {
+          // chart may already be disposed
+        }
+      };
+    }
+
+    return undefined;
+  }, [...chartDeps, showWatchSignals, selectedWatch]);
+
+  const jumpToWatch = (wp) => {
+    if (!wp) return;
+    setSelectedTradeId(null);
+    setSelectedWatchId(wp.id);
+    if (timeframe !== '4h') {
+      pendingJumpRef.current = { watchId: wp.id, watchTime: wp.time, watchEndTime: wp.endTime, tf: '4h' };
+      setTimeframe('4h');
+      return;
+    }
+    const chart = chartApiRef.current;
+    const bars = candleSeriesRef.current?.data?.() || [];
+    if (!chart || !bars.length) return;
+    const barIdx = bars.findIndex((b) => b.time === wp.time);
+    if (barIdx < 0) return;
+    const range = chart.timeScale().getVisibleLogicalRange();
+    const maxSpan = Math.max(45, Math.min(DEFAULT_VISIBLE_BARS, (chartHostRef.current?.clientWidth || 1000) / 8.5));
+    const span = Math.min(range ? range.to - range.from : maxSpan, maxSpan);
+    const from = Math.max(0, barIdx - span * 0.34);
+    chart.timeScale().setVisibleLogicalRange({ from, to: from + span });
+    setCardDock(barIdx - from > span / 2 ? 'left' : 'right');
+  };
+
+  const switchWatchTimeframe = (wp, targetTf) => {
+    if (!wp || !targetTf) return;
+    setSelectedTradeId(null);
+    setSelectedWatchId(wp.id);
+    if (targetTf === timeframe) {
+      if (targetTf === '4h') jumpToWatch(wp);
+      return;
+    }
+    pendingJumpRef.current = { watchId: wp.id, watchTime: wp.time, watchEndTime: wp.endTime, tf: targetTf };
+    setTimeframe(targetTf);
+  };
+
   const switchTradeTimeframe = (trade, targetTf) => {
     if (!trade || !targetTf || targetTf === timeframe) return;
     pendingJumpRef.current = { tradeId: trade.id, tf: targetTf };
+    setSelectedWatchId(null);
     setSelectedTradeId(trade.id);
     setTimeframe(targetTf);
   };
@@ -2145,6 +2526,7 @@ export default function CryptoKlinePanel({
       switchTradeTimeframe(trade, '4h');
       return;
     }
+    setSelectedWatchId(null);
     setSelectedTradeId(trade.id);
     if (barIdx < 0) return;
     const range = chart.timeScale().getVisibleLogicalRange();
@@ -2662,6 +3044,7 @@ export default function CryptoKlinePanel({
                     ['EMA21 / EMA200', showEma, () => setShowEma((v) => !v)],
                     [timeframe === '15m' ? '信号：W/M 与破 21' : '信号：影线与结构', showSignals, () => setSignalsByTf((m) => ({ ...m, [timeframe]: !showSignals }))],
                     ['关键位水平线', showKeyLevels, () => setShowKeyLevels((v) => !v)],
+                    ['4H 观察点(超买超卖)', showWatchSignals, () => setShowWatchSignals((v) => !v)],
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
@@ -2704,6 +3087,95 @@ export default function CryptoKlinePanel({
           {viewMoved && activeTfObj?.candles?.length > 0 && (
             <button type="button" className="crypto-back-latest" style={{ top: resolvedChartHeight - 68 }} onClick={resetChartView}>回到最新</button>
           )}
+          {selectedWatch && timeframe !== '4h' && (
+            <div className={`crypto-watch-banner ${selectedWatch.side === 'BULL' ? 'is-bull' : 'is-bear'}${selectedWatch.hasLevel ? ' has-lv' : ''}`}>
+              <span className="cw-b-title">
+                4H {selectedWatch.badge}
+                <small>{formatCrosshairTime(selectedWatch.time).slice(5)}</small>
+              </span>
+              <div className="cw-b-btns">
+                <button
+                  type="button"
+                  className={timeframe === '1h' ? 'active' : ''}
+                  disabled={!canWatch1h && timeframe !== '1h'}
+                  onClick={() => switchWatchTimeframe(selectedWatch, '1h')}
+                >
+                  1H
+                </button>
+                <button
+                  type="button"
+                  className={timeframe === '15m' ? 'active' : ''}
+                  disabled={!canWatch15m && timeframe !== '15m'}
+                  onClick={() => switchWatchTimeframe(selectedWatch, '15m')}
+                >
+                  15m
+                </button>
+                <button type="button" onClick={() => switchWatchTimeframe(selectedWatch, '4h')}>返回4H</button>
+                <button type="button" className="cw-close" aria-label="退出观察" onClick={() => setSelectedWatchId(null)}>×</button>
+              </div>
+            </div>
+          )}
+          {selectedWatch && timeframe === '4h' && (
+            <aside
+              className={`crypto-watch-card ${mobileMode ? 'is-mobile-dock' : `dock-${cardDock}`} ${selectedWatch.side === 'BULL' ? 'is-bull' : 'is-bear'}${selectedWatch.hasLevel ? ' has-lv' : ''}`}
+              aria-label="4H 观察点详情"
+            >
+              <header>
+                <strong>
+                  {selectedWatch.hasLevel
+                    ? (selectedWatch.side === 'BULL' ? `★ ${selectedWatch.hitLevel.code} + 4H 超卖` : `★ ${selectedWatch.hitLevel.code} + 4H 超买`)
+                    : (selectedWatch.side === 'BULL' ? '4H 纯超卖 · 未遇前低' : '4H 纯超买 · 未遇前高')}
+                </strong>
+                <button type="button" aria-label="关闭观察卡" onClick={() => setSelectedWatchId(null)}>×</button>
+              </header>
+              <div className="cw-meta">
+                <span>{formatCrosshairTime(selectedWatch.time)}</span>
+                <span>4H 极值 <b>{formatCryptoPrice(selectedWatch.price, symbol)}</b></span>
+                <span>RSI <b>{selectedWatch.rsi}</b> · 震荡 <b>{selectedWatch.osc}</b></span>
+              </div>
+              <div className="cw-level">
+                {selectedWatch.hasLevel ? (
+                  <>
+                    <span className="cw-tag hit">共振</span>
+                    <span>
+                      触及 <b>{selectedWatch.hitLevel.code} {selectedWatch.hitLevel.kind} {formatCryptoPrice(selectedWatch.hitLevel.price, symbol)}</b>
+                      （{selectedWatch.hitLevel.shortfallPct >= 0 ? `距画线 +${selectedWatch.hitLevel.shortfallPct}%` : `刺破 ${Math.abs(selectedWatch.hitLevel.shortfallPct)}%`}）
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="cw-tag pure">纯极值</span>
+                    <span>
+                      尚未触及已有前高/前低/关键位
+                      {selectedWatch.nearestLevel
+                        ? `；最近 ${selectedWatch.nearestLevel.code} ${formatCryptoPrice(selectedWatch.nearestLevel.price, symbol)}（还差 ${selectedWatch.nearestLevel.distPct}%）`
+                        : ''}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="cw-actions">
+                <button
+                  type="button"
+                  className="cw-jump primary"
+                  disabled={!canWatch1h}
+                  title={canWatch1h ? '切到 1H 并定位到该 4H 信号时段' : '该 4H 信号早于当前 1H 显示窗口（近 9 天）'}
+                  onClick={() => switchWatchTimeframe(selectedWatch, '1h')}
+                >
+                  {canWatch1h ? '切到 1H 观察 →' : '1H 超近9天范围'}
+                </button>
+                <button
+                  type="button"
+                  className="cw-jump"
+                  disabled={!canWatch15m}
+                  title={canWatch15m ? '切到 15m 并定位到该 4H 信号时段' : '该 4H 信号早于当前 15m 显示窗口（近 7 天）'}
+                  onClick={() => switchWatchTimeframe(selectedWatch, '15m')}
+                >
+                  {canWatch15m ? '切到 15m 观察 →' : '15m 超近7天范围'}
+                </button>
+              </div>
+            </aside>
+          )}
           <CryptoTradeCard
             trade={selectedTrade}
             symbol={symbol}
@@ -2715,6 +3187,33 @@ export default function CryptoKlinePanel({
             onClose={() => setSelectedTradeId(null)}
           />
         </div>
+
+        {showWatchSignals && watchSignals4h.length > 0 && (
+          <div className="crypto-watch-strip" aria-label="4H 观察信号快捷栏">
+            <span className="cw-strip-label" title="实框★ = 4H关键位+超买超卖共振；虚框 = 纯4H超买超卖未遇前高前低；点击可切 1H / 15m 观察">
+              4H 观察
+            </span>
+            <div className="cw-strip-list">
+              {[...watchSignals4h].reverse().slice(0, 12).map((wp) => {
+                const isSel = selectedWatch?.id === wp.id;
+                const dtShort = formatCrosshairTime(wp.time).slice(5, 16);
+                const hasSmallTf = canWatchInBounds(wp, tf1hBounds) || canWatchInBounds(wp, tf15Bounds);
+                return (
+                  <button
+                    key={wp.id}
+                    type="button"
+                    className={`cw-pill ${wp.side === 'BULL' ? 'is-bull' : 'is-bear'}${wp.hasLevel ? ' has-lv' : ' is-pure'}${isSel ? ' active' : ''}`}
+                    onClick={() => jumpToWatch(wp)}
+                    title={`${dtShort} · ${wp.badge} (RSI ${wp.rsi})${hasSmallTf ? ' · 点击定位并可切 1H/15m' : ' · 点击定位 4H'}`}
+                  >
+                    <span className="cw-pill-badge">{wp.badge}</span>
+                    <span className="cw-pill-dt">{dtShort.slice(0, 5)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {showOverview && activeTfObj?.candles?.length >= 20 && (
           <CryptoMiniOverview
