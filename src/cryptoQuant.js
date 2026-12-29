@@ -932,7 +932,7 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     const distSpot = Math.abs(cl.price - spot) / spot;
 
     const sortedConfirm = cl.touches.map((t) => t.confirmTime).filter(Number.isFinite).sort((a, b) => a - b);
-    const firstVisibleTime = cl.touches.length >= 2
+    const firstCandidateTime = cl.touches.length >= 2
       ? (sortedConfirm[1] ?? sortedConfirm[0] ?? asOfCloseTs)
       : (sortedConfirm[0] ?? asOfCloseTs);
     const bandWidthPct = Number((((cl.bandHigh - cl.bandLow) / cl.price) * 100).toFixed(2));
@@ -973,7 +973,8 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
           tieredKind,
           flipStatus,
           source,
-          firstVisibleTime,
+          firstCandidateTime,
+          firstVisibleTime: firstCandidateTime,
           distSpot,
           label: `4H ${tieredKind} ${priceLabel}`,
           score,
@@ -1020,7 +1021,8 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
       tieredKind,
       flipStatus,
       source,
-      firstVisibleTime,
+      firstCandidateTime,
+      firstVisibleTime: firstCandidateTime,
       distSpot,
       label: `4H ${kind} ${priceLabel}`,
       score,
@@ -1075,7 +1077,7 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
       const role = p.kind === 'H' ? 'RES' : 'SUP';
       const priceLabel = symbol ? formatCryptoPrice(p.price, symbol) : String(Number(p.price.toFixed(4)));
       const matureCloseTs = p.time + 9 * 14400; // age >= 8 bars after pivot open => close of bar idx+8
-      const firstVisibleTime = Math.min(asOfCloseTs, Math.max(p.confirmTime, age >= 8 ? matureCloseTs : p.confirmTime));
+      const firstCandidateTime = Math.min(asOfCloseTs, Math.max(p.confirmTime, age >= 8 ? matureCloseTs : p.confirmTime));
 
       const strictOk = age >= 8 && prominence >= zzPct * 1.2 && maxSwing >= zzPct * 1.75
         && recent8Cross === 0 && recentCross <= 2 && slicedAfter <= 2;
@@ -1103,7 +1105,8 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
           tieredKind: kind,
           flipStatus: 'none',
           source: 'single_pivot',
-          firstVisibleTime,
+          firstCandidateTime,
+          firstVisibleTime: firstCandidateTime,
           label: `4H ${kind} ${priceLabel}`,
           score: prominence * 100 + maxSwing * 30,
           distSpot,
@@ -1131,6 +1134,7 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
           tieredKind: kind,
           flipStatus: 'none',
           source: 'single_pivot',
+          firstCandidateTime: p.confirmTime,
           firstVisibleTime: p.confirmTime,
           label: `4H ${kind} ${priceLabel}`,
           score: prominence * 100 + maxSwing * 30,
@@ -1449,15 +1453,19 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
   const usedPool = new Set();
   const displacedForB = [];
 
-  const toFormalRecord = (cand, stabilityMeta, frozenFirstVisible) => {
+  const toFormalRecord = (cand, stabilityMeta, frozenCandidateTime, formalEntryTime) => {
     const role = cand.tieredRole || cand.role;
     const kind = cand.tieredKind || cand.kind;
     const flipStatus = cand.flipStatus || (role === 'FLIP' ? 'confirmed_flip' : 'none');
     const tier = classifyTiered4hLevel(cand);
     const priceLabel = symbol ? formatCryptoPrice(cand.price, symbol) : String(Number(cand.price.toFixed(4)));
-    const firstVisibleTime = Number.isFinite(frozenFirstVisible)
-      ? Math.min(frozenFirstVisible, asOfCloseTs)
-      : (cand.firstVisibleTime ?? asOfCloseTs);
+    const rawCandidateTime = cand.firstCandidateTime ?? cand.firstVisibleTime ?? asOfCloseTs;
+    const firstCandidateTime = Number.isFinite(frozenCandidateTime)
+      ? Math.min(frozenCandidateTime, asOfCloseTs)
+      : Math.min(rawCandidateTime, asOfCloseTs);
+    const firstFormalTime = Number.isFinite(formalEntryTime)
+      ? Math.min(formalEntryTime, asOfCloseTs)
+      : asOfCloseTs;
     return {
       ...cand,
       role,
@@ -1466,7 +1474,10 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
       flipStatus,
       tier,
       source: cand.source || (cand.isSinglePivot ? 'single_pivot' : (cand.isRangeExtreme ? 'range_extreme' : 'multi_cluster')),
-      firstVisibleTime,
+      firstCandidateTime,
+      firstFormalTime,
+      // 正式线的可见时间严格等于本轮正式首次入选时间，绝不早于实际入选正式集合的时刻
+      firstVisibleTime: firstFormalTime,
       observationOnly: false,
       canEnterFormal: true,
       label: `4H ${kind} ${priceLabel}`,
@@ -1474,7 +1485,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
     };
   };
 
-  // 1) 保留与失效：匹配上一根已收盘 4H 的激活正式 S/A 关键位
+  // 1) 保留与失效：匹配上一根已收盘 4H 的激活正式 S/A 关键位（保留时沿用原 firstFormalTime 与 firstCandidateTime）
   const retainedCandidates = [];
   for (const prev of prevFormal || []) {
     if (!Number.isFinite(prev?.price) || prev.observationOnly || prev.tier === 'B') continue;
@@ -1494,16 +1505,18 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
     if (bestIdx >= 0) {
       usedPool.add(bestIdx);
       const matched = pool[bestIdx];
+      const prevCandTs = Number.isFinite(prev.firstCandidateTime) ? prev.firstCandidateTime : prev.firstVisibleTime;
+      const prevFormalTs = Number.isFinite(prev.firstFormalTime) ? prev.firstFormalTime : prev.firstVisibleTime;
       retainedCandidates.push(toFormalRecord(matched, {
         status: 'retained',
         retainedBars: (prev.stability?.retainedBars || 0) + 1,
         enterSpacing: Number((enterSpacing * 100).toFixed(3)),
         retainSpacing: Number((retainSpacing * 100).toFixed(3)),
-      }, prev.firstVisibleTime));
+      }, prevCandTs, prevFormalTs));
     }
   }
 
-  // 1b) 同区升级：同价区（< retainSpacing）出现更强多触点聚类或箱体极值时取最强者原地升级，原位落入 B 级观察
+  // 1b) 同区升级：同价区（< retainSpacing）出现更强多触点聚类或箱体极值时原地升级；新晋升级位以当前收盘 asOfCloseTs 记为首次正式入选时间
   for (let r = 0; r < retainedCandidates.length; r += 1) {
     const cur = retainedCandidates[r];
     if (cur.isRangeExtreme) continue;
@@ -1530,13 +1543,15 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
     if (upgradeIdx >= 0) {
       usedPool.add(upgradeIdx);
       displacedForB.push(cur);
-      retainedCandidates[r] = toFormalRecord(scored[upgradeIdx], {
+      const upCand = scored[upgradeIdx];
+      retainedCandidates[r] = toFormalRecord(upCand, {
         status: 'upgraded',
         retainedBars: 0,
         replacedPrice: cur.price,
+        replacedFirstFormalTime: cur.firstFormalTime,
         enterSpacing: Number((enterSpacing * 100).toFixed(3)),
         retainSpacing: Number((retainSpacing * 100).toFixed(3)),
-      }, scored[upgradeIdx].firstVisibleTime);
+      }, upCand.firstCandidateTime, asOfCloseTs);
     }
   }
 
@@ -1577,7 +1592,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
     return farIdx;
   };
 
-  // 2) 补入新多次聚类候选：近现价/箱体极值优先，限制远端老线挤占近位
+  // 2) 补入新多次聚类候选：近现价/箱体极值优先，限制远端老线挤占近位；新入选/失效后重入均以当前收盘 asOfCloseTs 记为 firstFormalTime
   const remainingScoredIdx = [];
   for (let i = 0; i < scored.length; i += 1) {
     if (!usedPool.has(i)) remainingScoredIdx.push(i);
@@ -1604,7 +1619,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
         retainedBars: 0,
         enterSpacing: Number((enterSpacing * 100).toFixed(3)),
         retainSpacing: Number((retainSpacing * 100).toFixed(3)),
-      }, cand.firstVisibleTime));
+      }, cand.firstCandidateTime, asOfCloseTs));
     } else {
       const victimIdx = pickFarVictim(cand);
       if (victimIdx >= 0) {
@@ -1615,7 +1630,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
           replacedPrice: kept[victimIdx].price,
           enterSpacing: Number((enterSpacing * 100).toFixed(3)),
           retainSpacing: Number((retainSpacing * 100).toFixed(3)),
-        }, cand.firstVisibleTime);
+        }, cand.firstCandidateTime, asOfCloseTs);
       }
     }
   }
@@ -1634,7 +1649,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
         retainedBars: 0,
         enterSpacing: Number((enterSpacing * 100).toFixed(3)),
         retainSpacing: Number((retainSpacing * 100).toFixed(3)),
-      }, cand.firstVisibleTime));
+      }, cand.firstCandidateTime, asOfCloseTs));
     } else {
       const victimIdx = pickFarVictim(cand);
       if (victimIdx >= 0) {
@@ -1645,7 +1660,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
           replacedPrice: kept[victimIdx].price,
           enterSpacing: Number((enterSpacing * 100).toFixed(3)),
           retainSpacing: Number((retainSpacing * 100).toFixed(3)),
-        }, cand.firstVisibleTime);
+        }, cand.firstCandidateTime, asOfCloseTs);
       }
     }
   }
@@ -1703,6 +1718,7 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
     const kind = c.tieredKind || c.kind;
     const flipStatus = c.flipStatus || (role === 'FLIP' ? 'confirmed_flip' : 'none');
     const priceLabel = symbol ? formatCryptoPrice(c.price, symbol) : String(Number(c.price.toFixed(4)));
+    const firstCandidateTime = Math.min(c.firstCandidateTime ?? c.firstVisibleTime ?? asOfCloseTs, asOfCloseTs);
     bPicked.push({
       ...c,
       role,
@@ -1711,7 +1727,9 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
       flipStatus,
       tier: 'B',
       source: c.source || (c.isSinglePivot ? 'single_pivot' : 'multi_cluster'),
-      firstVisibleTime: c.firstVisibleTime ?? asOfCloseTs,
+      firstCandidateTime,
+      firstFormalTime: null,
+      firstVisibleTime: firstCandidateTime,
       dropReason: item.dropReason,
       observationOnly: true,
       canEnterFormal: false,
@@ -1745,8 +1763,50 @@ export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
 }
 
 /**
- * QUANT-03 隔离对照入口：仅使用 closeTs 之前已收盘 4H 数据，确定性因果重放计算三级关键位（S/A 正式 + B 仅观察）。
- * 支持 options.prevFormal（分段恢复）与 options.replayBars（默认 48 根，或 'all' 全历史重放）。
+ * QUANT-03 统一固定起点因果重放器（一次线性扫描生成全部已收盘 4H 快照）：
+ * - 默认固定从第 40 根已收盘 4H（或显式传入 options.originCloseTs）起连续推进至 closeTs，绝不使用滑动 48 根窗口，
+ *   保证「持续运行 == 冷启动 == 任意断点序列化恢复 == 主图/扫描器/历史观察复盘」100% 位级一致。
+ * - 若传入 options.replayBars 为正整数，仅用于专项对照测试，默认全量固定起点（'all'）。
+ */
+export function buildTiered4hHistory(candles4h = [], closeTs = Infinity, symbol = '', options = {}) {
+  const empty = { formalLevels: [], sLevels: [], aLevels: [], bLevels: [], allLevels: [], meta: null };
+  const byCloseTs = new Map();
+  if (!Array.isArray(candles4h) || candles4h.length < 40) {
+    return { latest: empty, byCloseTs, originCloseTs: null, barsProcessed: 0 };
+  }
+  const closed = Number.isFinite(closeTs)
+    ? candles4h.filter((b) => b.time + 14400 <= closeTs)
+    : candles4h;
+  if (closed.length < 40) {
+    return { latest: empty, byCloseTs, originCloseTs: null, barsProcessed: 0 };
+  }
+
+  let startEnd = 40;
+  if (Number.isFinite(options.originCloseTs)) {
+    const idx = closed.findIndex((b) => b.time + 14400 >= options.originCloseTs);
+    if (idx >= 39) startEnd = idx + 1;
+  } else if (Number.isFinite(options.replayBars) && options.replayBars > 0) {
+    startEnd = Math.max(40, closed.length - Math.floor(options.replayBars));
+  }
+
+  let state = empty;
+  for (let end = startEnd; end <= closed.length; end += 1) {
+    const raw = extractRaw4hLevelCandidates(closed.slice(0, end), symbol);
+    state = stepTiered4hLevels(state.formalLevels, raw, symbol);
+    byCloseTs.set(closed[end - 1].time + 14400, state);
+  }
+  return {
+    latest: state,
+    byCloseTs,
+    originCloseTs: closed[startEnd - 1].time + 14400,
+    barsProcessed: closed.length - startEnd + 1,
+  };
+}
+
+/**
+ * QUANT-03 隔离对照入口：仅使用 closeTs 之前已收盘 4H 数据计算三级关键位（S/A 正式 + B 仅观察）。
+ * - 传入 options.prevFormal 时按单步增量推进（用于持久化/分段恢复）。
+ * - 默认采用固定起点全量因果重放（startEnd = 40，无滑动窗口漂移），与持续逐根运行 100% 等价。
  */
 export function detectTiered4hLevels(candles4h = [], closeTs = Infinity, symbol = '', options = {}) {
   const empty = { formalLevels: [], sLevels: [], aLevels: [], bLevels: [], allLevels: [], meta: null };
@@ -1761,15 +1821,7 @@ export function detectTiered4hLevels(candles4h = [], closeTs = Infinity, symbol 
     return stepTiered4hLevels(options.prevFormal, raw, symbol);
   }
 
-  const startEnd = options.replayBars === 'all'
-    ? 40
-    : Math.max(40, closed.length - Math.max(1, Number(options.replayBars) || 48));
-  let state = empty;
-  for (let end = startEnd; end <= closed.length; end += 1) {
-    const raw = extractRaw4hLevelCandidates(closed.slice(0, end), symbol);
-    state = stepTiered4hLevels(state.formalLevels, raw, symbol);
-  }
-  return state;
+  return buildTiered4hHistory(closed, Infinity, symbol, options).latest;
 }
 
 /** 对照 v10 关键位与 QUANT-03 三级关键位差异（只读辅助） */
@@ -1847,6 +1899,27 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     i = j;
   }
 
+  const tieredHist = buildTiered4hHistory(closed, Infinity, '');
+  const tieredCloseKeys = [...tieredHist.byCloseTs.keys()].sort((a, b) => a - b);
+  const lookupTieredAsOf = (tsLimit) => {
+    if (tieredHist.byCloseTs.has(tsLimit)) return tieredHist.byCloseTs.get(tsLimit);
+    let lo = 0;
+    let hi = tieredCloseKeys.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (tieredCloseKeys[mid] <= tsLimit) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best >= 0
+      ? tieredHist.byCloseTs.get(tieredCloseKeys[best])
+      : { formalLevels: [], sLevels: [], aLevels: [], bLevels: [], allLevels: [], meta: null };
+  };
+
   const results = [];
   for (const cl of clusters) {
     const { isOS, items } = cl;
@@ -1879,7 +1952,7 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     const asOfLevels = detectMajor4hLevels(closed, startTime).map((lv) => ({
       ...lv, code: prefix[lv.role] + (++counts[lv.role]),
     }));
-    const asOfTieredSnap = detectTiered4hLevels(closed, startTime);
+    const asOfTieredSnap = lookupTieredAsOf(startTime);
     const asOfTieredLevels = asOfTieredSnap.formalLevels;
     const asOfBLevels = asOfTieredSnap.bLevels;
     let asOfEma200 = null;
@@ -3678,17 +3751,30 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     : null;
 
   const levelMode = options.levelMode === 'tiered' ? 'tiered' : (options.levelMode === 'stable' ? 'stable' : 'v10');
-  const shadowLevelCache = levelMode !== 'v10' ? new Map() : null;
+  const tieredHist = levelMode === 'tiered' ? buildTiered4hHistory(c4, nowSec, symbol, options) : null;
+  const tieredCloseKeys = tieredHist ? [...tieredHist.byCloseTs.keys()].sort((a, b) => a - b) : null;
+  const shadowLevelCache = levelMode === 'stable' ? new Map() : null;
   const resolveLevelsAt = (bars4, ts) => {
     if (levelMode === 'v10') return detectMajor4hLevels(bars4, ts, symbol);
     const key = Math.floor(ts / 14400) * 14400;
+    if (levelMode === 'tiered' && tieredHist) {
+      if (tieredHist.byCloseTs.has(key)) return tieredHist.byCloseTs.get(key).formalLevels;
+      let lo = 0;
+      let hi = tieredCloseKeys.length - 1;
+      let best = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (tieredCloseKeys[mid] <= key) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return best >= 0 ? tieredHist.byCloseTs.get(tieredCloseKeys[best]).formalLevels : [];
+    }
     if (!shadowLevelCache.has(key)) {
-      shadowLevelCache.set(
-        key,
-        levelMode === 'tiered'
-          ? detectTiered4hLevels(bars4, key, symbol).formalLevels
-          : detectStableMajor4hLevels(bars4, key, symbol)
-      );
+      shadowLevelCache.set(key, detectStableMajor4hLevels(bars4, key, symbol));
     }
     return shadowLevelCache.get(key);
   };
@@ -4081,12 +4167,34 @@ export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor
   const closed1 = s1.filter((b) => b.time + 3600 <= closeTs);
   const levels = detectMajor4hLevels(s4, closeTs, symbol);
   const stableLevels = detectStableMajor4hLevels(s4, closeTs, symbol);
-  const tiered = detectTiered4hLevels(s4, closeTs, symbol);
+  const tieredHist = buildTiered4hHistory(s4, closeTs, symbol);
+  const tieredKeys = [...tieredHist.byCloseTs.keys()].sort((a, b) => a - b);
+  const lookupTieredFormal = (ts) => {
+    const key = Math.floor(ts / 14400) * 14400;
+    if (tieredHist.byCloseTs.has(key)) return tieredHist.byCloseTs.get(key).formalLevels;
+    let lo = 0;
+    let hi = tieredKeys.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (tieredKeys[mid] <= key) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best >= 0 ? tieredHist.byCloseTs.get(tieredKeys[best]).formalLevels : [];
+  };
+  const tiered = tieredHist.latest;
   const zones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectMajor4hLevels(s4, ts, symbol));
   const stableZones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectStableMajor4hLevels(s4, ts, symbol));
-  const tieredZones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectTiered4hLevels(s4, ts, symbol).formalLevels);
+  const tieredZones = closedLevelZones(s15, an.tf['15m'].pattern15m, lookupTieredFormal);
   const stableCandidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { levelMode: 'stable' });
-  const tieredCandidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { levelMode: 'tiered' });
+  const tieredCandidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, {
+    levelMode: 'tiered',
+    resolveLevels: (_bars4, ts) => lookupTieredFormal(ts),
+  });
   return {
     closeTs, candidate, comparison: candidate ? compareBuffEvidence(candidate) : null,
     tf4: an.tf['4h'], tf1: analyzeSingleTimeframe(closed1, '1h'), tf15: an.tf['15m'],

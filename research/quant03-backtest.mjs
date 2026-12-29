@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   analyzeSingleTimeframe,
+  buildTiered4hHistory,
   computeTradeStats,
   detect4hWatchSignals,
   detectMajor4hLevels,
@@ -148,6 +149,26 @@ function analyze4hQuality(bars4h, sym, startTs, endTs) {
     || ((lv.lowCount || 0) >= 1 && (lv.highCount || 0) === 0 && lv.role === 'RES')
   );
 
+  const fullHist = buildTiered4hHistory(closed, Infinity, sym);
+  const octHist = buildTiered4hHistory(closed, Infinity, sym, { originCloseTs: startTs });
+  const hist800 = buildTiered4hHistory(closed.slice(-800), Infinity, sym);
+  const hist600 = buildTiered4hHistory(closed.slice(-600), Infinity, sym);
+
+  const stateSig = (st) => (st?.formalLevels || [])
+    .map((l) => `${l.code}:${l.tier}:${l.role}:${l.price}:${l.firstFormalTime}:${l.firstCandidateTime}`)
+    .join('|');
+  const last31 = closed.slice(-31);
+  let diffOct31 = 0;
+  let diff800_31 = 0;
+  let diff600_31 = 0;
+  for (const bar of last31) {
+    const cts = bar.time + 14400;
+    const base = stateSig(fullHist.byCloseTs.get(cts));
+    if (stateSig(octHist.byCloseTs.get(cts)) !== base) diffOct31 += 1;
+    if (stateSig(hist800.byCloseTs.get(cts)) !== base) diff800_31 += 1;
+    if (stateSig(hist600.byCloseTs.get(cts)) !== base) diff600_31 += 1;
+  }
+
   let prev2V10 = null;
   let prev1V10 = null;
   let prev2Tier = null;
@@ -164,6 +185,7 @@ function analyze4hQuality(bars4h, sym, startTs, endTs) {
   let tierFarSlotsSum = 0;
   let barsEvaluated = 0;
   const confirmDelaysH = [];
+  const formalDelaysH = [];
 
   for (let i = 40; i < closed.length; i += 1) {
     const closeTs = closed[i].time + 14400;
@@ -172,7 +194,7 @@ function analyze4hQuality(bars4h, sym, startTs, endTs) {
     const spot = closed[i].close;
     const raw = extractRaw4hLevelCandidates(slice, sym);
     const v10 = detectMajor4hLevels(slice, closeTs, sym);
-    const tiered = detectTiered4hLevels(slice, closeTs, sym);
+    const tiered = fullHist.byCloseTs.get(closeTs) || { formalLevels: [], bLevels: [] };
     const tf = tiered.formalLevels;
     const tb = tiered.bLevels;
 
@@ -214,23 +236,29 @@ function analyze4hQuality(bars4h, sym, startTs, endTs) {
     v10FarSlotsSum += v10.filter((l) => !l.isRangeExtreme && Math.abs(l.price - spot) / spot > 0.12).length;
     tierFarSlotsSum += tf.filter((l) => !l.isRangeExtreme && Math.abs(l.price - spot) / spot > 0.12).length;
 
-    // 5) 确认延迟（最后一个触发形成点到 firstVisibleTime 的小时数）
+    // 5) 候选确认延迟（firstCandidateTime - refTouch.time）与正式入选延迟（firstFormalTime - refTouch.time）
     for (const lv of tf) {
-      if (!Number.isFinite(lv.firstVisibleTime) || !lv.touches?.length) continue;
+      if (!lv.touches?.length) continue;
       const sortedT = [...lv.touches].sort((a, b) => a.time - b.time);
       const refTouch = lv.touches.length >= 2 ? sortedT[1] : sortedT[0];
-      if (Number.isFinite(refTouch?.time) && lv.firstVisibleTime >= refTouch.time) {
-        confirmDelaysH.push((lv.firstVisibleTime - refTouch.time) / 3600);
+      if (!Number.isFinite(refTouch?.time)) continue;
+      if (Number.isFinite(lv.firstCandidateTime) && lv.firstCandidateTime >= refTouch.time) {
+        confirmDelaysH.push((lv.firstCandidateTime - refTouch.time) / 3600);
+      }
+      if (Number.isFinite(lv.firstFormalTime) && lv.firstFormalTime >= refTouch.time) {
+        formalDelaysH.push((lv.firstFormalTime - refTouch.time) / 3600);
       }
     }
   }
 
-  confirmDelaysH.sort((a, b) => a - b);
-  const avgDelayH = confirmDelaysH.length
-    ? Number((confirmDelaysH.reduce((s, x) => s + x, 0) / confirmDelaysH.length).toFixed(1))
-    : 0;
-  const p50DelayH = confirmDelaysH.length ? Number(confirmDelaysH[Math.floor(confirmDelaysH.length * 0.5)].toFixed(1)) : 0;
-  const p90DelayH = confirmDelaysH.length ? Number(confirmDelaysH[Math.floor(confirmDelaysH.length * 0.9)].toFixed(1)) : 0;
+  const statsOf = (arr) => {
+    arr.sort((a, b) => a - b);
+    return {
+      avg: arr.length ? Number((arr.reduce((s, x) => s + x, 0) / arr.length).toFixed(1)) : 0,
+      p50: arr.length ? Number(arr[Math.floor(arr.length * 0.5)].toFixed(1)) : 0,
+      p90: arr.length ? Number(arr[Math.floor(arr.length * 0.9)].toFixed(1)) : 0,
+    };
+  };
 
   return {
     barsEvaluated,
@@ -243,7 +271,9 @@ function analyze4hQuality(bars4h, sym, startTs, endTs) {
     tierWithBNearMiss,
     v10AvgFarSlots: barsEvaluated ? Number((v10FarSlotsSum / barsEvaluated).toFixed(2)) : 0,
     tierAvgFarSlots: barsEvaluated ? Number((tierFarSlotsSum / barsEvaluated).toFixed(2)) : 0,
-    confirmDelayH: { avg: avgDelayH, p50: p50DelayH, p90: p90DelayH },
+    confirmDelayH: statsOf(confirmDelaysH),
+    formalEntryDelayH: statsOf(formalDelaysH),
+    originDriftLast31: { octVsFull: diffOct31, win800VsFull: diff800_31, win600VsFull: diff600_31 },
   };
 }
 

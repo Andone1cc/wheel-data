@@ -1381,6 +1381,42 @@ html[data-mobile-crypto="1"] body {
   font-size: 10px;
 }
 
+.crypto-nb-tiered-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.crypto-nb-v10-btn {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+[data-theme="light"] .crypto-nb-v10-btn {
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.1);
+}
+
+.crypto-layers-menu label.is-disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 /* 4H 关键位点按详情浮层 */
 .crypto-lv-popover {
   position: absolute;

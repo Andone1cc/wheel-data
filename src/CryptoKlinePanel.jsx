@@ -6,6 +6,7 @@ import {
   buildBuffChecklist,
   computeKeyLevelDistances,
   formatKeyLevelExtDist,
+  resolveDisplayKeyLevels,
 } from './cryptoSnapshot.mjs';
 import {
   createChart,
@@ -23,7 +24,6 @@ import {
   CORE_CRYPTO_WATCHLIST,
   CRYPTO_TIMEFRAMES,
   analyzeMultiTimeframe,
-  classifyTiered4hLevel,
   inspectClosedSetup,
   buildSymbolTradeRecords,
   computePositionSizing,
@@ -500,7 +500,8 @@ export default function CryptoKlinePanel({
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
   const [showKeyLevels, setShowKeyLevels] = useState(true); // 默认标注 4H 关键位（从最早形成点向右画线并标注形成点，可一键显隐）
-  const [showBLevels, setShowBLevels] = useState(false); // 独立 B 级观察位开关（默认关闭，仅观察对照，严禁进正式单）
+  const [levelViewMode, setLevelViewMode] = useState('v10'); // 'v10'（生产默认，100% 保持原状）| 'tiered'（三级 S/A/B 隔离对照视图）
+  const [showBLevels, setShowBLevels] = useState(false); // 独立 B 级观察位开关（仅三级对照视图可用，默认关闭，严禁进正式单）
   const [showWatchSignals, setShowWatchSignals] = useState(true); // 默认标注 4H 观察点（关键位+超买/超卖共振 & 纯超买/超卖，点击切 1H/15m）
   // 信号默认全部打开；各周期可在「图层」里单独关
   const [signalsByTf, setSignalsByTf] = useState({});
@@ -917,62 +918,18 @@ export default function CryptoKlinePanel({
   const setup = setups[symbol] || { reason: '等待行情', closeTs: 0 };
 
   // 历史观察复盘态：选中历史 4H 观察点时，主图/缩略图/跨周期统一还原波段起点当时可见的关键位、价格与编号
+  // 严格分离两套视图：默认 v10 视图 100% 仅用 majorLevels4h / asOfLevels；三级对照视图仅用 tieredLevels4h.formalLevels / asOfTieredLevels，B 级独立开关
   const isWatchReplay = Boolean(selectedWatch);
-  const codedDisplayMajor4h = useMemo(() => {
-    const rawList = isWatchReplay && Array.isArray(selectedWatch.asOfLevels)
-      ? selectedWatch.asOfLevels
-      : (activeAnalysis?.tf?.['4h']?.majorLevels4h || []);
-    const tieredFormalRef = isWatchReplay && Array.isArray(selectedWatch.asOfTieredLevels)
-      ? selectedWatch.asOfTieredLevels
-      : (activeAnalysis?.tf?.['4h']?.tieredLevels4h?.formalLevels || []);
-    const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
-    const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
-    return rawList
-      .filter((lv) => Number.isFinite(lv?.price))
-      .map((lv) => {
-        const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
-        roleCounter[role] += 1;
-        const code = lv.code || `${rolePrefix[role]}${roleCounter[role]}`;
-        const matchedTiered = tieredFormalRef.find(
-          (t) => Number.isFinite(t?.price) && Math.abs(t.price - lv.price) / Math.max(lv.price, 1e-9) <= 0.004
-        );
-        const tier = lv.tier || matchedTiered?.tier || classifyTiered4hLevel(lv);
-        return {
-          ...lv,
-          role,
-          code,
-          tier,
-          flipStatus: lv.flipStatus || matchedTiered?.flipStatus || (role === 'FLIP' ? 'confirmed_flip' : 'none'),
-          firstVisibleTime: lv.firstVisibleTime ?? matchedTiered?.firstVisibleTime ?? null,
-          source: lv.source || matchedTiered?.source || (lv.isSinglePivot ? 'single_pivot' : (lv.isRangeExtreme ? 'range_extreme' : 'multi_cluster')),
-          observationOnly: false,
-          canEnterFormal: true,
-          key: `${isWatchReplay ? selectedWatch.id : 'live'}:${code}:${lv.price}`,
-        };
-      });
-  }, [isWatchReplay, selectedWatch, activeAnalysis]);
-
-  // B 级观察位（仅对照展示，严格隔离，历史复盘仅取波段起点 asOfBLevels，绝不混入实时线或进入正式开单路径）
-  const codedDisplayB4h = useMemo(() => {
-    const rawB = isWatchReplay
-      ? (Array.isArray(selectedWatch?.asOfBLevels) ? selectedWatch.asOfBLevels : [])
-      : (activeAnalysis?.tf?.['4h']?.tieredLevels4h?.bLevels || []);
-    return rawB
-      .filter((lv) => Number.isFinite(lv?.price))
-      .map((lv, idx) => {
-        const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
-        const code = lv.code || `B${idx + 1}`;
-        return {
-          ...lv,
-          role,
-          code,
-          tier: 'B',
-          observationOnly: true,
-          canEnterFormal: false,
-          key: `${isWatchReplay ? selectedWatch.id : 'live'}:B:${code}:${lv.price}`,
-        };
-      });
-  }, [isWatchReplay, selectedWatch, activeAnalysis]);
+  const isTieredView = levelViewMode === 'tiered';
+  const displayKeyLevelBundle = useMemo(() => resolveDisplayKeyLevels({
+    mode: levelViewMode,
+    isWatchReplay,
+    selectedWatch,
+    analysis4h: activeAnalysis?.tf?.['4h'] || null,
+    showBLevels: isTieredView && showBLevels,
+  }), [levelViewMode, isWatchReplay, selectedWatch, activeAnalysis, isTieredView, showBLevels]);
+  const codedDisplayMajor4h = displayKeyLevelBundle.formalLevels;
+  const codedDisplayB4h = displayKeyLevelBundle.bLevels;
 
   // 历史复盘严禁回退实时 EMA200；缺历史值时返回 null
   const displayEma200_4h = isWatchReplay
@@ -982,9 +939,9 @@ export default function CryptoKlinePanel({
   const selectedLevelObj = useMemo(() => {
     if (!selectedLevelKey) return null;
     return codedDisplayMajor4h.find((lv) => lv.key === selectedLevelKey)
-      || (showBLevels ? codedDisplayB4h.find((lv) => lv.key === selectedLevelKey) : null)
+      || codedDisplayB4h.find((lv) => lv.key === selectedLevelKey)
       || null;
-  }, [selectedLevelKey, codedDisplayMajor4h, codedDisplayB4h, showBLevels]);
+  }, [selectedLevelKey, codedDisplayMajor4h, codedDisplayB4h]);
 
   // 上下方最近关键位与三口径距离（与点按详情浮层共用 computeKeyLevelDistances，保证口径 100% 一致）
   const nearestLevelSummary = useMemo(() => {
@@ -1083,7 +1040,9 @@ export default function CryptoKlinePanel({
     theme,
     showEma,
     showKeyLevels,
+    levelViewMode,
     showBLevels,
+    codedDisplayMajor4h,
     codedDisplayB4h,
     showSignals,
     showPlanLines,
@@ -1509,7 +1468,7 @@ export default function CryptoKlinePanel({
     hitLevelRef.current = null;
     keyLevelUpdateRef.current = null;
     if (showKeyLevels && candles.length >= 2) {
-      const rawMajor4h = showBLevels ? [...codedDisplayMajor4h, ...codedDisplayB4h] : codedDisplayMajor4h;
+      const rawMajor4h = displayKeyLevelBundle.allDisplayLevels;
       const roleBandColors = {
         RES: isLight ? 'rgba(220, 38, 38, 0.065)' : 'rgba(248, 113, 113, 0.075)',
         SUP: isLight ? 'rgba(5, 150, 105, 0.065)' : 'rgba(52, 211, 153, 0.075)',
@@ -3279,15 +3238,23 @@ export default function CryptoKlinePanel({
                     ['EMA21 / EMA200', showEma, () => setShowEma((v) => !v)],
                     [timeframe === '15m' ? '信号：W/M 与破 21' : '信号：影线与结构', showSignals, () => setSignalsByTf((m) => ({ ...m, [timeframe]: !showSignals }))],
                     ['关键位水平线', showKeyLevels, () => setShowKeyLevels((v) => !v)],
-                    ['B 级观察位（仅对照）', showBLevels, () => setShowBLevels((v) => !v)],
+                    ['三级 S/A 视图（隔离对照）', isTieredView, () => {
+                      setSelectedLevelKey(null);
+                      setLevelViewMode((m) => (m === 'tiered' ? 'v10' : 'tiered'));
+                    }],
+                    ['B 级观察位（仅对照）', isTieredView && showBLevels, () => {
+                      if (!isTieredView) return;
+                      setSelectedLevelKey(null);
+                      setShowBLevels((v) => !v);
+                    }, !isTieredView],
                     ['4H 观察点(超买超卖)', showWatchSignals, () => setShowWatchSignals((v) => !v)],
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
-                  ].filter(Boolean).map(([label, on, toggle]) => (
-                    <label key={label}>
-                      <input type="checkbox" checked={on} onChange={toggle} />
+                  ].filter(Boolean).map(([label, on, toggle, disabled]) => (
+                    <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? '请先开启「三级 S/A 视图（隔离对照）」' : undefined}>
+                      <input type="checkbox" checked={on} disabled={Boolean(disabled)} onChange={toggle} />
                       {label}
                     </label>
                   ))}
@@ -3445,35 +3412,53 @@ export default function CryptoKlinePanel({
                   <span className={`crypto-lv-code ${selectedLevelObj.observationOnly ? 'tier-b' : `role-${selectedLevelObj.role.toLowerCase()}`}`}>
                     {selectedLevelObj.code}
                   </span>
-                  <span className={`crypto-lv-tier tier-${(selectedLevelObj.tier || 'A').toLowerCase()}`}>
-                    {selectedLevelObj.observationOnly ? 'B 级·仅观察' : `${selectedLevelObj.tier || 'A'} 级`}
-                  </span>
+                  {selectedLevelObj.viewMode === 'tiered' && (
+                    <span className={`crypto-lv-tier tier-${(selectedLevelObj.tier || 'A').toLowerCase()}`}>
+                      {selectedLevelObj.observationOnly ? 'B 级·仅观察' : `${selectedLevelObj.tier || 'A'} 级`}
+                    </span>
+                  )}
                   <span>{selectedLevelObj.kind}</span>
                   <span className="crypto-lv-center">{formatCryptoPrice(selectedLevelObj.price, symbol)}</span>
                 </strong>
                 <button type="button" aria-label="关闭关键位详情" onClick={() => setSelectedLevelKey(null)}>×</button>
               </header>
               <div className="crypto-lv-pop-body">
-                <div className="crypto-lv-pop-row">
-                  <span className="k">分级与来源</span>
-                  <span className="v">
-                    {selectedLevelObj.observationOnly
-                      ? `B 级 · 仅观察对照（禁止进正式单）· 落选：${B_DROP_REASON_LABELS[selectedLevelObj.dropReason] || '确认度不足'}`
-                      : `${selectedLevelObj.tier || 'A'} 级 · 正式候选`}
-                    {' · '}{LEVEL_SOURCE_LABELS[selectedLevelObj.source] || '多次验证聚类'}
-                    {selectedLevelObj.role === 'FLIP' && selectedLevelObj.flipStatus && selectedLevelObj.flipStatus !== 'none'
-                      ? ` · ${FLIP_STATUS_LABELS[selectedLevelObj.flipStatus] || selectedLevelObj.flipStatus}`
-                      : ''}
-                  </span>
-                </div>
-                {Number.isFinite(selectedLevelObj.firstVisibleTime) && (
-                  <div className="crypto-lv-pop-row">
-                    <span className="k">首次识别</span>
-                    <span className="v">
-                      {formatCrosshairTime(selectedLevelObj.firstVisibleTime).slice(5, 16)}
-                      <em>（因果已收4H确认，不回填未来拐点）</em>
-                    </span>
-                  </div>
+                {selectedLevelObj.viewMode === 'tiered' && (
+                  <>
+                    <div className="crypto-lv-pop-row">
+                      <span className="k">分级与来源</span>
+                      <span className="v">
+                        {selectedLevelObj.observationOnly
+                          ? `B 级 · 仅观察对照（禁止进正式单）· 落选：${B_DROP_REASON_LABELS[selectedLevelObj.dropReason] || '确认度不足'}`
+                          : `${selectedLevelObj.tier || 'A'} 级 · 三级对照正式位`}
+                        {' · '}{LEVEL_SOURCE_LABELS[selectedLevelObj.source] || '多次验证聚类'}
+                        {selectedLevelObj.role === 'FLIP' && selectedLevelObj.flipStatus && selectedLevelObj.flipStatus !== 'none'
+                          ? ` · ${FLIP_STATUS_LABELS[selectedLevelObj.flipStatus] || selectedLevelObj.flipStatus}`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="crypto-lv-pop-row">
+                      <span className="k">正式入选</span>
+                      <span className="v">
+                        {selectedLevelObj.observationOnly || !Number.isFinite(selectedLevelObj.firstFormalTime)
+                          ? '未入选（仅 B 级观察，禁止进正式单）'
+                          : `${formatCrosshairTime(selectedLevelObj.firstFormalTime).slice(5, 16)}（本轮首次入选正式 S/A）`}
+                      </span>
+                    </div>
+                    {Number.isFinite(selectedLevelObj.firstCandidateTime) && (
+                      <div className="crypto-lv-pop-row">
+                        <span className="k">候选确认</span>
+                        <span className="v">
+                          {formatCrosshairTime(selectedLevelObj.firstCandidateTime).slice(5, 16)}
+                          <em>
+                            {!selectedLevelObj.observationOnly && Number.isFinite(selectedLevelObj.firstFormalTime) && selectedLevelObj.firstCandidateTime < selectedLevelObj.firstFormalTime
+                              ? '（早前已确认候选，后因间距/槽位入选正式）'
+                              : '（因果已收4H确认，不回填未来拐点）'}
+                          </em>
+                        </span>
+                      </div>
+                    )}
+                  </>
                 )}
                 <div className="crypto-lv-pop-row">
                   <span className="k">触发中心线</span>
@@ -3543,14 +3528,30 @@ export default function CryptoKlinePanel({
         </div>
 
         {/* 上下方最近 4H 关键位与距离栏（实时区分现价/已收15m极值/已收15m收盘；历史观察时切为复盘清单+回到实时） */}
-        {showKeyLevels && codedDisplayMajor4h.length > 0 && (
-          <div className={`crypto-nearest-bar${isWatchReplay ? ' is-replay' : ''}`} aria-label="4H 关键位与距离栏">
+        {showKeyLevels && (codedDisplayMajor4h.length > 0 || codedDisplayB4h.length > 0) && (
+          <div className={`crypto-nearest-bar${isWatchReplay ? ' is-replay' : ''}${isTieredView ? ' is-tiered-view' : ''}`} aria-label="4H 关键位与距离栏">
+            {isTieredView && (
+              <div className="crypto-nb-tiered-banner">
+                <span className="crypto-lv-tier tier-s">三级对照视图</span>
+                <span>
+                  {isWatchReplay ? '历史起点三级 S/A 快照（隔离 · 不影响 v10 生产）' : '实时三级 S/A 隔离对照（不影响 v10 生产开单）'}
+                </span>
+                <button
+                  type="button"
+                  className="crypto-nb-v10-btn"
+                  onClick={() => { setSelectedLevelKey(null); setLevelViewMode('v10'); }}
+                >
+                  切回 v10 默认
+                </button>
+              </div>
+            )}
             {isWatchReplay ? (
               <>
                 <div className="crypto-nb-replay-head">
                   <span className="cw-replay-tag">历史复盘</span>
                   <span>
                     已还原波段起点 <b>{formatCrosshairTime(selectedWatch.startTime).slice(5, 16)}</b> 可见 4H 关键位
+                    {isTieredView ? '（三级 S/A 视图）' : '（v10 生产视图）'}
                     {selectedWatch.confirmedAt ? `（确认 ${formatCrosshairTime(selectedWatch.confirmedAt).slice(5, 16)}）` : '（波段形成中）'}
                     {selectedWatch.asOfEma200 != null
                       ? ` · 起点前已收 4H EMA200 ${formatCryptoPrice(selectedWatch.asOfEma200, symbol)}`
@@ -3560,8 +3561,8 @@ export default function CryptoKlinePanel({
                 </div>
                 <div className="crypto-nb-chips">
                   {codedDisplayMajor4h.map((lv) => {
-                    const isHit = selectedWatch.hitLevel && Math.abs(lv.price - selectedWatch.hitLevel.price) < Math.max(1e-6, lv.price * 0.0005);
-                    const isNear = !isHit && selectedWatch.nearestLevel && Math.abs(lv.price - selectedWatch.nearestLevel.price) < Math.max(1e-6, lv.price * 0.0005);
+                    const isHit = !isTieredView && selectedWatch.hitLevel && Math.abs(lv.price - selectedWatch.hitLevel.price) < Math.max(1e-6, lv.price * 0.0005);
+                    const isNear = !isTieredView && !isHit && selectedWatch.nearestLevel && Math.abs(lv.price - selectedWatch.nearestLevel.price) < Math.max(1e-6, lv.price * 0.0005);
                     const isSel = selectedLevelKey === lv.key;
                     return (
                       <button
@@ -3571,7 +3572,7 @@ export default function CryptoKlinePanel({
                         onClick={() => setSelectedLevelKey((prev) => (prev === lv.key ? null : lv.key))}
                         title="点按查看该历史关键位形成区间与触点"
                       >
-                        <b>{lv.code}</b> {lv.kind} {formatCryptoPrice(lv.price, symbol)}
+                        <b>{lv.code}</b>{isTieredView && lv.tier ? ` [${lv.tier}]` : ''} {lv.kind} {formatCryptoPrice(lv.price, symbol)}
                         {isHit ? ' · 命中' : isNear ? ' · 近位' : ''}
                       </button>
                     );
@@ -3604,6 +3605,9 @@ export default function CryptoKlinePanel({
                           {item ? (
                             <span className="crypto-nb-lv">
                               <b className={`crypto-lv-code role-${item.role.toLowerCase()}`}>{item.code}</b>
+                              {isTieredView && item.tier && (
+                                <span className={`crypto-lv-tier tier-${item.tier.toLowerCase()}`}>{item.tier}</span>
+                              )}
                               <span>{item.kind}</span>
                               <strong>{formatCryptoPrice(item.price, symbol)}</strong>
                             </span>
@@ -3624,7 +3628,7 @@ export default function CryptoKlinePanel({
                 </div>
               </>
             )}
-            {showBLevels && codedDisplayB4h.length > 0 && (
+            {isTieredView && showBLevels && codedDisplayB4h.length > 0 && (
               <div className="crypto-nb-b-strip" aria-label="B 级观察位列表">
                 <span className="crypto-nb-b-title">B 级观察位（仅对照 · 不进正式单）</span>
                 <div className="crypto-nb-chips">

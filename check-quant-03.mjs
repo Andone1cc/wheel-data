@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import {
   analyzeMultiTimeframe,
   analyzeSingleTimeframe,
+  buildTiered4hHistory,
   classifyTiered4hLevel,
   compareTiered4hLevels,
   detect4hWatchSignals,
@@ -23,6 +24,7 @@ import {
   scanLiveForwardTrades,
   stepTiered4hLevels,
 } from './src/cryptoQuant.js';
+import { resolveDisplayKeyLevels } from './src/cryptoSnapshot.mjs';
 
 function makeSynthetic4h(count = 280, seed = 303) {
   let s = seed >>> 0;
@@ -45,7 +47,7 @@ function makeSynthetic4h(count = 280, seed = 303) {
   return bars;
 }
 
-// ── 1. 截断与未来数据注入隔离 + firstVisibleTime 因果校验 ──
+// ── 1. 截断与未来数据注入隔离 + 双时间戳（firstCandidateTime vs firstFormalTime）因果校验 ──
 {
   const bars = makeSynthetic4h(280, 303);
   const cutoffIdx = 230;
@@ -57,17 +59,24 @@ function makeSynthetic4h(count = 280, seed = 303) {
   assert.ok(base.bLevels.length <= 4, 'QUANT-03: B 级观察位最多 4 条');
 
   for (const lv of [...base.formalLevels, ...base.bLevels]) {
-    assert.ok(Number.isFinite(lv.firstVisibleTime), 'QUANT-03: 关键位必须带首次可见时间');
+    assert.ok(Number.isFinite(lv.firstCandidateTime), 'QUANT-03: 关键位必须带候选确认时间 firstCandidateTime');
+    assert.ok(Number.isFinite(lv.firstVisibleTime), 'QUANT-03: 关键位必须带首次可见时间 firstVisibleTime');
+    assert.ok(lv.firstCandidateTime <= closeTs, `QUANT-03: firstCandidateTime(${lv.firstCandidateTime}) 不得晚于当前收盘(${closeTs})`);
     assert.ok(lv.firstVisibleTime <= closeTs, `QUANT-03: firstVisibleTime(${lv.firstVisibleTime}) 不得晚于当前收盘(${closeTs})`);
     assert.ok(Number.isFinite(lv.bandLow) && Number.isFinite(lv.bandHigh), 'QUANT-03: 必须包含形成区间');
     assert.ok(lv.bandLow <= lv.price + 1e-3 && lv.bandHigh >= lv.price - 1e-3, 'QUANT-03: 中心价应位于形成区间内');
     assert.ok(['range_extreme', 'range_extreme_single', 'multi_cluster', 'single_pivot'].includes(lv.source), `QUANT-03: 非法来源 ${lv.source}`);
     assert.ok(['confirmed_flip', 'breakout_pending', 'none'].includes(lv.flipStatus), `QUANT-03: 非法 flipStatus ${lv.flipStatus}`);
     if (lv.tier === 'B') {
+      assert.equal(lv.firstFormalTime, null, 'QUANT-03: B 级 firstFormalTime 必须为 null');
+      assert.equal(lv.firstVisibleTime, lv.firstCandidateTime, 'QUANT-03: B 级 firstVisibleTime 应等于候选确认时间');
       assert.equal(lv.observationOnly, true, 'QUANT-03: B 级必须标记 observationOnly=true');
       assert.equal(lv.canEnterFormal, false, 'QUANT-03: B 级必须标记 canEnterFormal=false');
       assert.ok(['spacing', 'slot_limit', 'confirmation'].includes(lv.dropReason), `QUANT-03: 非法 B 级落选原因 ${lv.dropReason}`);
     } else {
+      assert.ok(Number.isFinite(lv.firstFormalTime), 'QUANT-03: S/A 正式位必须带 firstFormalTime');
+      assert.ok(lv.firstCandidateTime <= lv.firstFormalTime && lv.firstFormalTime <= closeTs, 'QUANT-03: 正式位必须满足 firstCandidateTime <= firstFormalTime <= closeTs');
+      assert.equal(lv.firstVisibleTime, lv.firstFormalTime, 'QUANT-03: 正式位 firstVisibleTime 必须等于 firstFormalTime，绝不早于正式入选');
       assert.equal(lv.observationOnly, false, 'QUANT-03: S/A 正式位 observationOnly 应为 false');
       assert.equal(lv.canEnterFormal, true, 'QUANT-03: S/A 正式位 canEnterFormal 应为 true');
     }
@@ -85,31 +94,39 @@ function makeSynthetic4h(count = 280, seed = 303) {
   assert.deepEqual(afterFuture, base, 'QUANT-03: 注入未来数据绝不能影响历史时刻三级关键位');
 }
 
-// ── 2. 分段恢复（序列化 prevFormal）与冷启动逐根重放 100% 一致 ──
+// ── 2. 持续运行 vs 冷启动 vs 跨 48 根边界多断点分段恢复 vs 不同起点收敛校验 ──
 {
-  const bars = makeSynthetic4h(260, 777);
-  const endIdx = 250;
-  const replayBars = 48;
-  const endCloseTs = bars[endIdx].time + 14400;
+  const bars = makeSynthetic4h(420, 777);
+  const fullHist = buildTiered4hHistory(bars, Infinity, 'ETH');
 
-  const cold = detectTiered4hLevels(bars.slice(0, endIdx + 1), endCloseTs, 'ETH', { replayBars });
+  // 2a) 尾部连续 31 个收盘时点：默认 detectTiered4hLevels 必须与持续运行 fullHist 100% 位级一致（彻底消除滑动 48 根漂移）
+  for (const bar of bars.slice(-31)) {
+    const cts = bar.time + 14400;
+    const coldAtBar = detectTiered4hLevels(bars, cts, 'ETH');
+    assert.deepEqual(coldAtBar, fullHist.byCloseTs.get(cts), `QUANT-03: 时点 ${cts} 默认 detectTiered4hLevels 必须与持续运行完全一致`);
+  }
 
-  const startEnd = (endIdx + 1) - replayBars;
-  const midEnd = startEnd + 22;
-  let state = { formalLevels: [] };
-  for (let end = startEnd; end <= midEnd; end += 1) {
-    const raw = extractRaw4hLevelCandidates(bars.slice(0, end), 'ETH');
-    state = stepTiered4hLevels(state.formalLevels, raw, 'ETH');
+  // 2b) 跨 48 根边界多断点恢复：在距末尾 260 根（bar 160）和 90 根（bar 330）处做 JSON 序列化断点恢复，均必须与冷启动 100% 一致
+  for (const splitLen of [160, 330]) {
+    const midCloseTs = bars[splitLen - 1].time + 14400;
+    const midSnap = fullHist.byCloseTs.get(midCloseTs);
+    let restoredFormal = JSON.parse(JSON.stringify(midSnap.formalLevels));
+    let resumed = null;
+    for (let end = splitLen + 1; end <= bars.length; end += 1) {
+      const ts = bars[end - 1].time + 14400;
+      resumed = detectTiered4hLevels(bars.slice(0, end), ts, 'ETH', { prevFormal: restoredFormal });
+      restoredFormal = resumed.formalLevels;
+    }
+    assert.deepEqual(resumed, fullHist.latest, `QUANT-03: 跨 48 根边界断点（splitLen=${splitLen}）恢复必须与持续运行 100% 一致`);
   }
-  // 模拟落盘/重启后的纯 JSON 反序列化恢复
-  let restoredFormal = JSON.parse(JSON.stringify(state.formalLevels));
-  let resumed = null;
-  for (let end = midEnd + 1; end <= endIdx + 1; end += 1) {
-    const ts = bars[end - 1].time + 14400;
-    resumed = detectTiered4hLevels(bars.slice(0, end), ts, 'ETH', { prevFormal: restoredFormal });
-    restoredFormal = resumed.formalLevels;
-  }
-  assert.deepEqual(resumed, cold, 'QUANT-03: 分段持久化恢复必须与冷启动逐根重放 100% 一致');
+
+  // 2c) 不同历史起点收敛测试：全量 420 根 vs 裁剪为近 350 根（均 > 220 根窗），末尾状态必须稳定收敛一致
+  const shorterHist = buildTiered4hHistory(bars.slice(-350), Infinity, 'ETH');
+  assert.deepEqual(
+    shorterHist.latest.formalLevels.map((l) => [l.code, l.tier, l.role, l.price]),
+    fullHist.latest.formalLevels.map((l) => [l.code, l.tier, l.role, l.price]),
+    'QUANT-03: 超过 220 根观察窗的不同历史起点应在末尾收敛至一致的正式集合'
+  );
 }
 
 // ── 3. 未收盘 4H K 线剧烈波动免疫 ──
@@ -388,4 +405,161 @@ function makeSynthetic4h(count = 280, seed = 303) {
   }
 }
 
-console.log('✓ QUANT-03: 三级 4H 关键位因果隔离、分段等价、未收盘免疫、B级硬拦截、角色死区、远近配额与v10隔离自检通过');
+// ── 8. 双时间戳生命周期语义：候选确认 vs 正式首次入选（新入选 / 保留 / 升级 / 失效后重入 / B 级）──
+{
+  const mkRawCand = (price, tc, score, candTs) => ({
+    price,
+    bandLow: price * 0.998,
+    bandHigh: price * 1.002,
+    bandWidthPct: 0.4,
+    centerToBandLowPct: -0.2,
+    centerToBandHighPct: 0.2,
+    role: 'RES',
+    tieredRole: 'RES',
+    kind: '箱体上沿',
+    tieredKind: '箱体上沿',
+    flipStatus: 'none',
+    source: 'multi_cluster',
+    firstCandidateTime: candTs,
+    firstVisibleTime: candTs,
+    touchCount: tc,
+    highCount: tc,
+    lowCount: 0,
+    hasMatureTouch: true,
+    bodyCross: 0,
+    isRangeExtreme: false,
+    isSinglePivot: false,
+    distSpot: Math.abs(price - 50000) / 50000,
+    touches: [{ time: candTs - 14400, price, kind: 'H', confirmTime: candTs }],
+    score,
+  });
+
+  const T0 = 1765000000;
+  const T1 = T0 + 14400; // 1 根后：延迟首次入选正式
+  const T2 = T1 + 14400; // 保留延续
+  const T3 = T2 + 14400; // 同区升级
+  const T4 = T3 + 14400; // 失效移除
+  const T5 = T4 + 14400; // 失效后重入
+
+  // 8a) 候选早在 T0 确认，直到 T1 才入选正式 -> firstCandidateTime=T0 < firstFormalTime=T1 === firstVisibleTime
+  const s1 = stepTiered4hLevels([], {
+    spot: 50000, asOfCloseTs: T1, clusterTol: 0.008, minSpacing: 0.022,
+    scored: [mkRawCand(52000, 2, 8.0, T0)], singleExtras: [], weakExtras: [],
+  }, 'BTC');
+  const lv1 = s1.formalLevels[0];
+  assert.equal(lv1.firstCandidateTime, T0, 'QUANT-03: 候选确认时间应为 T0');
+  assert.equal(lv1.firstFormalTime, T1, 'QUANT-03: 正式首次入选时间应为实际入选收盘 T1，不得回填为 T0');
+  assert.equal(lv1.firstVisibleTime, T1, 'QUANT-03: 正式线 firstVisibleTime 必须等于 firstFormalTime');
+
+  // 8b) T2 保留延续 -> 沿用原 firstFormalTime=T1 与 firstCandidateTime=T0
+  const s2 = stepTiered4hLevels(s1.formalLevels, {
+    spot: 50000, asOfCloseTs: T2, clusterTol: 0.008, minSpacing: 0.022,
+    scored: [mkRawCand(52010, 2, 8.1, T0)], singleExtras: [], weakExtras: [],
+  }, 'BTC');
+  const lv2 = s2.formalLevels[0];
+  assert.equal(lv2.stability.status, 'retained');
+  assert.equal(lv2.firstFormalTime, T1, 'QUANT-03: 保留延续应冻结原 firstFormalTime');
+  assert.equal(lv2.firstCandidateTime, T0, 'QUANT-03: 保留延续应冻结原 firstCandidateTime');
+
+  // 8c) T3 同区升级（52500 在 < retainSpacing 内出现 4 触高分聚类）-> 升级位 firstFormalTime=T3，原位落 B 级且 firstFormalTime=null
+  const s3 = stepTiered4hLevels(s2.formalLevels, {
+    spot: 50000, asOfCloseTs: T3, clusterTol: 0.008, minSpacing: 0.022,
+    scored: [mkRawCand(52010, 2, 8.1, T0), mkRawCand(52500, 4, 15.0, T2)],
+    singleExtras: [], weakExtras: [],
+  }, 'BTC');
+  const lv3 = s3.formalLevels.find((l) => Math.abs(l.price - 52500) < 1);
+  assert.ok(lv3, 'QUANT-03: T3 应原地升级至 52500');
+  assert.equal(lv3.stability.status, 'upgraded');
+  assert.equal(lv3.firstFormalTime, T3, 'QUANT-03: 同区升级位应以升级收盘时刻 T3 记为 firstFormalTime');
+  assert.equal(lv3.stability.replacedFirstFormalTime, T1, 'QUANT-03: 同区升级应留存被替代位的原 firstFormalTime');
+  const displacedB = s3.bLevels.find((b) => Math.abs(b.price - 52010) < 1);
+  assert.ok(displacedB, 'QUANT-03: 被升级替换的原位应落入 B 级观察');
+  assert.equal(displacedB.firstFormalTime, null, 'QUANT-03: 落入 B 级后 firstFormalTime 必须为 null');
+
+  // 8d) T4 失效移除 -> T5 失效后重入：firstFormalTime 必须重置为 T5（绝不伪装在 T4 持续存在）
+  const s4 = stepTiered4hLevels(s3.formalLevels, {
+    spot: 50000, asOfCloseTs: T4, clusterTol: 0.008, minSpacing: 0.022,
+    scored: [], singleExtras: [], weakExtras: [],
+  }, 'BTC');
+  assert.equal(s4.formalLevels.length, 0, 'QUANT-03: T4 失效后正式位应清空');
+  const s5 = stepTiered4hLevels(s4.formalLevels, {
+    spot: 50000, asOfCloseTs: T5, clusterTol: 0.008, minSpacing: 0.022,
+    scored: [mkRawCand(52500, 4, 15.0, T2)], singleExtras: [], weakExtras: [],
+  }, 'BTC');
+  const lv5 = s5.formalLevels[0];
+  assert.equal(lv5.stability.status, 'new');
+  assert.equal(lv5.firstFormalTime, T5, 'QUANT-03: 失效后重入必须将 firstFormalTime 重置为重入时刻 T5');
+  assert.equal(lv5.firstCandidateTime, T2, 'QUANT-03: 失效后重入仍准确保留候选确认时间 T2');
+}
+
+// ── 9. 两套图表视图彻底分离（v10 默认 vs 三级 S/A 对照 + 独立 B 级开关，覆盖集合不同时的实时与历史快照）──
+{
+  const mockAnalysis4h = {
+    majorLevels4h: [
+      { price: 58010, bandLow: 57900, bandHigh: 58100, role: 'FLIP', kind: '支阻互换', touchCount: 2, firstCandidateTime: 1764000000 },
+      { price: 50765.7, bandLow: 50440, bandHigh: 51126.6, role: 'RES', kind: '箱体上沿', touchCount: 4 },
+      { price: 47475.3, bandLow: 47300, bandHigh: 47600, role: 'FLIP', kind: '支阻互换', touchCount: 3 },
+    ],
+    tieredLevels4h: {
+      formalLevels: [
+        { code: '压1', tier: 'S', price: 50765.7, bandLow: 50440, bandHigh: 51126.6, role: 'RES', kind: '箱体上沿', flipStatus: 'none', firstCandidateTime: 1765324800, firstFormalTime: 1765353600, observationOnly: false, canEnterFormal: true },
+        { code: '压2', tier: 'A', price: 48697.17, bandLow: 48600, bandHigh: 48790, role: 'RES', kind: '箱体上沿', flipStatus: 'none', firstCandidateTime: 1765713600, firstFormalTime: 1765742400, observationOnly: false, canEnterFormal: true },
+        { code: '换1', tier: 'S', price: 47475.3, bandLow: 47300, bandHigh: 47600, role: 'FLIP', kind: '支阻互换', flipStatus: 'confirmed_flip', firstCandidateTime: 1766275200, firstFormalTime: 1766304000, observationOnly: false, canEnterFormal: true },
+      ],
+      bLevels: [
+        { code: 'B1', tier: 'B', price: 48211.5, bandLow: 48171, bandHigh: 48252, role: 'FLIP', kind: '支阻互换', flipStatus: 'confirmed_flip', dropReason: 'spacing', firstCandidateTime: 1766649600, firstFormalTime: null, observationOnly: true, canEnterFormal: false },
+      ],
+    },
+  };
+  const mockWatch = {
+    id: 'W4H_1798185600_BEAR',
+    startTime: 1798185600,
+    asOfLevels: [
+      { code: '压1', price: 50968.4, bandLow: 50800, bandHigh: 51126.6, role: 'RES', kind: '箱体上沿' },
+      { code: '撑1', price: 42520, bandLow: 42520, bandHigh: 42520, role: 'SUP', kind: '大前低' },
+    ],
+    asOfTieredLevels: [
+      { code: '压1', tier: 'S', price: 50968.4, bandLow: 50800, bandHigh: 51126.6, role: 'RES', kind: '箱体上沿', firstCandidateTime: 1797000000, firstFormalTime: 1797100000, observationOnly: false, canEnterFormal: true },
+      { code: '换1', tier: 'A', price: 49822.95, bandLow: 49700, bandHigh: 49900, role: 'FLIP', kind: '支阻互换', firstCandidateTime: 1797200000, firstFormalTime: 1797300000, observationOnly: false, canEnterFormal: true },
+    ],
+    asOfBLevels: [
+      { code: 'B1', tier: 'B', price: 48697.17, bandLow: 48600, bandHigh: 48790, role: 'RES', kind: '箱体上沿', dropReason: 'spacing', firstCandidateTime: 1797400000, firstFormalTime: null, observationOnly: true, canEnterFormal: false },
+    ],
+  };
+
+  // 9a) 默认 v10 视图：绝不混入三级正式线 48697.17、绝不给 v10 线贴三级 tier/firstFormalTime、即使误传 showBLevels=true 也不混入 B 级
+  const v10Live = resolveDisplayKeyLevels({ mode: 'v10', isWatchReplay: false, analysis4h: mockAnalysis4h, showBLevels: true });
+  assert.deepEqual(v10Live.formalLevels.map((l) => [l.code, l.price]), [['换1', 58010], ['压1', 50765.7], ['换2', 47475.3]]);
+  assert.equal(v10Live.bLevels.length, 0, 'QUANT-03: v10 视图下 B 级列表必须为空');
+  for (const lv of v10Live.formalLevels) {
+    assert.equal(lv.tier, undefined, 'QUANT-03: v10 正式线不得被赋予三级 tier');
+    assert.equal(lv.firstFormalTime, undefined, 'QUANT-03: v10 正式线不得混入三级 firstFormalTime');
+  }
+
+  // 9b) 三级视图（关 B）：直接使用 formalLevels（含 48697.17，不含 v10 远端 58010），编号/中心/形成区间完整一致
+  const tieredNoB = resolveDisplayKeyLevels({ mode: 'tiered', isWatchReplay: false, analysis4h: mockAnalysis4h, showBLevels: false });
+  assert.deepEqual(tieredNoB.formalLevels.map((l) => [l.code, l.tier, l.price]), [['压1', 'S', 50765.7], ['压2', 'A', 48697.17], ['换1', 'S', 47475.3]]);
+  assert.equal(tieredNoB.formalLevels[1].bandLow, 48600);
+  assert.equal(tieredNoB.formalLevels[1].bandHigh, 48790);
+  assert.equal(tieredNoB.bLevels.length, 0, 'QUANT-03: B 级开关关闭时 bLevels 必须为空');
+
+  // 9c) 三级视图（开 B）：独立叠加 B1，正式集合不变
+  const tieredWithB = resolveDisplayKeyLevels({ mode: 'tiered', isWatchReplay: false, analysis4h: mockAnalysis4h, showBLevels: true });
+  assert.equal(tieredWithB.formalLevels.length, 3);
+  assert.equal(tieredWithB.bLevels.length, 1);
+  assert.equal(tieredWithB.bLevels[0].code, 'B1');
+  assert.equal(tieredWithB.bLevels[0].firstFormalTime, null);
+  assert.equal(tieredWithB.bLevels[0].canEnterFormal, false);
+
+  // 9d) 历史复盘快照：v10 用 asOfLevels，三级用 asOfTieredLevels + 独立 asOfBLevels，切回实时后恢复 live 集合
+  const v10Hist = resolveDisplayKeyLevels({ mode: 'v10', isWatchReplay: true, selectedWatch: mockWatch, analysis4h: mockAnalysis4h, showBLevels: true });
+  assert.deepEqual(v10Hist.formalLevels.map((l) => [l.code, l.price]), [['压1', 50968.4], ['撑1', 42520]]);
+  assert.equal(v10Hist.bLevels.length, 0);
+
+  const tieredHist = resolveDisplayKeyLevels({ mode: 'tiered', isWatchReplay: true, selectedWatch: mockWatch, analysis4h: mockAnalysis4h, showBLevels: true });
+  assert.deepEqual(tieredHist.formalLevels.map((l) => [l.code, l.tier, l.price]), [['压1', 'S', 50968.4], ['换1', 'A', 49822.95]]);
+  assert.deepEqual(tieredHist.bLevels.map((l) => [l.code, l.price]), [['B1', 48697.17]]);
+}
+
+console.log('✓ QUANT-03: 固定起点持续/冷启动/跨48根分段等价、双时间戳语义、B级硬拦截、角色死区、远近配额与双视图分离自检通过');
+

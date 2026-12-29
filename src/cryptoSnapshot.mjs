@@ -328,4 +328,112 @@ export function formatKeyLevelExtDist(extDistPct) {
   return extDistPct < 0 ? `刺破${numStr}%` : `距${numStr}%`;
 }
 
+/**
+ * 严格分离 v10 生产视图与三级（S/A/B）隔离对照视图的 4H 关键位解析器：
+ * - mode === 'v10'（默认）：
+ *   * 正式线严格仅来自 v10（majorLevels4h / 历史复盘 selectedWatch.asOfLevels），绝不混拼三级标签/属性；
+ *   * B 级观察位在 v10 视图下始终为空，避免两套集合混读。
+ * - mode === 'tiered'（隔离对照）：
+ *   * 正式线严格来自三级集合（tieredLevels4h.formalLevels / 历史复盘 selectedWatch.asOfTieredLevels）；
+ *   * B 级观察位独立受 showBLevels 控制，仅来自 tieredLevels4h.bLevels / 历史复盘 selectedWatch.asOfBLevels，强制 observationOnly=true, canEnterFormal=false。
+ */
+export function resolveDisplayKeyLevels({
+  mode = 'v10',
+  isWatchReplay = false,
+  selectedWatch = null,
+  analysis4h = null,
+  showBLevels = false,
+} = {}) {
+  const viewMode = mode === 'tiered' ? 'tiered' : 'v10';
+  const scope = isWatchReplay && selectedWatch?.id ? selectedWatch.id : 'live';
+  const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
+  const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
+
+  if (viewMode === 'v10') {
+    const rawList = isWatchReplay && Array.isArray(selectedWatch?.asOfLevels)
+      ? selectedWatch.asOfLevels
+      : (analysis4h?.majorLevels4h || []);
+    const formalLevels = rawList
+      .filter((lv) => Number.isFinite(lv?.price))
+      .map((lv) => {
+        const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
+        roleCounter[role] += 1;
+        const code = lv.code || `${rolePrefix[role]}${roleCounter[role]}`;
+        // 剥离任何可能残留在原始候选上的三级专属字段，确保默认 v10 视图保持纯正 v10 语义
+        const {
+          tier: _t,
+          firstFormalTime: _fft,
+          firstCandidateTime: _fct,
+          firstVisibleTime: _fvt,
+          flipStatus: _fs,
+          observationOnly: _oo,
+          canEnterFormal: _cef,
+          ...pureV10
+        } = lv;
+        return {
+          ...pureV10,
+          role,
+          code,
+          viewMode: 'v10',
+          observationOnly: false,
+          canEnterFormal: true,
+          key: `v10:${scope}:${code}:${lv.price}`,
+        };
+      });
+    return { viewMode: 'v10', formalLevels, bLevels: [], allDisplayLevels: formalLevels };
+  }
+
+  const rawFormal = isWatchReplay
+    ? (Array.isArray(selectedWatch?.asOfTieredLevels) ? selectedWatch.asOfTieredLevels : [])
+    : (analysis4h?.tieredLevels4h?.formalLevels || []);
+  const formalLevels = rawFormal
+    .filter((lv) => Number.isFinite(lv?.price) && !lv.observationOnly && lv.tier !== 'B')
+    .map((lv) => {
+      const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
+      roleCounter[role] += 1;
+      const code = lv.code || `${rolePrefix[role]}${roleCounter[role]}`;
+      return {
+        ...lv,
+        role,
+        code,
+        tier: lv.tier === 'S' ? 'S' : 'A',
+        viewMode: 'tiered',
+        observationOnly: false,
+        canEnterFormal: true,
+        key: `tiered:${scope}:${code}:${lv.price}`,
+      };
+    });
+
+  const rawB = showBLevels
+    ? (isWatchReplay
+      ? (Array.isArray(selectedWatch?.asOfBLevels) ? selectedWatch.asOfBLevels : [])
+      : (analysis4h?.tieredLevels4h?.bLevels || []))
+    : [];
+  const bLevels = rawB
+    .filter((lv) => Number.isFinite(lv?.price))
+    .map((lv, idx) => {
+      const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
+      const code = lv.code || `B${idx + 1}`;
+      return {
+        ...lv,
+        role,
+        code,
+        tier: 'B',
+        firstFormalTime: null,
+        viewMode: 'tiered',
+        observationOnly: true,
+        canEnterFormal: false,
+        key: `tiered:${scope}:B:${code}:${lv.price}`,
+      };
+    });
+
+  return {
+    viewMode: 'tiered',
+    formalLevels,
+    bLevels,
+    allDisplayLevels: [...formalLevels, ...bLevels],
+  };
+}
+
+
 
