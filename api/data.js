@@ -3203,13 +3203,22 @@ async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
 
   const ck = `${sym}:${iv}:${limit}`;
   const hit = cache.get(ck);
-  if (!force && hit && Date.now() - hit.ts < (ttlMap[iv] || 30000)) {
+  const started = Date.now();
+  const barMs = msPerBar[iv];
+  const epoch = Math.floor(started / barMs);
+  const flightKey = ck + ':' + epoch;
+  if (!force && hit && started - hit.ts < ttlMap[iv] &&
+      Math.floor(hit.val.sampleMs / barMs) === epoch) {
     return { ...hit.val, cached: true };
   }
-  if (!force && inflight.has(ck)) {
-    return inflight.get(ck);
-  }
+  if (!force && inflight.has(flightKey)) return inflight.get(flightKey);
 
+  // 用请求发起时刻保守封顶。未确认的柱不可因网络延迟而变成终值。
+  const remember = (val, sampleMs = started) => {
+    const value = { ...val, sampleMs };
+    if (started >= (cache.get(ck)?.ts || 0)) cache.set(ck, { ts: started, val: value });
+    return { ...value, cached: false };
+  };
   const run = (async () => {
     const errs = [];
     // 1. OKX Perpetual Swap (BTC/ETH/SOL/HYPE/BNB/XAU/XAG 全覆盖；>300根并发翻页补齐，最高 900 根确保 EMA200 长历史贯通)
@@ -3224,29 +3233,40 @@ async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
         if (r.ok) {
           const j = await r.json();
           if (j?.code === '0' && Array.isArray(j.data) && j.data.length >= 20) {
-            let rawRows = j.data;
-            if (limit > 300 && j.data.length >= 280) {
-              const oldestMs = Number(j.data[j.data.length - 1]?.[0]);
-              const barMs = msPerBar[iv] || 3600000;
-              if (Number.isFinite(oldestMs) && oldestMs > 0) {
-                const extraPages = Math.min(2, Math.ceil((limit - 300) / 300));
-                const pageTasks = [];
-                for (let p = 0; p < extraPages; p += 1) {
-                  // 留 5 根重叠容错，parseOkx 按时间戳自动去重，确保页间无缝衔接
-                  const afterCursor = p === 0 ? oldestMs : (oldestMs - p * 295 * barMs);
-                  const pageLimit = Math.min(300, Math.max(60, limit - 300 - p * 295 + 15));
-                  pageTasks.push(fetchOkxHistoryPage(instId, okxBarMap[iv], afterCursor, pageLimit));
-                }
-                const extraResults = await Promise.all(pageTasks);
-                for (const rows of extraResults) {
-                  if (rows.length) rawRows = rawRows.concat(rows);
-                }
+            const source = suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})`;
+            const sampleMs = j.data.reduce((ms, row) => String(row[8]) === '0'
+              ? Math.min(ms, Number(row[0]) + barMs - 1) : ms, started);
+            if (!Number.isFinite(sampleMs)) throw new Error('K 线时间异常');
+            let candles = parseOkx(j.data);
+            const step = barMs / 1000;
+            const oldest = candles[0]?.time;
+            const contiguous = (rows) => rows.every((b, k) => !k || b.time === rows[k-1].time + step);
+            if (!oldest || !contiguous(candles)) throw new Error('首页 K 线不连续');
+            // 仅复用同一市场已确认且与新首页无缝衔接的历史。
+            if (!force && hit?.val.source === source && !hit.val.incomplete) {
+              const prefix = hit.val.candles.filter(b => b.time < oldest && (b.time + step) * 1000 <= hit.val.sampleMs);
+              if (prefix.at(-1)?.time === oldest - step && prefix.length + candles.length >= limit) {
+                candles = prefix.concat(candles).slice(-limit);
               }
             }
-            const candles = parseOkx(rawRows).slice(-limit);
-            const val = { interval: iv, candles, source: suffix.includes('SWAP') ? `OKX Swap (${instId})` : `OKX Spot (${instId})` };
-            cache.set(ck, { ts: Date.now(), val });
-            return { ...val, cached: false };
+            let incomplete = false;
+            if (candles.length < limit && j.data.length >= 280) {
+              const tasks = [];
+              for (let offset = 0; offset < limit - candles.length; offset += 300) {
+                tasks.push(fetchOkxHistoryPage(instId, okxBarMap[iv], oldest * 1000 - offset * barMs,
+                  Math.min(300, Math.max(60, limit - candles.length - offset))));
+              }
+              for (const rows of await Promise.all(tasks)) {
+                const older = parseOkx(rows).filter(b => b.time < candles[0].time);
+                if (!older.length || older.at(-1).time + step !== candles[0].time || !contiguous(older)) {
+                  incomplete = true;
+                  break;
+                }
+                candles = older.concat(candles);
+              }
+              if (candles.length < limit) incomplete = true;
+            }
+            return remember({ interval: iv, candles: candles.slice(-limit), source, incomplete }, sampleMs);
           }
           // 仅当合约不存在或条数不足时才继续尝试现货 -USDT；若限频/报错直接切备用源
           if (j?.code && j.code !== '0' && j.code !== '51001') {
@@ -3289,8 +3309,7 @@ async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
             .sort((a, b) => a.time - b.time)
             .slice(-limit);
           const val = { interval: iv, candles, source: `Hyperliquid (${sym})` };
-          cache.set(ck, { ts: Date.now(), val });
-          return { ...val, cached: false };
+          return remember(val);
         }
       }
     } catch (e) { errs.push(`HL: ${e.message}`); }
@@ -3315,8 +3334,7 @@ async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
             .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
             .sort((a, b) => a.time - b.time);
           const val = { interval: iv, candles, source: `Binance (${sym}USDT)` };
-          cache.set(ck, { ts: Date.now(), val });
-          return { ...val, cached: false };
+          return remember(val);
         }
       }
     } catch (e) { errs.push(`Binance: ${e.message}`); }
@@ -3325,13 +3343,9 @@ async function fetchCryptoKlineInterval(sym, iv, limit, force = false) {
     throw new Error(`未获取到 ${sym} ${iv} K 线（${errs.slice(0, 2).join('; ')}）`);
   })();
 
-  if (!force) {
-    inflight.set(ck, run);
-    run.finally(() => {
-      if (inflight.get(ck) === run) inflight.delete(ck);
-    });
-  }
-  return run;
+  if (!force) inflight.set(flightKey, run);
+  try { return await run; }
+  finally { if (inflight.get(flightKey) === run) inflight.delete(flightKey); }
 }
 
 // ══════════════════════════════════════════════════
@@ -3645,6 +3659,7 @@ async function detectAndNotifyTradeEvents(sym, prevTrades, nextTrades, nowSec) {
   const events = [];
 
   for (const t of nextTrades || []) {
+    if (t.isCounterProbe) continue; // 观察轨保留模拟记录，不发送交易提醒
     const tKey = t.dedupKey || `${sym}:${t.bar4hTime}:${t.side}`;
     const prev = prevByKey.get(tKey);
     const sideCn = t.side === 'SHORT' ? '做空' : '做多';
@@ -3783,7 +3798,12 @@ async function runCryptoTradeSync(sym, saved) {
     const iv = ivs[i];
     // 存档只认 OKX 永续：换交易所价格有偏差，可能误判止损
     if (!String(r.source).startsWith('OKX Swap') || r.stale) throw new Error(`${iv} 行情不是最新 OKX 永续数据，本次不更新`);
-    const bars = r.candles.filter((b) => b.time + sec[iv] <= nowSec);
+    const boundary = Math.floor(nowSec / sec[iv]) * sec[iv];
+    if (r.incomplete || !Number.isFinite(r.sampleMs) || r.sampleMs < boundary * 1000) {
+      throw new Error(`${iv} 收盘尚未确认或历史缺页，等待重试`);
+    }
+    const bars = r.candles.filter((b) => b.time + sec[iv] <= boundary);
+    if (bars.at(-1)?.time !== boundary - sec[iv]) throw new Error(`${iv} 缺少最近收盘柱`);
     for (let k = 1; k < bars.length; k += 1) {
       if (bars[k].time - bars[k - 1].time !== sec[iv]) throw new Error(`${iv} 行情有缺口，本次不更新`);
     }
@@ -4754,7 +4774,7 @@ module.exports = async function handler(req, res) {
       const bySymbol = {};
       const openTrades = [];
       for (const rec of records) {
-        const list = Array.isArray(rec?.trades) ? rec.trades : [];
+        const list = Array.isArray(rec?.trades) ? rec.trades.filter(t => !t.isCounterProbe) : [];
         const openList = list.filter((t) => !t.closed && (t.status === 'OPEN' || t.status === 'OPEN_T1'));
         const latest = list.length ? list[list.length - 1] : null;
         bySymbol[rec.symbol] = {
@@ -4845,12 +4865,15 @@ module.exports = async function handler(req, res) {
     try {
       const settled = await Promise.allSettled(intervals.map((iv) => fetchSingleInterval(iv)));
       const timeframes = {};
+      const fetchedAtByTf = {};
       const errors = {};
       let primarySource = '';
       settled.forEach((r, idx) => {
         const iv = intervals[idx];
-        if (r.status === 'fulfilled') {
+        if (r.status === 'fulfilled' && Number.isFinite(r.value.sampleMs)) {
           timeframes[iv] = r.value.candles;
+          fetchedAtByTf[iv] = new Date(r.value.sampleMs).toISOString();
+          if (r.value.stale || r.value.incomplete) errors[iv] = r.value.stale ? '使用旧快照' : '历史缺页';
           if (!primarySource) primarySource = r.value.source;
         } else {
           errors[iv] = r.reason?.message || '拉取失败';
@@ -4889,7 +4912,8 @@ module.exports = async function handler(req, res) {
         compact: compact || undefined,
         timeframes: outTimeframes,
         errors: Object.keys(errors).length ? errors : undefined,
-        fetchedAt: new Date().toISOString(),
+        fetchedAtByTf,
+        fetchedAt: new Date(Math.min(...Object.values(fetchedAtByTf).map(s => Date.parse(s)))).toISOString(),
       });
     } catch (e) {
       return res.status(502).json({ error: '虚拟币 K 线拉取失败', detail: e.message });

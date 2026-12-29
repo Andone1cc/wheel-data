@@ -5,7 +5,10 @@ import fs from 'node:fs';
 import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF } from './src/cryptoBacktestArchive.js';
 import { BTC_REVIEW_ARCHIVE_TRADES as REVIEW_ARCHIVE } from './src/cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL as CAUSAL_ARCHIVE, CAUSAL_ARCHIVE_CUTOFF_TS as CAUSAL_CUTOFF } from './src/cryptoCausalArchive.js';
-import { buildSymbolTradeRecords, scanLiveForwardTrades } from './src/cryptoQuant.js';
+import './check-signals.mjs';
+import './check-snapshot.mjs';
+import './audit-v10.mjs';
+import { buildSymbolTradeRecords, scanLiveForwardTrades, inspectClosedSetup } from './src/cryptoQuant.js';
 
 // ── 1. 归档（原单 T01–T25 + 新版优化 23 笔 + 6 标的 10–12 月因果前向归档）──
 for (const t of ARCHIVE) {
@@ -89,6 +92,12 @@ for (let seed = 1; seed <= 4; seed += 1) {
   const scan = (bars) => scanLiveForwardTrades(frames(bars), 'BTC', { afterTs: CUTOFF, nowSec: end }).map(key);
   scan(all).forEach((sig, i) => {
     const closeTs = Number(sig.split('|')[0]) + 900;
+    const view = inspectClosedSetup(frames(all), 'BTC', closeTs);
+    const c = view.candidate;
+    assert.ok(c, '有开单时应能复现同一根收盘候选');
+    assert.deepEqual([c.side, ...[c.entry, c.sl, c.t1, c.t2].map((x) => String(Number(x.toFixed(4))))],
+      sig.split('|').slice(1, 6), '面板与开单扫描器方向和价格一致');
+    console.log(`seed ${seed} · ${c.side} · v10 ${c.sizingTag} · 去重试算 ${view.comparison.grade} (${view.comparison.hits}/3)`);
     const tampered = all.map((b) => (b.time < closeTs ? b : { ...b, open: b.open * 1.2, high: b.high * 1.3, low: b.low * 0.7, close: b.close * 1.2 }));
     assert.equal(scan(tampered)[i], sig, `seed ${seed}: 信号受未来 K 线影响`);
   });

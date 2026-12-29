@@ -647,7 +647,7 @@ export function detect15mPattern(candles, ema21Series, oscSeries) {
   };
 }
 
-export function analyzeSingleTimeframe(candles, tfKey) {
+export function analyzeSingleTimeframe(candles, tfKey, { nowSec = Math.floor(Date.now() / 1000), skipChart = false } = {}) {
   if (!Array.isArray(candles) || candles.length < 30) return null;
   const ema21 = calcEMA(candles, 21);
   const ema55 = calcEMA(candles, 55);
@@ -718,8 +718,10 @@ export function analyzeSingleTimeframe(candles, tfKey) {
 
   const pattern15m = tfKey === '15m' ? detect15mPattern(candles, ema21, osc) : null;
   const pattern1h = tfKey === '1h' ? detect15mPattern(candles, ema21, osc) : null;
-  const majorLevels4h = tfKey === '4h' ? detectMajor4hLevels(candles) : null;
-  const watchSignals4h = tfKey === '4h' ? detect4hWatchSignals(candles, osc, ema200, majorLevels4h) : null;
+  // 盘中行情留给实时曲线。水平线和观察事件仅使用已收盘 4H，回放扫描无需生成绘图数据。
+  const chart4 = tfKey === '4h' && !skipChart;
+  const majorLevels4h = chart4 ? detectMajor4hLevels(candles, nowSec) : null;
+  const watchSignals4h = chart4 ? detect4hWatchSignals(candles, osc, ema200, null, nowSec) : null;
 
   return {
     tfKey,
@@ -1030,32 +1032,15 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
  * 1) 关键位 + 4H 超买/超卖共振（hasLevel: true）：4H 超买/超卖波段同时触及已有 4H 支撑/阻力/前高/前低/支阻互换或 4H EMA200；
  * 2) 纯 4H 超买/超卖（hasLevel: false）：4H 已进入超买/超卖区，但尚未遇到前高/前低/关键位（附带最近关键位距离供参考）。
  */
-export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [], majorLevels4h = []) {
+export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [], _currentLevels = null, nowSec = Math.floor(Date.now() / 1000)) {
   if (!Array.isArray(candles4h) || candles4h.length < 20 || !Array.isArray(osc4h) || !osc4h.length) return [];
-  const candleByTime = new Map(candles4h.map((c) => [c.time, c]));
+  const closed = candles4h.filter((bar) => bar.time + 14400 <= nowSec);
+  const candleByTime = new Map(closed.map((c) => [c.time, c]));
   const ema200ByTime = new Map((ema200_4h || []).map((x) => [x.time, x.value]));
 
-  // 与主图和概览副图完全一致的关键位编号（按价格从高到低：压1/换1/撑1）
-  const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
-  const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
-  const codedLevels = (Array.isArray(majorLevels4h) ? majorLevels4h : [])
-    .filter((lv) => Number.isFinite(lv?.price))
-    .map((lv) => {
-      const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
-      roleCounter[role] += 1;
-      const touches = Array.isArray(lv.touches)
-        ? lv.touches.filter((pt) => Number.isFinite(pt?.time)).sort((a, b) => a.time - b.time)
-        : [];
-      return {
-        ...lv,
-        role,
-        code: `${rolePrefix[role]}${roleCounter[role]}`,
-        originTime: touches.length ? touches[0].time : -Infinity,
-      };
-    });
-
-  // 扫描近 220 根 4H（约 36 天，与 detectMajor4hLevels 回看窗一致）内的全部超买/超卖波段
-  const recentOsc = osc4h.slice(-220);
+  // 从完整序列分组后截取展示窗口，防止左边界切断波段、重置起点。
+  const recentOsc = osc4h.filter((pt) => candleByTime.has(pt.time));
+  const windowStart = recentOsc.at(-220)?.time ?? -Infinity;
   const clusters = [];
   let i = 0;
   while (i < recentOsc.length) {
@@ -1070,6 +1055,7 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     let gap = 0;
     while (j < recentOsc.length) {
       const cur = recentOsc[j];
+      if (cur.time !== recentOsc[j - 1].time + 14400) break;
       const same = isOS ? Boolean(cur.oversold) : Boolean(cur.overbought);
       const opposite = isOS ? Boolean(cur.overbought) : Boolean(cur.oversold);
       if (opposite) break;
@@ -1082,7 +1068,11 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
       }
       j += 1;
     }
-    clusters.push({ isOS, items });
+    // 两根中性线或反向极值才结束一轮。缺口无法证明结束。
+    const terminal = recentOsc[j];
+    const confirmedAt = terminal && terminal.time === recentOsc[j - 1].time + 14400
+      ? terminal.time + 14400 : null;
+    if (items.at(-1).time >= windowStart) clusters.push({ isOS, items, confirmedAt });
     i = j;
   }
 
@@ -1094,36 +1084,30 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     const endTime = items[items.length - 1].time;
 
     let peakBar = null;
-    let peakOsc = isOS ? Infinity : -Infinity;
-    let peakRsi = isOS ? Infinity : -Infinity;
     let extPrice = isOS ? Infinity : -Infinity;
     for (const pt of items) {
       const bar = candleByTime.get(pt.time);
       if (!bar) continue;
       if (isOS) {
-        if (pt.value < peakOsc) peakOsc = pt.value;
-        if ((pt.rsi ?? 50) < peakRsi) peakRsi = pt.rsi ?? 50;
         if (bar.low < extPrice || (bar.low === extPrice && !peakBar)) {
           extPrice = bar.low;
           peakBar = bar;
         }
       } else {
-        if (pt.value > peakOsc) peakOsc = pt.value;
-        if ((pt.rsi ?? 50) > peakRsi) peakRsi = pt.rsi ?? 50;
         if (bar.high > extPrice || (bar.high === extPrice && !peakBar)) {
           extPrice = bar.high;
           peakBar = bar;
         }
       }
     }
-    if (!peakBar || !Number.isFinite(extPrice)) continue;
-
-    // 仅匹配在该 4H 波段之前已经存在的老关键位（originTime < startTime）及当下 4H EMA200，避免把新创第一脚误判成「遇到前高/前低」
-    const candidates = [];
-    for (const lv of codedLevels) {
-      if (lv.originTime >= startTime) continue;
-      candidates.push(lv);
-    }
+    if (!peakBar || peakBar.time < windowStart || !Number.isFinite(extPrice)) continue;
+    const peak = items.find((pt) => pt.time === peakBar.time);
+    // 冻结在这一轮开始前能看到的水平位。今天的聚类中心、角色和排名不能回填过去。
+    const counts = { RES: 0, SUP: 0, FLIP: 0 };
+    const prefix = { RES: '压', SUP: '撑', FLIP: '换' };
+    const candidates = detectMajor4hLevels(closed, startTime).map((lv) => ({
+      ...lv, code: prefix[lv.role] + (++counts[lv.role]),
+    }));
     const e200 = ema200ByTime.get(peakBar.time);
     if (Number.isFinite(e200) && e200 > 0) {
       candidates.push({
@@ -1140,14 +1124,13 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     let nearestLevel = null;
     for (const lv of candidates) {
       const shortfall = isOS ? (extPrice - lv.price) / lv.price : (lv.price - extPrice) / lv.price;
-      const pierce = Math.max(0, -shortfall);
+      const zone = levelZone(shortfall, isOS ? peakBar.close >= lv.price : peakBar.close <= lv.price);
       const absDist = Math.abs(extPrice - lv.price) / lv.price;
-      const dirOk = isOS
-        ? (lv.role === 'SUP' || lv.role === 'FLIP' || lv.role === 'EMA200' || (lv.lowCount || 0) >= 1 || peakBar.close >= lv.price * 0.992)
-        : (lv.role === 'RES' || lv.role === 'FLIP' || lv.role === 'EMA200' || (lv.highCount || 0) >= 1 || peakBar.close <= lv.price * 1.008);
+      // 方向相反的线须先发生角色转换。刺破后收盘仍在错误一侧不算收回。
+      const dirOk = lv.role === 'FLIP' || lv.role === 'EMA200'
+        || lv.role === (isOS ? 'SUP' : 'RES');
 
-      // 4H 支撑/阻力/互换区观察容差：未触达 ≤ 1.00%，刺破收回 ≤ 1.20%
-      if (dirOk && shortfall <= 0.01 && pierce <= 0.012) {
+      if (dirOk && zone === 'TEST') {
         if (!hitLevel || absDist < hitLevel._absDist) {
           hitLevel = {
             code: lv.code,
@@ -1162,7 +1145,7 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
       }
 
       // 记录尚未到达时最近的顺方向关键位（给纯超买/超卖卡片提供参考距离）
-      if (lv.role !== 'EMA200' && shortfall > 0) {
+      if (dirOk && lv.role !== 'EMA200' && zone === 'WATCH') {
         if (!nearestLevel || shortfall < nearestLevel._shortfall) {
           nearestLevel = {
             code: lv.code,
@@ -1182,23 +1165,24 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     const hasLevel = Boolean(hitLevel);
     const badge = hasLevel
       ? (isOS ? `★${hitLevel.code}+超卖` : `★${hitLevel.code}+超买`)
-      : (isOS ? '超卖' : '超买');
+      : nearestLevel ? (isOS ? '近撑·超卖' : '近压·超买') : (isOS ? '超卖' : '超买');
 
     results.push({
-      id: `W4H_${peakBar.time}_${side}`,
+      id: `W4H_${startTime}_${side}`,
+      confirmedAt: cl.confirmedAt,
       time: peakBar.time,
       startTime,
       endTime,
       side,
       price: extPrice,
       close: peakBar.close,
-      osc: Number(peakOsc.toFixed(1)),
-      rsi: Math.round(peakRsi),
+      osc: Number(peak.value.toFixed(1)),
+      rsi: Math.round(peak.rsi ?? 50),
       barCount: items.length,
       hasLevel,
       hitLevel,
       nearestLevel,
-      badge,
+      badge: cl.confirmedAt ? badge : `形成中·${badge}`,
     });
   }
 
@@ -1353,8 +1337,8 @@ export function computePositionSizing(accountEquity, riskPctOfAccount, entry, st
 /**
  * 多周期联动分析（「4H + 1H + 15m 叠 Buff + v2.0 AI 交易决策与风控控制」主引擎）
  */
-export function analyzeMultiTimeframe(timeframes = {}, symbol = '') {
-  const tf4h = analyzeSingleTimeframe(timeframes['4h'], '4h');
+export function analyzeMultiTimeframe(timeframes = {}, symbol = '', options = {}) {
+  const tf4h = analyzeSingleTimeframe(timeframes['4h'], '4h', options);
   const tf1h = analyzeSingleTimeframe(timeframes['1h'], '1h');
   const tf15m = analyzeSingleTimeframe(timeframes['15m'], '15m');
   const tf5m = analyzeSingleTimeframe(timeframes['5m'], '5m');
@@ -2846,7 +2830,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
       pat, patName: isLong ? 'W底' : 'M顶', pattern15m, minUnlockSep,
       rsi15Strong, rsiDesc, h1Pat: Boolean(h1Pat), lastE1, cAlready, bAlready, neckPrice,
       entry, sl, t1, t2, t1Label: '固定 1.5R 减半保本', t2Label: '固定 2.0R 全平',
-      riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score,
+      riskPct, rr1, rr2, riskAcctPct, sizingTag, clarityHits, score, ob15, structRr2,
     });
   }
 
@@ -2952,7 +2936,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     const s4 = higherTfAsOf(c4, 14400, closeTs, s15);
     if (s4.length < 208 || s1.length < 36) continue;
 
-    const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol);
+    const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol, { skipChart: true });
     const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { allowFormal, allowProbe, lockedLevel });
     if (!cand) continue;
 
@@ -3204,3 +3188,79 @@ export function buildSymbolTradeRecords(timeframes = {}, symbol = 'BTC', persist
 }
 
 
+
+// 独立证据试算。极值无论跨几个周期只算一次，EMA 与影线属于同一组位置确认。
+// 仅供复核。保持 v10 clarityHits、风险、持久化和通知路径不变。
+export function compareBuffEvidence(c) {
+  // v10 只排除补位的 isSinglePivot，箱体极值还可能通过主聚类产生单触点。
+  const excludeProbe = Boolean(c.isCounterProbe && c.matched?.touchCount === 1);
+  const divergence = Boolean(c.rsi15Strong);
+  const extreme = Boolean(c.ob4 || c.ob15);
+  const confluence = Boolean(c.hitEma200Overlap || c.hitEma21Overlap || c.wick4);
+  const hits = [divergence, extreme, confluence].filter(Boolean).length;
+  return {
+    divergence, extreme, confluence, hits, excludeProbe,
+    grade: excludeProbe ? '排除单触点' : c.isTrend ? (hits >= 2 ? 'A' : 'B') : (c.isCounterProbe ? '观察' : '逆势'),
+  };
+}
+
+// 只读观察，不修改 v10 扫描或风险。使用未舍入的有向距离，负数为刺破。
+export function levelZone(gap, reclaimed) {
+  if (!Number.isFinite(gap) || !reclaimed || Math.abs(gap) > 0.0065 + 1e-12) return null;
+  return gap > 0.0035 + 1e-12 ? 'WATCH' : 'TEST';
+}
+
+export function closedLevelZones(bars, pattern, levelsBefore) {
+  const last = bars.at(-1);
+  const zones = [];
+  if (!last) return zones;
+  for (const side of ['SHORT', 'LONG']) {
+    const long = side === 'LONG';
+    const pat = long ? pattern?.doubleBottom : pattern?.doubleTop;
+    const left = long ? pat?.l1 : pat?.h1;
+    const right = long ? pat?.l2 : pat?.h2;
+    const recent = left && right && right.time <= last.time && last.time - right.time <= 6 * 900;
+    const price = recent ? (long ? Math.min : Math.max)(left.price, right.price) : (long ? last.low : last.high);
+    const levels = levelsBefore(recent ? left.time : last.time);
+    for (const lv of levels) {
+      if (!lv.hasMatureTouch || !(lv.price > 0)) continue;
+      if (lv.role !== 'FLIP' && lv.role !== (long ? 'SUP' : 'RES')) continue;
+      const gap = (long ? 1 : -1) * (price - lv.price) / lv.price;
+      const zone = levelZone(gap, long ? last.close >= lv.price : last.close <= lv.price);
+      if (!zone) continue;
+      zones.push({ side, price, level: lv.price, kind: lv.kind, gap, zone,
+        rightGap: recent ? (long ? 1 : -1) * (right.price - lv.price) / lv.price : null });
+    }
+  }
+  return zones.sort((a, b) => Math.abs(a.gap) - Math.abs(b.gap));
+}
+
+// 最近一根收盘时的技术条件，未应用账户已有持仓、冷却、同位锁或存档去重。
+// 复用扫描器的 260 根窗口、历史截面和评估器，不能将此结果写入交易记录。
+export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor(Date.now() / 1000)) {
+  const closeTs = Math.floor(nowSec / BAR_15M) * BAR_15M;
+  const s15 = (frames['15m'] || []).filter((b) => b.time + BAR_15M <= closeTs).slice(-SCAN_WINDOW_15M);
+  const unavailable = (reason) => ({ closeTs, reason, candidate: null, comparison: null });
+  if (s15.length < SCAN_WINDOW_15M) return unavailable('15m 历史不足');
+  const contiguous = (bars, step, end) => bars.every((b, i) =>
+    b.time === end - (bars.length - i) * step &&
+    [b.open, b.high, b.low, b.close].every((v) => Number.isFinite(v) && v > 0)
+  );
+  if (!contiguous(s15, BAR_15M, closeTs)) return unavailable('15m 缺线或尚未更新');
+  const s4 = higherTfAsOf(frames['4h'] || [], 14400, closeTs, s15);
+  const s1 = higherTfAsOf(frames['1h'] || [], 3600, closeTs, s15);
+  if (s4.length < 210 || s1.length < 40) return unavailable('高周期历史不足');
+  if (!contiguous(s4, 14400, Math.ceil(closeTs / 14400) * 14400)
+      || !contiguous(s1, 3600, Math.ceil(closeTs / 3600) * 3600)) {
+    return unavailable('高周期缺线或尚未更新');
+  }
+  const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol, { skipChart: true });
+  const candidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol);
+  const closed1 = s1.filter((b) => b.time + 3600 <= closeTs);
+  return {
+    closeTs, candidate, comparison: candidate ? compareBuffEvidence(candidate) : null,
+    tf4: an.tf['4h'], tf1: analyzeSingleTimeframe(closed1, '1h'), tf15: an.tf['15m'],
+    zones: closedLevelZones(s15, an.tf['15m'].pattern15m, ts => detectMajor4hLevels(s4, ts, symbol)),
+    levels: detectMajor4hLevels(s4, closeTs, symbol),
+  };
+}
