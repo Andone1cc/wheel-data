@@ -2,6 +2,20 @@
 
 最后更新：2026-12-29 · Gemini
 
+## QUANT-03（分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`，待 Codex 验收，关联 Issue #5）
+- **版本与隔离边界**：生产默认仍为 **`v10`**（`levelMode = 'v10'`），未修改 v10 触达/开单/空间/风控/同位锁阈值、未修改冻结归档与策略手册、未写生产 Redis 或触发真实提醒。新三级 4H 关键位引擎（`S / A / B`）作为隔离只读/对照实现，详见 [docs/QUANT-03.md](docs/QUANT-03.md) 与可复跑脚本 [`research/quant03-backtest.mjs`](research/quant03-backtest.mjs)。
+- **核心改动**：
+  - `src/cryptoQuant.js`：实现 `classifyTiered4hLevel` / `stepTiered4hLevels` / `detectTiered4hLevels` / `compareTiered4hLevels`；补充因果 `firstVisibleTime`、`source`（明确区分 `range_extreme_single` 与 `single_pivot` 口径）、`flipStatus`（`confirmed_flip` vs `breakout_pending`）、`bandWidthPct / centerToBandLowPct / centerToBandHighPct`；修复纯高/纯低死区反标 Bug（`HYPE 68.0615`）；限制远端非极值 `>12%` 最多 2 槽；`evaluateV2Candidate` 与 `stepTiered4hLevels` 硬拦截 B 级观察位禁止进入正式单；`detect4hWatchSignals` 附带只读因果 `asOfBLevels`（不改 v10 `asOfLevels` 与徽章）。
+  - `src/CryptoKlinePanel.jsx` / `src/mobileCrypto.css`：在「图层」菜单新增默认关闭的 `B 级观察位（仅对照）` 独立开关（主图细点线 + 下方可选 B 级芯片条，历史复盘态仅用 `asOfBLevels`）；增强 `.crypto-lv-popover` 展示 `S/A/B` 等级、来源、支阻互换确认态、B 级落选原因、因果首次识别时间与形成区间相对中心价偏移。
+- **七标的同源逐根实测（BTC/ETH/SOL/HYPE/BNB/XAU/XAG，OKX 公开已收盘 `2026-10-01 → 12-29 18:45` UTC+8）**：
+  - 4H 结构质量：单根闪动 `256 → 110`（**-57.0%**）、角色反标错误 `62 → 0`（**-100%**）、近现价（`≤3%`）强多触点遗漏 `1,000 → 正式 806 / 正式+B 级 0`（**-100% 盲区**）。5 个指定实盘样例（BTC `48,697.17` 连续保留及 `10:00` 15m 低点收回不强造开单、SOL `60.365`、XAU `3,586.27` 落 B4、HYPE `68.0615` 修正为 RES/breakout_pending、XAG `43.0817` 区间 `-0.44%/+0.32%`）与 3 个 BTC 历史复盘例（`12/16`、`12/24`、`12/25` 50,968.4 仅近压）全部核对通过。
+  - 交易收益对照（严格 `computeTradeStats`）：七标的正式轨 v10 `41单 +113.2U PF 3.18 MaxDD 25.00U` vs tiered `39单 +89.1U PF 2.25 MaxDD 22.50U`（BTC `+27.2→+29.7U`、XAU `+17.5→+29.1U` 改善，但 BNB/XAG/SOL/HYPE 正式净利回撤）；观察轨 v10 `-12.9U PF 0.59` vs tiered `-11.3U PF 0.64`。
+- **测试与验证**：新增离线回归 [`check-quant-03.mjs`](check-quant-03.mjs)（截断/未来注入、分段恢复与冷启动位级等价、未收盘免疫、B 级正反对照硬拦截、角色死区、远近配额、v10 隔离）并接入 `npm run check`；通过 `npm run check && npm run build` 及本地隔离多端（桌面 `1440px`、手机 `375px / 393px`、深浅色、跨周期、B 级开关与历史复盘）实测。
+- **已知不足**：
+  1. 三级引擎直接替代正式开单路径时，在震荡下跌品种（BNB）会因滞回保留引入额外止损，在 XAG 上存在提前触发同位锁错过后续大赢单的现象，因此当前**不应切为生产默认**，仅作隔离对照与 B 级观察图层。
+  2. 2026Q4 样本仅 3 个月且未计手续费/滑点/资金费，后续若计划评估正式切换，需补充更长样本外与震荡期失效惩罚实验。
+- **回滚方案**：未做任何 Redis 迁移、未改冻结归档与策略手册、生产默认仍为 `v10`；未合入前关闭 PR 即可，合入后 `git revert` 本分支提交即可无损回滚。
+
 ## 最新改动（`main`，继 PR #4 `7ac064d` 合入后）
 - **精简图表下方中段展示（`src/CryptoKlinePanel.jsx`）**：按用户截图反馈，移除实时距离栏底部的「淡色形成区间仅供参考…」静态脚注、「稳定对照保留（仅对照）」胶囊及「稳定对照观察（隔离）」紫色条，减少手机与桌面中段占位（点按关键位详情浮层仍保留形成区间仅供参考提示；`cryptoQuant.js` 内 `stableLevels / stableZones` 隔离对照与回测脚本均保持不变）。
 

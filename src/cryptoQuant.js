@@ -721,6 +721,7 @@ export function analyzeSingleTimeframe(candles, tfKey, { nowSec = Math.floor(Dat
   // 盘中行情留给实时曲线。水平线和观察事件仅使用已收盘 4H，回放扫描无需生成绘图数据。
   const chart4 = tfKey === '4h' && !skipChart;
   const majorLevels4h = chart4 ? detectMajor4hLevels(candles, nowSec) : null;
+  const tieredLevels4h = chart4 ? detectTiered4hLevels(candles, nowSec) : null;
   const watchSignals4h = chart4 ? detect4hWatchSignals(candles, osc, ema200, null, nowSec) : null;
 
   return {
@@ -736,6 +737,7 @@ export function analyzeSingleTimeframe(candles, tfKey, { nowSec = Math.floor(Dat
     structurePivots,
     sr,
     majorLevels4h,
+    tieredLevels4h,
     watchSignals4h,
     wicks,
     lastEma21,
@@ -763,11 +765,12 @@ export function analyzeSingleTimeframe(candles, tfKey, { nowSec = Math.floor(Dat
  * 按 ±0.6%~1.0% 聚类（触碰间隔 ≥ 6 根 = 24h），只保留「≥ 2 次触碰」或「现行箱体绝对高低点」，
  * 剔除近期实体反复穿烂的杂波位，整张图最多保留 6 条清晰大级别水平线。
  */
-function extractRaw4hLevelCandidates(closed = [], symbol = '') {
+export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
   if (!Array.isArray(closed) || closed.length < 40) return null;
 
   const win = closed.slice(-220);
   const spot = win[win.length - 1].close;
+  const asOfCloseTs = win[win.length - 1].time + 14400;
   if (!(spot > 0)) return null;
 
   const recent60 = win.slice(-60);
@@ -783,6 +786,11 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
   const boxTop = activeHiBar.high;
   const boxBot = activeLoBar.low;
 
+  const confirmTimeAt = (cIdx) => {
+    const clamped = Math.max(0, Math.min(win.length - 1, cIdx));
+    return win[clamped].time + 14400;
+  };
+
   const pivots = [];
   let dir = 0;
   let extIdx = 0;
@@ -790,11 +798,11 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     const b = win[i];
     if (dir === 0) {
       if (b.high >= win[extIdx].low * (1 + zzPct)) {
-        pivots.push({ kind: 'L', idx: extIdx, time: win[extIdx].time, price: win[extIdx].low });
+        pivots.push({ kind: 'L', idx: extIdx, time: win[extIdx].time, confirmIdx: i, confirmTime: confirmTimeAt(i), price: win[extIdx].low });
         dir = 1;
         extIdx = i;
       } else if (b.low <= win[extIdx].high * (1 - zzPct)) {
-        pivots.push({ kind: 'H', idx: extIdx, time: win[extIdx].time, price: win[extIdx].high });
+        pivots.push({ kind: 'H', idx: extIdx, time: win[extIdx].time, confirmIdx: i, confirmTime: confirmTimeAt(i), price: win[extIdx].high });
         dir = -1;
         extIdx = i;
       } else if (b.high > win[extIdx].high) {
@@ -804,7 +812,7 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
       if (b.high > win[extIdx].high) {
         extIdx = i;
       } else if (b.low <= win[extIdx].high * (1 - zzPct)) {
-        pivots.push({ kind: 'H', idx: extIdx, time: win[extIdx].time, price: win[extIdx].high });
+        pivots.push({ kind: 'H', idx: extIdx, time: win[extIdx].time, confirmIdx: i, confirmTime: confirmTimeAt(i), price: win[extIdx].high });
         dir = -1;
         extIdx = i;
       }
@@ -812,17 +820,20 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
       if (b.low < win[extIdx].low) {
         extIdx = i;
       } else if (b.high >= win[extIdx].low * (1 + zzPct)) {
-        pivots.push({ kind: 'L', idx: extIdx, time: win[extIdx].time, price: win[extIdx].low });
+        pivots.push({ kind: 'L', idx: extIdx, time: win[extIdx].time, confirmIdx: i, confirmTime: confirmTimeAt(i), price: win[extIdx].low });
         dir = 1;
         extIdx = i;
       }
     }
   }
   if (win.length - 1 - extIdx >= 4) {
+    const cIdx = extIdx + 4;
     pivots.push({
       kind: dir === 1 ? 'H' : 'L',
       idx: extIdx,
       time: win[extIdx].time,
+      confirmIdx: cIdx,
+      confirmTime: confirmTimeAt(cIdx),
       price: dir === 1 ? win[extIdx].high : win[extIdx].low,
     });
   }
@@ -831,7 +842,8 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     const idx = win.findIndex((b) => b.time === bar.time);
     const price = kind === 'H' ? bar.high : bar.low;
     if (idx >= 0 && win.length - 1 - idx >= 4 && !pivots.some((p) => Math.abs(p.idx - idx) <= 3)) {
-      pivots.push({ kind, idx, time: bar.time, price });
+      const cIdx = idx + 4;
+      pivots.push({ kind, idx, time: bar.time, confirmIdx: cIdx, confirmTime: confirmTimeAt(cIdx), price });
     }
   };
   ensureExtreme(activeHiBar, 'H');
@@ -864,8 +876,48 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     }
   }
 
+  const resolveTieredRole = (cl, isTopExtreme, isBotExtreme) => {
+    const rawFlip = cl.highCount >= 1 && cl.lowCount >= 1;
+    const highDominantRes = cl.price >= spot && cl.highCount >= Math.max(2, cl.lowCount * 2);
+    const lowDominantSup = cl.price <= spot && cl.lowCount >= Math.max(2, cl.highCount * 2);
+    const topCeilingRes = isTopExtreme && cl.price >= spot * 0.996 && cl.highCount >= cl.lowCount;
+    const botFloorSup = isBotExtreme && cl.price <= spot * 1.004 && cl.lowCount >= cl.highCount;
+
+    // 严格区分「纯前高/前低未确认回踩」与「双侧已回踩确认互换」，修复价格在 (-0.4%, 0) 死区被误标反方向的问题（如 HYPE 68.0615）
+    if (cl.highCount >= 1 && cl.lowCount === 0) {
+      if (cl.price < spot * 0.996) {
+        return { tieredRole: 'FLIP', flipStatus: 'breakout_pending', tieredKind: '突破待确认互换' };
+      }
+      return {
+        tieredRole: 'RES',
+        flipStatus: 'none',
+        tieredKind: isTopExtreme && cl.touches.length < 2 ? '大前高' : '箱体上沿',
+      };
+    }
+    if (cl.lowCount >= 1 && cl.highCount === 0) {
+      if (cl.price > spot * 1.004) {
+        return { tieredRole: 'FLIP', flipStatus: 'breakout_pending', tieredKind: '突破待确认互换' };
+      }
+      return {
+        tieredRole: 'SUP',
+        flipStatus: 'none',
+        tieredKind: isBotExtreme && cl.touches.length < 2 ? '大前低' : '箱体下沿',
+      };
+    }
+    if (rawFlip && !topCeilingRes && !botFloorSup && !highDominantRes && !lowDominantSup) {
+      return { tieredRole: 'FLIP', flipStatus: 'confirmed_flip', tieredKind: '支阻互换' };
+    }
+    const r = (topCeilingRes || highDominantRes || cl.price >= spot) ? 'RES' : 'SUP';
+    return {
+      tieredRole: r,
+      flipStatus: 'none',
+      tieredKind: r === 'RES' ? '箱体上沿' : '箱体下沿',
+    };
+  };
+
   const recent24 = win.slice(-24);
   const scored = [];
+  const weakExtras = [];
   for (const cl of clusters) {
     let bodyCross = 0;
     for (const b of recent24) {
@@ -877,8 +929,59 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     const isBotExtreme = Math.abs(cl.price - boxBot) / boxBot <= clusterTol * 1.3;
     const isRangeExtreme = isTopExtreme || isBotExtreme;
     const rawFlip = cl.highCount >= 1 && cl.lowCount >= 1;
+    const distSpot = Math.abs(cl.price - spot) / spot;
+
+    const sortedConfirm = cl.touches.map((t) => t.confirmTime).filter(Number.isFinite).sort((a, b) => a - b);
+    const firstVisibleTime = cl.touches.length >= 2
+      ? (sortedConfirm[1] ?? sortedConfirm[0] ?? asOfCloseTs)
+      : (sortedConfirm[0] ?? asOfCloseTs);
+    const bandWidthPct = Number((((cl.bandHigh - cl.bandLow) / cl.price) * 100).toFixed(2));
+    const centerToBandLowPct = Number((((cl.bandLow - cl.price) / cl.price) * 100).toFixed(2));
+    const centerToBandHighPct = Number((((cl.bandHigh - cl.price) / cl.price) * 100).toFixed(2));
+    const source = isRangeExtreme
+      ? (cl.touches.length < 2 ? 'range_extreme_single' : 'range_extreme')
+      : 'multi_cluster';
+    const { tieredRole, flipStatus, tieredKind } = resolveTieredRole(cl, isTopExtreme, isBotExtreme);
+    const matureTouches = cl.touches.filter((t) => (win.length - 1 - t.idx) >= 10);
+    const hasMatureTouch = matureTouches.length >= 1;
+    const proxBonus = Math.max(0, 1 - Math.abs(cl.price - spot) / Math.max(boxTop - boxBot, spot * 0.05)) * 1.5;
+    const score = cl.touches.length * 3.0 + (rawFlip ? 2.5 : 0) + (isRangeExtreme ? 4.5 : 0) + proxBonus - bodyCross * 0.8;
+    const priceLabel = symbol ? formatCryptoPrice(cl.price, symbol) : String(Number(cl.price.toFixed(4)));
+
     if (cl.touches.length < 2 && !isRangeExtreme) continue;
-    if (bodyCross >= 4 && !isRangeExtreme) continue;
+    if (bodyCross >= 4 && !isRangeExtreme) {
+      // 穿烂临界（bodyCross === 4）且近现价的多触点仅作为 B 级弱确认观察候补，严禁进入正式 S/A 或 v10
+      if (bodyCross === 4 && distSpot <= 0.12 && cl.touches.length >= 2) {
+        weakExtras.push({
+          price: Number(cl.price.toFixed(4)),
+          bandLow: Number(cl.bandLow.toFixed(4)),
+          bandHigh: Number(cl.bandHigh.toFixed(4)),
+          bandWidthPct,
+          centerToBandLowPct,
+          centerToBandHighPct,
+          touches: cl.touches.map((t) => ({ time: t.time, price: t.price, kind: t.kind, confirmTime: t.confirmTime })),
+          touchCount: cl.touches.length,
+          highCount: cl.highCount,
+          lowCount: cl.lowCount,
+          isFlip: tieredRole === 'FLIP',
+          isRangeExtreme: false,
+          hasMatureTouch,
+          bodyCross,
+          kind: tieredKind,
+          role: tieredRole,
+          tieredRole,
+          tieredKind,
+          flipStatus,
+          source,
+          firstVisibleTime,
+          distSpot,
+          label: `4H ${tieredKind} ${priceLabel}`,
+          score,
+          weakReason: 'body_cross_borderline',
+        });
+      }
+      continue;
+    }
 
     // 仅真正均衡的顶底互换，或纯前高被站上/纯前低被跌破才归为「支阻互换」(暗黄)；
     // 现行箱体极值顶/底或高/低点压倒性主导（≥2倍且位于对应压力/支撑侧）归入暗红(RES)/暗绿(SUP)
@@ -891,21 +994,19 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     const isFlip = brokenHighToSup || brokenLowToRes || (rawFlip && !topCeilingRes && !botFloorSup && !highDominantRes && !lowDominantSup);
     const role = isFlip ? 'FLIP' : (topCeilingRes || highDominantRes || cl.price >= spot ? 'RES' : 'SUP');
 
-    const matureTouches = cl.touches.filter((t) => (win.length - 1 - t.idx) >= 10);
-    const hasMatureTouch = matureTouches.length >= 1;
     const kind = isFlip
       ? '支阻互换'
       : role === 'RES'
         ? (isTopExtreme && cl.touches.length < 2 ? '大前高' : '箱体上沿')
         : (isBotExtreme && cl.touches.length < 2 ? '大前低' : '箱体下沿');
-    const proxBonus = Math.max(0, 1 - Math.abs(cl.price - spot) / Math.max(boxTop - boxBot, spot * 0.05)) * 1.5;
-    const score = cl.touches.length * 3.0 + (rawFlip ? 2.5 : 0) + (isRangeExtreme ? 4.5 : 0) + proxBonus - bodyCross * 0.8;
-    const priceLabel = symbol ? formatCryptoPrice(cl.price, symbol) : String(Number(cl.price.toFixed(4)));
     scored.push({
       price: Number(cl.price.toFixed(4)),
       bandLow: Number(cl.bandLow.toFixed(4)),
       bandHigh: Number(cl.bandHigh.toFixed(4)),
-      touches: cl.touches.map((t) => ({ time: t.time, price: t.price, kind: t.kind })),
+      bandWidthPct,
+      centerToBandLowPct,
+      centerToBandHighPct,
+      touches: cl.touches.map((t) => ({ time: t.time, price: t.price, kind: t.kind, confirmTime: t.confirmTime })),
       touchCount: cl.touches.length,
       highCount: cl.highCount,
       lowCount: cl.lowCount,
@@ -915,6 +1016,12 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
       bodyCross,
       kind,
       role,
+      tieredRole,
+      tieredKind,
+      flipStatus,
+      source,
+      firstVisibleTime,
+      distSpot,
       label: `4H ${kind} ${priceLabel}`,
       score,
     });
@@ -929,7 +1036,7 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     for (let i = 0; i < orderedPivots.length; i += 1) {
       const p = orderedPivots[i];
       const age = win.length - 1 - p.idx;
-      if (age < 8 || age > 120) continue;
+      if (age < 4 || age > 120) continue;
       const distSpot = Math.abs(p.price - spot) / spot;
       if (distSpot > 0.22) continue;
       if (p.kind === 'H' && p.price < spot * 0.994) continue;
@@ -940,7 +1047,6 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
       const rightAmp = next ? Math.abs(next.price - p.price) / p.price : Math.abs(spot - p.price) / p.price;
       const prominence = Math.min(leftAmp, rightAmp);
       const maxSwing = Math.max(leftAmp, rightAmp);
-      if (prominence < zzPct * 1.2 || maxSwing < zzPct * 1.75) continue;
 
       // 近 8 根（~32h）必须彻底未被实体穿过；近 24 根与形成后累计实体穿过 ≤ 2 次（允许单次假突破回落，排除横盘穿烂）
       let recent8Cross = 0;
@@ -949,7 +1055,6 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
         const hi = Math.max(b.open, b.close);
         if (lo < p.price * 0.998 && hi > p.price * 1.002) recent8Cross += 1;
       }
-      if (recent8Cross > 0) continue;
 
       let recentCross = 0;
       for (const b of recent24) {
@@ -957,7 +1062,6 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
         const hi = Math.max(b.open, b.close);
         if (lo < p.price * 0.998 && hi > p.price * 1.002) recentCross += 1;
       }
-      if (recentCross > 2) continue;
 
       let slicedAfter = 0;
       for (let j = p.idx + 2; j < win.length; j += 1) {
@@ -966,35 +1070,79 @@ function extractRaw4hLevelCandidates(closed = [], symbol = '') {
         const hi = Math.max(b.open, b.close);
         if (lo < p.price * 0.998 && hi > p.price * 1.002) slicedAfter += 1;
       }
-      if (slicedAfter > 2) continue;
 
       const kind = p.kind === 'H' ? '大前高' : '大前低';
       const role = p.kind === 'H' ? 'RES' : 'SUP';
       const priceLabel = symbol ? formatCryptoPrice(p.price, symbol) : String(Number(p.price.toFixed(4)));
-      singleExtras.push({
-        price: Number(p.price.toFixed(4)),
-        bandLow: Number(p.price.toFixed(4)),
-        bandHigh: Number(p.price.toFixed(4)),
-        touches: [{ time: p.time, price: p.price, kind: p.kind }],
-        touchCount: 1,
-        highCount: p.kind === 'H' ? 1 : 0,
-        lowCount: p.kind === 'L' ? 1 : 0,
-        isFlip: false,
-        isSinglePivot: true,
-        isRangeExtreme: false,
-        hasMatureTouch: true,
-        bodyCross: recentCross,
-        kind,
-        role,
-        label: `4H ${kind} ${priceLabel}`,
-        score: prominence * 100 + maxSwing * 30,
-        distSpot,
-      });
+      const matureCloseTs = p.time + 9 * 14400; // age >= 8 bars after pivot open => close of bar idx+8
+      const firstVisibleTime = Math.min(asOfCloseTs, Math.max(p.confirmTime, age >= 8 ? matureCloseTs : p.confirmTime));
+
+      const strictOk = age >= 8 && prominence >= zzPct * 1.2 && maxSwing >= zzPct * 1.75
+        && recent8Cross === 0 && recentCross <= 2 && slicedAfter <= 2;
+
+      if (strictOk) {
+        singleExtras.push({
+          price: Number(p.price.toFixed(4)),
+          bandLow: Number(p.price.toFixed(4)),
+          bandHigh: Number(p.price.toFixed(4)),
+          bandWidthPct: 0,
+          centerToBandLowPct: 0,
+          centerToBandHighPct: 0,
+          touches: [{ time: p.time, price: p.price, kind: p.kind, confirmTime: p.confirmTime }],
+          touchCount: 1,
+          highCount: p.kind === 'H' ? 1 : 0,
+          lowCount: p.kind === 'L' ? 1 : 0,
+          isFlip: false,
+          isSinglePivot: true,
+          isRangeExtreme: false,
+          hasMatureTouch: true,
+          bodyCross: recentCross,
+          kind,
+          role,
+          tieredRole: role,
+          tieredKind: kind,
+          flipStatus: 'none',
+          source: 'single_pivot',
+          firstVisibleTime,
+          label: `4H ${kind} ${priceLabel}`,
+          score: prominence * 100 + maxSwing * 30,
+          distSpot,
+        });
+      } else if (distSpot <= 0.12 && prominence >= zzPct * 1.1 && maxSwing >= zzPct * 1.5 && recentCross <= 3 && slicedAfter <= 3) {
+        weakExtras.push({
+          price: Number(p.price.toFixed(4)),
+          bandLow: Number(p.price.toFixed(4)),
+          bandHigh: Number(p.price.toFixed(4)),
+          bandWidthPct: 0,
+          centerToBandLowPct: 0,
+          centerToBandHighPct: 0,
+          touches: [{ time: p.time, price: p.price, kind: p.kind, confirmTime: p.confirmTime }],
+          touchCount: 1,
+          highCount: p.kind === 'H' ? 1 : 0,
+          lowCount: p.kind === 'L' ? 1 : 0,
+          isFlip: false,
+          isSinglePivot: true,
+          isRangeExtreme: false,
+          hasMatureTouch: age >= 8,
+          bodyCross: recentCross,
+          kind,
+          role,
+          tieredRole: role,
+          tieredKind: kind,
+          flipStatus: 'none',
+          source: 'single_pivot',
+          firstVisibleTime: p.confirmTime,
+          label: `4H ${kind} ${priceLabel}`,
+          score: prominence * 100 + maxSwing * 30,
+          distSpot,
+          weakReason: age < 8 ? 'immature_pivot' : 'confirmation_borderline',
+        });
+      }
     }
     singleExtras.sort((a, b) => a.distSpot - b.distSpot || b.score - a.score);
   }
 
-  return { scored, singleExtras, spot, clusterTol, minSpacing, medRange, boxTop, boxBot };
+  return { scored, singleExtras, weakExtras, spot, asOfCloseTs, clusterTol, minSpacing, medRange, boxTop, boxBot };
 }
 
 export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol = '') {
@@ -1260,6 +1408,397 @@ export function compareMajor4hLevelSets(v10Levels = [], stableLevels = []) {
 }
 
 /**
+ * QUANT-03 三级 4H 关键位分层判定（仅隔离对照，不改 v10 生产默认行为）：
+ * - S 级：多次验证（≥3 触且近 24 根实体穿破 ≤2 次且成熟）、或 ≥2 触箱体极值且清晰。
+ * - A 级：已确认的重要前高/前低（含单次箱体极值与单次大前高/大前低补位）、2 触多点聚类、或支阻互换。
+ * - B 级：近现价（≤12%）有效但因间距冲突、6 槽名额限制或确认度不足落选的位置，严格仅观察，禁止进入正式开单路径。
+ */
+export function classifyTiered4hLevel(lv) {
+  if (!lv) return 'B';
+  if (lv.observationOnly || lv.weakReason) return 'B';
+  const tc = Number(lv.touchCount) || 0;
+  const bc = Number(lv.bodyCross) || 0;
+  if ((tc >= 3 && bc <= 2 && lv.hasMatureTouch) || (lv.isRangeExtreme && tc >= 2 && bc <= 2)) {
+    return 'S';
+  }
+  return 'A';
+}
+
+/**
+ * QUANT-03 纯因果单步状态转移（冷启动逐根重放与分段恢复 100% 等价）：
+ * - 保留（Retention）：上一根已收盘 4H 正式 S/A 位仍在候选池（容差 clusterTol*1.35）时优先保留并冻结 earliest firstVisibleTime，
+ *   非重叠间距由 enterSpacing 放宽至 retainSpacing = max(1.2%, minSpacing*0.72)。
+ * - 同区升级（Upgrade）：同价区（< retainSpacing）内出现箱体极值或触碰更多/分差显著领先的新聚类时原地升级（被替代者落入 B 级）。
+ * - 失效（Invalidation）：跌出候选池（超 220 根窗 / 距现价 >22% / 非极值近 24 根穿破 ≥4 次 / 单次位被穿）或发生 < retainSpacing 冲突时立即剔除。
+ * - 远近配额与替换（Near/Far & Replacement）：正式最多 6 槽，远端（>12% 非极值）最多占 2 槽；近端（≤12%）优先补空，满 6 槽时仅替换最远的 >12% 非极值老线，绝不挤掉近端已保留位。
+ * - B 级收集：所有未入选正式 S/A 的近现价（≤12%）有效候选按 spacing / slot_limit / confirmation 归入 B 级（最多 4 条），严格标记 observationOnly: true, canEnterFormal: false。
+ */
+export function stepTiered4hLevels(prevFormal = [], raw = null, symbol = '') {
+  if (!raw) {
+    return { formalLevels: [], sLevels: [], aLevels: [], bLevels: [], allLevels: [], meta: null };
+  }
+  const { scored = [], singleExtras = [], weakExtras = [], spot, asOfCloseTs, clusterTol, minSpacing } = raw;
+  const enterSpacing = minSpacing;
+  const retainSpacing = Math.max(0.010, minSpacing * 0.72);
+  const matchTol = clusterTol * 1.35;
+  const MAX_FORMAL = 6;
+  const MAX_FAR_NON_EXTREME = 2;
+  const MAX_B = 4;
+
+  const pool = [...scored, ...singleExtras];
+  const usedPool = new Set();
+  const displacedForB = [];
+
+  const toFormalRecord = (cand, stabilityMeta, frozenFirstVisible) => {
+    const role = cand.tieredRole || cand.role;
+    const kind = cand.tieredKind || cand.kind;
+    const flipStatus = cand.flipStatus || (role === 'FLIP' ? 'confirmed_flip' : 'none');
+    const tier = classifyTiered4hLevel(cand);
+    const priceLabel = symbol ? formatCryptoPrice(cand.price, symbol) : String(Number(cand.price.toFixed(4)));
+    const firstVisibleTime = Number.isFinite(frozenFirstVisible)
+      ? Math.min(frozenFirstVisible, asOfCloseTs)
+      : (cand.firstVisibleTime ?? asOfCloseTs);
+    return {
+      ...cand,
+      role,
+      kind,
+      isFlip: role === 'FLIP',
+      flipStatus,
+      tier,
+      source: cand.source || (cand.isSinglePivot ? 'single_pivot' : (cand.isRangeExtreme ? 'range_extreme' : 'multi_cluster')),
+      firstVisibleTime,
+      observationOnly: false,
+      canEnterFormal: true,
+      label: `4H ${kind} ${priceLabel}`,
+      stability: stabilityMeta,
+    };
+  };
+
+  // 1) 保留与失效：匹配上一根已收盘 4H 的激活正式 S/A 关键位
+  const retainedCandidates = [];
+  for (const prev of prevFormal || []) {
+    if (!Number.isFinite(prev?.price) || prev.observationOnly || prev.tier === 'B') continue;
+    let bestIdx = -1;
+    let bestErr = Infinity;
+    for (let i = 0; i < pool.length; i += 1) {
+      if (usedPool.has(i)) continue;
+      const cand = pool[i];
+      const err = Math.abs(cand.price - prev.price) / prev.price;
+      if (err > matchTol) continue;
+      const parityPenalty = Boolean(cand.isSinglePivot) === Boolean(prev.isSinglePivot) ? 0 : 0.002;
+      if (err + parityPenalty < bestErr) {
+        bestErr = err + parityPenalty;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      usedPool.add(bestIdx);
+      const matched = pool[bestIdx];
+      retainedCandidates.push(toFormalRecord(matched, {
+        status: 'retained',
+        retainedBars: (prev.stability?.retainedBars || 0) + 1,
+        enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+        retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+      }, prev.firstVisibleTime));
+    }
+  }
+
+  // 1b) 同区升级：同价区（< retainSpacing）出现更强多触点聚类或箱体极值时取最强者原地升级，原位落入 B 级观察
+  for (let r = 0; r < retainedCandidates.length; r += 1) {
+    const cur = retainedCandidates[r];
+    if (cur.isRangeExtreme) continue;
+    let upgradeIdx = -1;
+    let upgradeScore = -Infinity;
+    for (let i = 0; i < scored.length; i += 1) {
+      if (usedPool.has(i)) continue;
+      const cand = scored[i];
+      const gap = Math.abs(cand.price - cur.price) / Math.min(cand.price, cur.price);
+      if (gap >= retainSpacing) continue;
+      const muchStronger = (cand.isRangeExtreme && cand.score >= cur.score)
+        || (cand.touchCount > cur.touchCount && cand.score >= cur.score + 1.0)
+        || cand.score >= cur.score + 2.5;
+      if (!muchStronger || cand.score <= upgradeScore) continue;
+      const collidesOtherStronger = retainedCandidates.some(
+        (other, idx) => idx !== r
+          && Math.abs(other.price - cand.price) / Math.min(other.price, cand.price) < retainSpacing
+          && other.score >= cand.score
+      );
+      if (collidesOtherStronger) continue;
+      upgradeScore = cand.score;
+      upgradeIdx = i;
+    }
+    if (upgradeIdx >= 0) {
+      usedPool.add(upgradeIdx);
+      displacedForB.push(cur);
+      retainedCandidates[r] = toFormalRecord(scored[upgradeIdx], {
+        status: 'upgraded',
+        retainedBars: 0,
+        replacedPrice: cur.price,
+        enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+        retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+      }, scored[upgradeIdx].firstVisibleTime);
+    }
+  }
+
+  // 1c) 保留位冲突消解：近现价(≤12%) > S级 > 分数（箱体极值已内置 +4.5 分加成），控制远端非极值最多占 2 槽
+  const isNear = (lv) => Math.abs(lv.price - spot) / spot <= 0.12;
+  const isFarNonExtreme = (lv) => !lv.isRangeExtreme && Math.abs(lv.price - spot) / spot > 0.12;
+  retainedCandidates.sort((a, b) => (
+    (Number(isNear(b)) - Number(isNear(a)))
+    || ((b.tier === 'S' ? 1 : 0) - (a.tier === 'S' ? 1 : 0))
+    || (b.score - a.score)
+  ));
+
+  const kept = [];
+  for (const lv of retainedCandidates) {
+    if (kept.some((k) => Math.abs(k.price - lv.price) / Math.min(k.price, lv.price) < retainSpacing)) {
+      displacedForB.push(lv);
+      continue;
+    }
+    if (isFarNonExtreme(lv) && kept.filter(isFarNonExtreme).length >= MAX_FAR_NON_EXTREME) {
+      continue;
+    }
+    kept.push(lv);
+    if (kept.length >= MAX_FORMAL) break;
+  }
+
+  const pickFarVictim = (cand) => {
+    if (!(isNear(cand) || cand.isRangeExtreme)) return -1;
+    let farIdx = -1;
+    let farDist = 0.12;
+    for (let k = 0; k < kept.length; k += 1) {
+      if (kept[k].isRangeExtreme) continue;
+      const d = Math.abs(kept[k].price - spot) / spot;
+      if (d > farDist) {
+        farDist = d;
+        farIdx = k;
+      }
+    }
+    return farIdx;
+  };
+
+  // 2) 补入新多次聚类候选：近现价/箱体极值优先，限制远端老线挤占近位
+  const remainingScoredIdx = [];
+  for (let i = 0; i < scored.length; i += 1) {
+    if (!usedPool.has(i)) remainingScoredIdx.push(i);
+  }
+  remainingScoredIdx.sort((ia, ib) => {
+    const a = scored[ia];
+    const b = scored[ib];
+    return (
+      (Number(Boolean(b.isRangeExtreme) || isNear(b)) - Number(Boolean(a.isRangeExtreme) || isNear(a)))
+      || (b.score - a.score)
+    );
+  });
+
+  for (const i of remainingScoredIdx) {
+    const cand = scored[i];
+    const candNear = isNear(cand);
+    const reqSpace = (cand.isRangeExtreme || (cand.touchCount >= 3 && candNear)) ? retainSpacing : enterSpacing;
+    if (kept.some((k) => Math.abs(k.price - cand.price) / Math.min(k.price, cand.price) < reqSpace)) continue;
+    if (isFarNonExtreme(cand) && kept.filter(isFarNonExtreme).length >= MAX_FAR_NON_EXTREME) continue;
+    if (kept.length < MAX_FORMAL) {
+      usedPool.add(i);
+      kept.push(toFormalRecord(cand, {
+        status: 'new',
+        retainedBars: 0,
+        enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+        retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+      }, cand.firstVisibleTime));
+    } else {
+      const victimIdx = pickFarVictim(cand);
+      if (victimIdx >= 0) {
+        usedPool.add(i);
+        kept[victimIdx] = toFormalRecord(cand, {
+          status: 'replaced',
+          retainedBars: 0,
+          replacedPrice: kept[victimIdx].price,
+          enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+          retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+        }, cand.firstVisibleTime);
+      }
+    }
+  }
+
+  // 3) 补入清晰单次大前高/大前低（遵循 enterSpacing、远端 2 槽上限、满槽仅替换 >12% 远端非极值）
+  for (let i = 0; i < singleExtras.length; i += 1) {
+    const poolIdx = scored.length + i;
+    if (usedPool.has(poolIdx)) continue;
+    const cand = singleExtras[i];
+    if (kept.some((k) => Math.abs(k.price - cand.price) / Math.min(k.price, cand.price) < enterSpacing)) continue;
+    if (isFarNonExtreme(cand) && kept.filter(isFarNonExtreme).length >= MAX_FAR_NON_EXTREME) continue;
+    if (kept.length < MAX_FORMAL) {
+      usedPool.add(poolIdx);
+      kept.push(toFormalRecord(cand, {
+        status: 'new',
+        retainedBars: 0,
+        enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+        retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+      }, cand.firstVisibleTime));
+    } else {
+      const victimIdx = pickFarVictim(cand);
+      if (victimIdx >= 0) {
+        usedPool.add(poolIdx);
+        kept[victimIdx] = toFormalRecord(cand, {
+          status: 'replaced',
+          retainedBars: 0,
+          replacedPrice: kept[victimIdx].price,
+          enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+          retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+        }, cand.firstVisibleTime);
+      }
+    }
+  }
+
+  // 4) 正式 S/A 列表按价格降序排定并分配编号
+  const rolePrefix = { RES: '压', SUP: '撑', FLIP: '换' };
+  const roleCounter = { RES: 0, SUP: 0, FLIP: 0 };
+  const formalLevels = kept
+    .sort((a, b) => b.price - a.price)
+    .map((lv) => {
+      roleCounter[lv.role] = (roleCounter[lv.role] || 0) + 1;
+      return { ...lv, code: `${rolePrefix[lv.role] || '位'}${roleCounter[lv.role]}` };
+    });
+
+  // 5) B 级观察位：仅收集未进入正式 S/A 的近现价（≤12%）有效候选，明确落选原因，严禁进入正式开单路径
+  const bPool = [];
+  const nearFormalDup = (p) => formalLevels.some((k) => Math.abs(k.price - p) / Math.min(k.price, p) <= clusterTol * 0.55);
+  for (const cand of [...displacedForB, ...scored, ...singleExtras, ...weakExtras]) {
+    if (!Number.isFinite(cand?.price)) continue;
+    const dist = Math.abs(cand.price - spot) / spot;
+    if (dist > 0.12) continue;
+    if (nearFormalDup(cand.price)) continue;
+    const withinSpacing = formalLevels.some(
+      (k) => Math.abs(k.price - cand.price) / Math.min(k.price, cand.price) < enterSpacing
+    );
+    const dropReason = cand.weakReason
+      ? 'confirmation'
+      : withinSpacing
+        ? 'spacing'
+        : formalLevels.length >= MAX_FORMAL
+          ? 'slot_limit'
+          : 'confirmation';
+    bPool.push({ cand, dropReason, dist });
+  }
+  const bClassRank = (c) => {
+    if (c.weakReason) return 2;
+    if ((c.touchCount || 0) >= 2) return 0;
+    return 1;
+  };
+  bPool.sort((a, b) => (
+    (bClassRank(a.cand) - bClassRank(b.cand))
+    || ((a.dist <= 0.06 ? 0 : 1) - (b.dist <= 0.06 ? 0 : 1))
+    || ((b.cand.touchCount || 0) - (a.cand.touchCount || 0))
+    || (b.cand.score - a.cand.score)
+    || (a.dist - b.dist)
+  ));
+
+  const bPicked = [];
+  for (const item of bPool) {
+    if (bPicked.some((x) => Math.abs(x.price - item.cand.price) / Math.min(x.price, item.cand.price) <= clusterTol * 1.1)) {
+      continue;
+    }
+    const c = item.cand;
+    const role = c.tieredRole || c.role;
+    const kind = c.tieredKind || c.kind;
+    const flipStatus = c.flipStatus || (role === 'FLIP' ? 'confirmed_flip' : 'none');
+    const priceLabel = symbol ? formatCryptoPrice(c.price, symbol) : String(Number(c.price.toFixed(4)));
+    bPicked.push({
+      ...c,
+      role,
+      kind,
+      isFlip: role === 'FLIP',
+      flipStatus,
+      tier: 'B',
+      source: c.source || (c.isSinglePivot ? 'single_pivot' : 'multi_cluster'),
+      firstVisibleTime: c.firstVisibleTime ?? asOfCloseTs,
+      dropReason: item.dropReason,
+      observationOnly: true,
+      canEnterFormal: false,
+      label: `4H B级·${kind} ${priceLabel}`,
+    });
+    if (bPicked.length >= MAX_B) break;
+  }
+  const bLevels = bPicked
+    .sort((a, b) => b.price - a.price)
+    .map((lv, idx) => ({ ...lv, code: `B${idx + 1}` }));
+
+  const sLevels = formalLevels.filter((l) => l.tier === 'S');
+  const aLevels = formalLevels.filter((l) => l.tier === 'A');
+  return {
+    formalLevels,
+    sLevels,
+    aLevels,
+    bLevels,
+    allLevels: [...formalLevels, ...bLevels],
+    meta: {
+      spot,
+      asOfCloseTs,
+      clusterTol,
+      enterSpacing,
+      retainSpacing,
+      maxFormal: MAX_FORMAL,
+      maxFarNonExtreme: MAX_FAR_NON_EXTREME,
+      maxB: MAX_B,
+    },
+  };
+}
+
+/**
+ * QUANT-03 隔离对照入口：仅使用 closeTs 之前已收盘 4H 数据，确定性因果重放计算三级关键位（S/A 正式 + B 仅观察）。
+ * 支持 options.prevFormal（分段恢复）与 options.replayBars（默认 48 根，或 'all' 全历史重放）。
+ */
+export function detectTiered4hLevels(candles4h = [], closeTs = Infinity, symbol = '', options = {}) {
+  const empty = { formalLevels: [], sLevels: [], aLevels: [], bLevels: [], allLevels: [], meta: null };
+  if (!Array.isArray(candles4h) || candles4h.length < 40) return empty;
+  const closed = Number.isFinite(closeTs)
+    ? candles4h.filter((b) => b.time + 14400 <= closeTs)
+    : candles4h;
+  if (closed.length < 40) return empty;
+
+  if (Array.isArray(options.prevFormal)) {
+    const raw = extractRaw4hLevelCandidates(closed, symbol);
+    return stepTiered4hLevels(options.prevFormal, raw, symbol);
+  }
+
+  const startEnd = options.replayBars === 'all'
+    ? 40
+    : Math.max(40, closed.length - Math.max(1, Number(options.replayBars) || 48));
+  let state = empty;
+  for (let end = startEnd; end <= closed.length; end += 1) {
+    const raw = extractRaw4hLevelCandidates(closed.slice(0, end), symbol);
+    state = stepTiered4hLevels(state.formalLevels, raw, symbol);
+  }
+  return state;
+}
+
+/** 对照 v10 关键位与 QUANT-03 三级关键位差异（只读辅助） */
+export function compareTiered4hLevels(v10Levels = [], tieredResult = null) {
+  const formal = tieredResult?.formalLevels || [];
+  const bLevels = tieredResult?.bLevels || [];
+  const tol = 0.004;
+  const hasMatch = (list, target) => (list || []).some(
+    (lv) => Number.isFinite(lv?.price) && Math.abs(lv.price - target.price) / target.price <= tol
+  );
+  const formalAdded = formal.filter((lv) => !hasMatch(v10Levels, lv));
+  const v10Dropped = (v10Levels || []).filter((lv) => !hasMatch(formal, lv));
+  const roleDiffs = [];
+  for (const lv of formal) {
+    const m = (v10Levels || []).find((x) => Math.abs(x.price - lv.price) / lv.price <= tol);
+    if (m && m.role !== lv.role) {
+      roleDiffs.push({ price: lv.price, v10Role: m.role, tieredRole: lv.role, flipStatus: lv.flipStatus });
+    }
+  }
+  return {
+    sameFormal: formalAdded.length === 0 && v10Dropped.length === 0 && roleDiffs.length === 0,
+    formalAdded,
+    v10Dropped,
+    roleDiffs,
+    bCount: bLevels.length,
+  };
+}
+
+/**
  * 识别 4H 主图交互式「观察信号点」（供用户自行切 1H / 15m 观察判断是否入场，不影响自动开单引擎）：
  * 1) 关键位 + 4H 超买/超卖共振（hasLevel: true）：4H 超买/超卖波段同时触及已有 4H 支撑/阻力/前高/前低/支阻互换或 4H EMA200；
  * 2) 纯 4H 超买/超卖（hasLevel: false）：4H 已进入超买/超卖区，但尚未遇到前高/前低/关键位（附带最近关键位距离供参考）。
@@ -1340,6 +1879,9 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     const asOfLevels = detectMajor4hLevels(closed, startTime).map((lv) => ({
       ...lv, code: prefix[lv.role] + (++counts[lv.role]),
     }));
+    const asOfTieredSnap = detectTiered4hLevels(closed, startTime);
+    const asOfTieredLevels = asOfTieredSnap.formalLevels;
+    const asOfBLevels = asOfTieredSnap.bLevels;
     let asOfEma200 = null;
     let asOfEma200Time = null;
     for (const pt of (ema200_4h || [])) {
@@ -1428,6 +1970,8 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
       hitLevel,
       nearestLevel,
       asOfLevels,
+      asOfTieredLevels,
+      asOfBLevels,
       asOfEma200,
       asOfEma200Time,
       peakEma200: Number.isFinite(peakEma200) && peakEma200 > 0 ? peakEma200 : null,
@@ -2877,7 +3421,7 @@ export function is1hMTopCBatchTriggered(candles1h, closeTs, isLong, entryTs) {
  * - 15m EMA21 同侧真三点 W底/M顶 + A25 / B25 / C50(1H二破21) + 固定 1.5R/2.0R
  * 严格因果：只读取 an（由 higherTfAsOf 还原）与已收盘 K 线。
  */
-function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
+export function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
   const allowFormal = options.allowFormal !== false;
   const allowProbe = options.allowProbe !== false;
   if (!allowFormal && !allowProbe) return null;
@@ -2908,12 +3452,14 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
   const minUnlockSep = Math.max(0.024, Math.min(0.050, medRange4 * 2.0));
   const lockedLevel = options.lockedLevel || null;
 
-  // 使用统一的 4H 大级别真硬位（生产默认 v10 不变；隔离对照回测可显式传入 levelMode: 'stable'）
+  // 使用统一的 4H 大级别真硬位（生产默认 v10 不变；隔离对照回测可显式传入 levelMode: 'stable' | 'tiered'）
   const major4 = typeof options.resolveLevels === 'function'
     ? options.resolveLevels(s4, closeTs, symbol)
-    : (options.levelMode === 'stable'
-      ? detectStableMajor4hLevels(s4, closeTs, symbol)
-      : detectMajor4hLevels(s4, closeTs, symbol));
+    : options.levelMode === 'tiered'
+      ? detectTiered4hLevels(s4, closeTs, symbol).formalLevels
+      : options.levelMode === 'stable'
+        ? detectStableMajor4hLevels(s4, closeTs, symbol)
+        : detectMajor4hLevels(s4, closeTs, symbol);
 
   const candidates = [];
   for (const side of ['SHORT', 'LONG']) {
@@ -2987,6 +3533,7 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
     const allowFlipHere = isTrend || isCounterProbe;
     const hardLevels = [];
     for (const lv of major4) {
+      if (lv.tier === 'B' || lv.observationOnly || lv.canEnterFormal === false) continue;
       if (!lv.hasMatureTouch) continue;
       if (lv.isSinglePivot && isCounterProbe) continue;
       if (lv.isFlip && !allowFlipHere) continue;
@@ -3130,15 +3677,20 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     }
     : null;
 
-  const useStableLevels = options.levelMode === 'stable';
-  const stableLevelCache = useStableLevels ? new Map() : null;
+  const levelMode = options.levelMode === 'tiered' ? 'tiered' : (options.levelMode === 'stable' ? 'stable' : 'v10');
+  const shadowLevelCache = levelMode !== 'v10' ? new Map() : null;
   const resolveLevelsAt = (bars4, ts) => {
-    if (!useStableLevels) return detectMajor4hLevels(bars4, ts, symbol);
+    if (levelMode === 'v10') return detectMajor4hLevels(bars4, ts, symbol);
     const key = Math.floor(ts / 14400) * 14400;
-    if (!stableLevelCache.has(key)) {
-      stableLevelCache.set(key, detectStableMajor4hLevels(bars4, key, symbol));
+    if (!shadowLevelCache.has(key)) {
+      shadowLevelCache.set(
+        key,
+        levelMode === 'tiered'
+          ? detectTiered4hLevels(bars4, key, symbol).formalLevels
+          : detectStableMajor4hLevels(bars4, key, symbol)
+      );
     }
-    return stableLevelCache.get(key);
+    return shadowLevelCache.get(key);
   };
 
   const tryUnlockOnBar = (bar, closeTs) => {
@@ -3205,7 +3757,8 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       allowFormal,
       allowProbe,
       lockedLevel,
-      resolveLevels: useStableLevels ? resolveLevelsAt : undefined,
+      levelMode,
+      resolveLevels: levelMode !== 'v10' ? resolveLevelsAt : undefined,
     });
     if (!cand) continue;
 
@@ -3528,9 +4081,12 @@ export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor
   const closed1 = s1.filter((b) => b.time + 3600 <= closeTs);
   const levels = detectMajor4hLevels(s4, closeTs, symbol);
   const stableLevels = detectStableMajor4hLevels(s4, closeTs, symbol);
+  const tiered = detectTiered4hLevels(s4, closeTs, symbol);
   const zones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectMajor4hLevels(s4, ts, symbol));
   const stableZones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectStableMajor4hLevels(s4, ts, symbol));
+  const tieredZones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectTiered4hLevels(s4, ts, symbol).formalLevels);
   const stableCandidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { levelMode: 'stable' });
+  const tieredCandidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { levelMode: 'tiered' });
   return {
     closeTs, candidate, comparison: candidate ? compareBuffEvidence(candidate) : null,
     tf4: an.tf['4h'], tf1: analyzeSingleTimeframe(closed1, '1h'), tf15: an.tf['15m'],
@@ -3540,5 +4096,9 @@ export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor
     stableZones,
     stableCandidate,
     levelComparison: compareMajor4hLevelSets(levels, stableLevels),
+    tiered,
+    tieredZones,
+    tieredCandidate,
+    tieredComparison: compareTiered4hLevels(levels, tiered),
   };
 }
