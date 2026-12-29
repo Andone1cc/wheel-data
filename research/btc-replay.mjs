@@ -319,3 +319,10 @@ for(const s of engineNear.filter(x=>c15[x.i].time>=event&&c15[x.i].time<event+86
     log('EVENT',[q.tag||'break',fmt(x.t),q.entry,q.sl,q.neck,q.entry+q.d*1.5*r,q.entry+q.d*2*r,x.legs[0].hitT1,x.done?fmt(x.until):null,x.done?rnd(x.net(5)):null]);
   }
 }
+
+if (!earlier && process.env.GITHUB_ACTIONS) {
+  const {writeFileSync}=await import('node:fs');
+  const at=event+5*3600+900;
+  const rows=Object.fromEntries(Object.entries(frames).map(([iv,arr])=>[iv,arr.filter(x=>x.time+({'4h':14400,'1h':3600,'15m':900})[iv]<=at).slice(-900)]));
+  writeFileSync(process.env.RUNNER_TEMP+'/btc-ui.json', JSON.stringify({at,rows}));
+}
