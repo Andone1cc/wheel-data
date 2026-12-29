@@ -1,0 +1,35 @@
+name: Verify public wheel-data release
+on:
+  push:
+    branches: [research/btc-replay-2026q4]
+    paths: ['.github/workflows/verify-release.yml']
+permissions: {}
+jobs:
+  public-read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify desktop, mobile and per-interval BTC timestamps
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          const origin='https://wheel-data.vercel.app';
+          for (const path of ['/','/m']) {
+            const response=await fetch(origin+path,{redirect:'error',signal:AbortSignal.timeout(15000)});
+            const body=await response.text();
+            console.log('ENTRY',path,response.status,body.length);
+            assert.equal(response.status,200);
+            assert.match(body,/<script[^>]*src=["'][^"']*assets\/[^"']+\.js/);
+          }
+          const response=await fetch(origin+'/api/crypto-klines?symbol=BTC&intervals=4h,1h,15m&limit=60&compact=1&snapshot=2',{redirect:'error',signal:AbortSignal.timeout(30000)});
+          assert.equal(response.status,200);
+          const data=await response.json();
+          assert.equal(data.symbol,'BTC');
+          for(const [iv,seconds] of Object.entries({'4h':14400,'1h':3600,'15m':900})) {
+            const bars=data.timeframes[iv];
+            const ts=Date.parse(data.fetchedAtByTf?.[iv]);
+            console.log('KLINE',iv,bars?.length,Number.isFinite(ts),data.errors?.[iv]?'degraded':'ok');
+            assert(Number.isFinite(ts) && !data.errors?.[iv] && bars.length===60);
+            assert(bars.every((bar,i)=>bar[4]>0 && (!i || bar[0]-bars[i-1][0]===seconds)));
+          }
+          JS
