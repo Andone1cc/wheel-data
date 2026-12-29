@@ -14,7 +14,7 @@ import '../src/styles.css';
 const theme=new URLSearchParams(location.search).get('theme');
 document.documentElement.dataset.theme=theme;
 createRoot(document.getElementById('root')).render(<Panel active theme={theme} initialSymbol="BTC" />);`);
-const server=await createServer({server:{host:'127.0.0.1',port:5189,strictPort:true,open:false}});
+const server=await createServer({configFile:false,optimizeDeps:{entries:['research/smoke.html','m.html']},server:{host:'127.0.0.1',port:5189,strictPort:true,open:false}});
 await server.listen();
 const origin='http://127.0.0.1:5189';
 const browser=await chromium.launch({channel:'chrome',headless:true});
@@ -40,7 +40,7 @@ try{
   for(const theme of ['dark','light']){
     await page.goto(origin+(mobile?'/m.html?symbol=BTC':entry+'?theme='+theme));
     if(mobile&&theme==='light')await page.getByLabel('切换浅色').click();
-    await page.locator('[aria-label="4H 关键位观察区"]').getByText(/4H 观察区/).first().waitFor();
+    await page.locator('[aria-label="4H 关键位观察区"]').getByText(/4H 观察区/).first().waitFor().catch(async e=>{console.log('UI_VIEW', (await page.locator('body').innerText()).slice(-1100));throw e});
     await selected('正式 6');
     await tab('观察 7').click();await selected('观察 7');
     await tab('正式 6').click();await selected('正式 6');
