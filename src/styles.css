@@ -2425,7 +2425,7 @@ select{-webkit-appearance:none;appearance:none}
 [data-theme="light"] .crypto-keylv-btn.active { color: #b45309; }
 .crypto-layers-menu {
   position: absolute;
-  z-index: 8;
+  z-index: 30;
   top: 36px;
   right: 0;
   width: 190px;

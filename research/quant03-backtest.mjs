@@ -17,6 +17,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   analyzeSingleTimeframe,
   buildTiered4hHistory,
@@ -303,20 +304,35 @@ function diffTrades(v10Trades, tierTrades) {
   return { onlyTier, onlyV10 };
 }
 
-function inspectNamedCases(datasets) {
+export function inspectNamedCases(datasets, endTsCap = Math.floor(Date.parse('2026-12-29T18:45:00+08:00') / 1000)) {
   const cases = {};
+  const capTs = Number.isFinite(endTsCap)
+    ? endTsCap
+    : Math.floor(Date.parse('2026-12-29T18:45:00+08:00') / 1000);
+  const caseCutoff = (iso) => Math.min(Math.floor(Date.parse(iso) / 1000), capTs);
+  const closed4hUpTo = (bars4, limitTs) => (bars4 || []).filter((bar) => bar.time + 14400 <= limitTs);
+  const closed1hUpTo = (bars1, limitTs) => (bars1 || []).filter((bar) => bar.time + 3600 <= limitTs);
+  const closed15mUpTo = (bars15, limitTs) => (bars15 || []).filter((bar) => bar.time + 900 <= limitTs);
+
   // 1) BTC 48697.1667 on 12/29 04:00, 08:00, 12:00, 16:00 + 10:15 15m low 48676.5
   if (datasets.BTC) {
     const b = datasets.BTC;
     const timeline = [];
     for (const hh of ['04:00', '08:00', '12:00', '16:00']) {
-      const ts = Math.floor(Date.parse(`2026-12-29T${hh}:00+08:00`) / 1000);
-      const v10 = detectMajor4hLevels(b['4h'], ts, 'BTC');
-      const tr = detectTiered4hLevels(b['4h'], ts, 'BTC');
+      const ts = caseCutoff(`2026-12-29T${hh}:00+08:00`);
+      const c4 = closed4hUpTo(b['4h'], ts);
+      if (c4.length < 40) {
+        timeline.push({ closeTime: `2026-12-29 ${hh}`, verifiable: false, reason: 'insufficient_closed_4h_bars' });
+        continue;
+      }
+      const v10 = detectMajor4hLevels(c4, ts, 'BTC');
+      const tr = detectTiered4hLevels(c4, ts, 'BTC');
       const hitV = v10.find((l) => Math.abs(l.price - 48697.1667) < 5);
       const hitT = tr.formalLevels.find((l) => Math.abs(l.price - 48697.1667) < 5);
       timeline.push({
         closeTime: `2026-12-29 ${hh}`,
+        verifiable: true,
+        lastClosed4hCloseUtc8: fmtUtc8(c4[c4.length - 1].time + 14400),
         v10Has48697: Boolean(hitV),
         v10Count: v10.length,
         tieredHas48697: Boolean(hitT),
@@ -325,9 +341,14 @@ function inspectNamedCases(datasets) {
         tieredFirstVisible: hitT ? fmtUtc8(hitT.firstVisibleTime) : null,
       });
     }
-    const ts1015 = Math.floor(Date.parse('2026-12-29T10:15:00+08:00') / 1000);
-    const setup1015 = inspectClosedSetup(b, 'BTC', ts1015);
-    const bar1000 = b['15m'].find((x) => x.time === Math.floor(Date.parse('2026-12-29T10:00:00+08:00') / 1000));
+    const ts1015 = caseCutoff('2026-12-29T10:15:00+08:00');
+    const b1015 = {
+      '4h': closed4hUpTo(b['4h'], ts1015),
+      '1h': closed1hUpTo(b['1h'], ts1015),
+      '15m': closed15mUpTo(b['15m'], ts1015),
+    };
+    const setup1015 = inspectClosedSetup(b1015, 'BTC', ts1015);
+    const bar1000 = b1015['15m'].find((x) => x.time === Math.floor(Date.parse('2026-12-29T10:00:00+08:00') / 1000));
     cases.btc48697 = {
       timeline,
       bar1000: bar1000 ? { open: bar1000.open, low: bar1000.low, close: bar1000.close } : null,
@@ -337,9 +358,11 @@ function inspectNamedCases(datasets) {
       tieredCandidateAt1015: Boolean(setup1015.tieredCandidate),
     };
 
-    // BTC historical watch replay: 12/16 20:00, 12/24 20:00, 12/25 16:00
-    const an4 = analyzeSingleTimeframe(b['4h'], '4h', { nowSec: Math.floor(Date.parse('2026-12-29T16:00:00+08:00') / 1000) });
-    const watches = detect4hWatchSignals(b['4h'], an4.osc, an4.ema200, null, Math.floor(Date.parse('2026-12-29T16:00:00+08:00') / 1000));
+    // BTC historical watch replay: 12/16 20:00, 12/24 20:00, 12/25 16:00（同时输出 v10 与三级独立共振口径）
+    const watchCutoff = caseCutoff('2026-12-29T16:00:00+08:00');
+    const bWatch4h = closed4hUpTo(b['4h'], watchCutoff);
+    const an4 = analyzeSingleTimeframe(bWatch4h, '4h', { nowSec: watchCutoff, includeTiered: true });
+    const watches = an4?.watchSignals4h || [];
     const pickWatch = (iso) => {
       const target = Math.floor(Date.parse(iso) / 1000);
       const w = watches.find((x) => x.time === target || x.startTime === target);
@@ -353,61 +376,127 @@ function inspectNamedCases(datasets) {
         badge: w.badge,
         hitLevel: w.hitLevel,
         nearestLevel: w.nearestLevel,
+        tieredWatch: w.tieredWatch,
         asOfEma200: w.asOfEma200 ? Number(w.asOfEma200.toFixed(2)) : null,
         asOfEma200Time: fmtUtc8(w.asOfEma200Time),
         asOfLevelsCount: w.asOfLevels?.length || 0,
+        asOfTieredLevelsCount: w.asOfTieredLevels?.length || 0,
         asOfBLevelsCount: w.asOfBLevels?.length || 0,
       };
     };
     cases.btcHistoricalReplay = {
+      cutoffUtc8: fmtUtc8(watchCutoff),
       '12/16 20:00': pickWatch('2026-12-16T20:00:00+08:00'),
       '12/24 20:00': pickWatch('2026-12-24T20:00:00+08:00'),
       '12/25 16:00': pickWatch('2026-12-25T16:00:00+08:00'),
     };
   }
 
-  // 2) SOL 60.365
+  // 2) SOL 60.365（严格截止至已收盘 4H <= min(2026-12-29 16:00 UTC+8, endTsCap)，严禁传 Infinity 引入未收盘 4H）
   if (datasets.SOL) {
-    const s = datasets.SOL['4h'];
-    const v10 = detectMajor4hLevels(s, Infinity, 'SOL');
-    const tr = detectTiered4hLevels(s, Infinity, 'SOL');
-    cases.sol60365 = {
-      v10Has60365: v10.some((l) => Math.abs(l.price - 60.365) < 0.2),
-      v10Far6986: v10.some((l) => Math.abs(l.price - 69.8633) < 0.2),
-      tieredFormalMatch: tr.formalLevels.find((l) => Math.abs(l.price - 60.365) < 0.2) || null,
-      tieredBMatch: tr.bLevels.find((l) => Math.abs(l.price - 60.365) < 0.2) || null,
-      tieredFarCount: tr.formalLevels.filter((l) => !l.isRangeExtreme && l.distSpot > 0.12).length,
-    };
+    const solCutoff = caseCutoff('2026-12-29T16:00:00+08:00');
+    const s = closed4hUpTo(datasets.SOL['4h'], solCutoff);
+    if (s.length < 40) {
+      cases.sol60365 = { verifiable: false, cutoffUtc8: fmtUtc8(solCutoff), reason: 'insufficient_closed_4h_bars' };
+    } else {
+      const v10 = detectMajor4hLevels(s, solCutoff, 'SOL');
+      const tr = detectTiered4hLevels(s, solCutoff, 'SOL');
+      const formalMatch = tr.formalLevels.find((l) => Math.abs(l.price - 60.365) < 0.2) || null;
+      const bMatch = tr.bLevels.find((l) => Math.abs(l.price - 60.365) < 0.2) || null;
+      cases.sol60365 = {
+        verifiable: true,
+        cutoffUtc8: fmtUtc8(solCutoff),
+        lastClosed4hOpenUtc8: fmtUtc8(s[s.length - 1].time),
+        lastClosed4hCloseUtc8: fmtUtc8(s[s.length - 1].time + 14400),
+        v10Has60365: v10.some((l) => Math.abs(l.price - 60.365) < 0.2),
+        v10Far6986: v10.some((l) => Math.abs(l.price - 69.8633) < 0.2),
+        tieredFormalMatch: formalMatch ? {
+          code: formalMatch.code,
+          tier: formalMatch.tier,
+          role: formalMatch.role,
+          kind: formalMatch.kind,
+          flipStatus: formalMatch.flipStatus,
+          price: formalMatch.price,
+          bandLow: formalMatch.bandLow,
+          bandHigh: formalMatch.bandHigh,
+          firstFormalTime: formalMatch.firstFormalTime,
+          firstCandidateTime: formalMatch.firstCandidateTime,
+        } : null,
+        tieredBMatch: bMatch ? {
+          code: bMatch.code,
+          tier: bMatch.tier,
+          role: bMatch.role,
+          price: bMatch.price,
+          dropReason: bMatch.dropReason,
+        } : null,
+        tieredFarCount: tr.formalLevels.filter((l) => !l.isRangeExtreme && l.distSpot > 0.12).length,
+      };
+    }
   }
 
-  // 3) XAU 3586.27
+  // 3) XAU 3586.27（严格截止至已收盘 4H <= min(2026-12-29 16:00 UTC+8, endTsCap)）
   if (datasets.XAU) {
-    const x = datasets.XAU['4h'];
-    const v10 = detectMajor4hLevels(x, Infinity, 'XAU');
-    const tr = detectTiered4hLevels(x, Infinity, 'XAU');
-    const hitB = tr.bLevels.find((l) => Math.abs(l.price - 3586.2667) < 2);
-    const hitF = tr.formalLevels.find((l) => Math.abs(l.price - 3586.2667) < 2);
-    cases.xau3586 = {
-      v10Has3586: v10.some((l) => Math.abs(l.price - 3586.2667) < 2),
-      tieredFormalHas3628: tr.formalLevels.some((l) => Math.abs(l.price - 3628.1857) < 2),
-      tieredFormalMatch: hitF ? { code: hitF.code, tier: hitF.tier, price: hitF.price } : null,
-      tieredBMatch: hitB ? { code: hitB.code, tier: hitB.tier, price: hitB.price, touchCount: hitB.touchCount, dropReason: hitB.dropReason, observationOnly: hitB.observationOnly } : null,
-    };
+    const xauCutoff = caseCutoff('2026-12-29T16:00:00+08:00');
+    const x = closed4hUpTo(datasets.XAU['4h'], xauCutoff);
+    if (x.length < 40) {
+      cases.xau3586 = { verifiable: false, cutoffUtc8: fmtUtc8(xauCutoff), reason: 'insufficient_closed_4h_bars' };
+    } else {
+      const v10 = detectMajor4hLevels(x, xauCutoff, 'XAU');
+      const tr = detectTiered4hLevels(x, xauCutoff, 'XAU');
+      const hitB = tr.bLevels.find((l) => Math.abs(l.price - 3586.2667) < 2);
+      const hitF = tr.formalLevels.find((l) => Math.abs(l.price - 3586.2667) < 2);
+      cases.xau3586 = {
+        verifiable: true,
+        cutoffUtc8: fmtUtc8(xauCutoff),
+        lastClosed4hOpenUtc8: fmtUtc8(x[x.length - 1].time),
+        lastClosed4hCloseUtc8: fmtUtc8(x[x.length - 1].time + 14400),
+        v10Has3586: v10.some((l) => Math.abs(l.price - 3586.2667) < 2),
+        tieredFormalHas3628: tr.formalLevels.some((l) => Math.abs(l.price - 3628.1857) < 2),
+        tieredFormalMatch: hitF ? {
+          code: hitF.code,
+          tier: hitF.tier,
+          role: hitF.role,
+          price: hitF.price,
+          firstFormalTime: hitF.firstFormalTime,
+          firstCandidateTime: hitF.firstCandidateTime,
+        } : null,
+        tieredBMatch: hitB ? {
+          code: hitB.code,
+          tier: hitB.tier,
+          role: hitB.role,
+          price: hitB.price,
+          bandLow: hitB.bandLow,
+          bandHigh: hitB.bandHigh,
+          touchCount: hitB.touchCount,
+          dropReason: hitB.dropReason,
+          observationOnly: hitB.observationOnly,
+          firstFormalTime: hitB.firstFormalTime,
+          firstCandidateTime: hitB.firstCandidateTime,
+        } : null,
+      };
+    }
   }
 
-  // 4) HYPE 68.0615
+  // 4) HYPE 68.0615（每时间点均严格受 capTs 约束）
   if (datasets.HYPE) {
     const h = datasets.HYPE['4h'];
     const snaps = [];
     for (const hh of ['00:00', '04:00', '16:00']) {
-      const ts = Math.floor(Date.parse(`2026-12-29T${hh}:00+08:00`) / 1000);
-      const v10 = detectMajor4hLevels(h, ts, 'HYPE').find((l) => Math.abs(l.price - 68.0615) < 0.2);
-      const tr = detectTiered4hLevels(h, ts, 'HYPE');
+      const ts = caseCutoff(`2026-12-29T${hh}:00+08:00`);
+      const ch = closed4hUpTo(h, ts);
+      if (ch.length < 40) {
+        snaps.push({ closeTime: `2026-12-29 ${hh}`, verifiable: false, reason: 'insufficient_closed_4h_bars' });
+        continue;
+      }
+      const v10 = detectMajor4hLevels(ch, ts, 'HYPE').find((l) => Math.abs(l.price - 68.0615) < 0.2);
+      const tr = detectTiered4hLevels(ch, ts, 'HYPE');
       const tf = tr.formalLevels.find((l) => Math.abs(l.price - 68.0615) < 0.2);
       const tb = tr.bLevels.find((l) => Math.abs(l.price - 68.0615) < 0.2);
       const tl = tf || tb;
       snaps.push({
         closeTime: `2026-12-29 ${hh}`,
+        verifiable: true,
+        lastClosed4hCloseUtc8: fmtUtc8(ch[ch.length - 1].time + 14400),
         v10: v10 ? { role: v10.role, kind: v10.kind, highCount: v10.highCount, lowCount: v10.lowCount } : null,
         tiered: tl ? { code: tl.code, tier: tl.tier, role: tl.role, kind: tl.kind, flipStatus: tl.flipStatus, dropReason: tl.dropReason || null } : null,
       });
@@ -415,25 +504,42 @@ function inspectNamedCases(datasets) {
     cases.hype6806 = snaps;
   }
 
-  // 5) XAG 43.0817
+  // 5) XAG 43.0817（严格截止至已收盘 4H <= min(2026-12-29 16:00 UTC+8, endTsCap)）
   if (datasets.XAG) {
-    const g = datasets.XAG['4h'];
-    const tr = detectTiered4hLevels(g, Infinity, 'XAG');
-    const lv = tr.formalLevels.find((l) => Math.abs(l.price - 43.0817) < 0.1);
-    cases.xag4308 = lv ? {
-      code: lv.code,
-      tier: lv.tier,
-      role: lv.role,
-      flipStatus: lv.flipStatus,
-      price: lv.price,
-      bandLow: lv.bandLow,
-      bandHigh: lv.bandHigh,
-      bandWidthPct: lv.bandWidthPct,
-      centerToBandLowPct: lv.centerToBandLowPct,
-      centerToBandHighPct: lv.centerToBandHighPct,
-      touchCount: lv.touchCount,
-      firstVisible: fmtUtc8(lv.firstVisibleTime),
-    } : null;
+    const xagCutoff = caseCutoff('2026-12-29T16:00:00+08:00');
+    const g = closed4hUpTo(datasets.XAG['4h'], xagCutoff);
+    if (g.length < 40) {
+      cases.xag4308 = { verifiable: false, cutoffUtc8: fmtUtc8(xagCutoff), reason: 'insufficient_closed_4h_bars' };
+    } else {
+      const tr = detectTiered4hLevels(g, xagCutoff, 'XAG');
+      const lv = tr.formalLevels.find((l) => Math.abs(l.price - 43.0817) < 0.1);
+      cases.xag4308 = lv ? {
+        verifiable: true,
+        cutoffUtc8: fmtUtc8(xagCutoff),
+        lastClosed4hOpenUtc8: fmtUtc8(g[g.length - 1].time),
+        lastClosed4hCloseUtc8: fmtUtc8(g[g.length - 1].time + 14400),
+        code: lv.code,
+        tier: lv.tier,
+        role: lv.role,
+        flipStatus: lv.flipStatus,
+        price: lv.price,
+        bandLow: lv.bandLow,
+        bandHigh: lv.bandHigh,
+        bandWidthPct: lv.bandWidthPct,
+        centerToBandLowPct: lv.centerToBandLowPct,
+        centerToBandHighPct: lv.centerToBandHighPct,
+        touchCount: lv.touchCount,
+        firstFormalTime: lv.firstFormalTime,
+        firstCandidateTime: lv.firstCandidateTime,
+        firstVisible: fmtUtc8(lv.firstVisibleTime),
+      } : {
+        verifiable: true,
+        cutoffUtc8: fmtUtc8(xagCutoff),
+        lastClosed4hOpenUtc8: fmtUtc8(g[g.length - 1].time),
+        lastClosed4hCloseUtc8: fmtUtc8(g[g.length - 1].time + 14400),
+        matched: false,
+      };
+    }
   }
 
   return cases;
@@ -457,13 +563,14 @@ async function main() {
   for (const sym of symbols) {
     const t0 = Date.now();
     const data = await loadSymbolData(sym, dir, Boolean(args.fetch), endMs);
-    datasets[sym] = data;
 
     const c4 = data['4h'].filter((b) => b.time + 14400 <= endTsCap);
     const c1 = data['1h'].filter((b) => b.time + 3600 <= endTsCap);
     const c15 = data['15m'].filter((b) => b.time + 900 <= endTsCap);
     const last15Close = c15.length ? c15[c15.length - 1].time + 900 : endTsCap;
     const tf = { '4h': c4, '1h': c1, '15m': c15 };
+    // 严格仅将已收盘且受 endTsCap 截断的数据写入 datasets，彻底隔绝未收盘 K 线流入样例检查
+    datasets[sym] = tf;
 
     const quality = analyze4hQuality(c4, sym, startTs, last15Close);
     const scanOptsBase = {
@@ -492,6 +599,12 @@ async function main() {
         bars4h: c4.length,
         bars1h: c1.length,
         bars15m: c15.length,
+        firstOpen4hUtc8: c4.length ? fmtUtc8(c4[0].time) : null,
+        lastClose4hUtc8: c4.length ? fmtUtc8(c4[c4.length - 1].time + 14400) : null,
+        firstOpen1hUtc8: c1.length ? fmtUtc8(c1[0].time) : null,
+        lastClose1hUtc8: c1.length ? fmtUtc8(c1[c1.length - 1].time + 3600) : null,
+        firstOpen15mUtc8: c15.length ? fmtUtc8(c15[0].time) : null,
+        lastClose15mUtc8: c15.length ? fmtUtc8(c15[c15.length - 1].time + 900) : null,
         startUtc8: fmtUtc8(startTs),
         endUtc8: fmtUtc8(last15Close),
       },
@@ -502,7 +615,8 @@ async function main() {
       elapsedMs: Date.now() - t0,
     };
     console.log(
-      `[${sym}] ${((Date.now() - t0) / 1000).toFixed(1)}s | flicker ${quality.v10Flickers}->${quality.tierFlickers} | roleErr ${quality.v10RoleMislab}->${quality.tierRoleMislab} | nearMiss ${quality.v10NearMiss}->F:${quality.tierFormalNearMiss}/F+B:${quality.tierWithBNearMiss}`
+      `[${sym}] ${((Date.now() - t0) / 1000).toFixed(1)}s | bars 4h=${c4.length} 1h=${c1.length} 15m=${c15.length}`
+      + ` | flicker ${quality.v10Flickers}->${quality.tierFlickers} | roleErr ${quality.v10RoleMislab}->${quality.tierRoleMislab} | nearMiss ${quality.v10NearMiss}->F:${quality.tierFormalNearMiss}/F+B:${quality.tierWithBNearMiss}`
       + ` | Formal ${v10F.length}(${perSymbol[sym].v10.formal.totalPnlU}U PF ${perSymbol[sym].v10.formal.profitFactor})->${tierF.length}(${perSymbol[sym].tiered.formal.totalPnlU}U PF ${perSymbol[sym].tiered.formal.profitFactor})`
       + ` | Probe ${v10P.length}(${perSymbol[sym].v10.probe.totalPnlU}U)->${tierP.length}(${perSymbol[sym].tiered.probe.totalPnlU}U)`
     );
@@ -539,7 +653,7 @@ async function main() {
       tiered: { total: summarizeTrack([...allTierFormal, ...allTierProbe]), formal: summarizeTrack(allTierFormal), probe: summarizeTrack(allTierProbe) },
     },
     perSymbol,
-    namedCases: inspectNamedCases(datasets),
+    namedCases: inspectNamedCases(datasets, endTsCap),
   };
 
   console.log('\n=== 7-SYMBOL AGGREGATE ===');
@@ -555,7 +669,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

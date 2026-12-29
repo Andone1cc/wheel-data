@@ -21,10 +21,13 @@ import {
   evaluateV2Candidate,
   extractRaw4hLevelCandidates,
   inspectClosedSetup,
+  resumeTiered4hHistory,
   scanLiveForwardTrades,
+  serializeTiered4hCheckpoint,
   stepTiered4hLevels,
 } from './src/cryptoQuant.js';
-import { resolveDisplayKeyLevels } from './src/cryptoSnapshot.mjs';
+import { resolveDisplayKeyLevels, resolveWatchView } from './src/cryptoSnapshot.mjs';
+import { inspectNamedCases } from './research/quant03-backtest.mjs';
 
 function makeSynthetic4h(count = 280, seed = 303) {
   let s = seed >>> 0;
@@ -59,22 +62,32 @@ function makeSynthetic4h(count = 280, seed = 303) {
   assert.ok(base.bLevels.length <= 4, 'QUANT-03: B 级观察位最多 4 条');
 
   for (const lv of [...base.formalLevels, ...base.bLevels]) {
-    assert.ok(Number.isFinite(lv.firstCandidateTime), 'QUANT-03: 关键位必须带候选确认时间 firstCandidateTime');
-    assert.ok(Number.isFinite(lv.firstVisibleTime), 'QUANT-03: 关键位必须带首次可见时间 firstVisibleTime');
-    assert.ok(lv.firstCandidateTime <= closeTs, `QUANT-03: firstCandidateTime(${lv.firstCandidateTime}) 不得晚于当前收盘(${closeTs})`);
-    assert.ok(lv.firstVisibleTime <= closeTs, `QUANT-03: firstVisibleTime(${lv.firstVisibleTime}) 不得晚于当前收盘(${closeTs})`);
+    assert.ok(Number.isFinite(lv.windowCandidateTime), 'QUANT-03: 关键位必须带窗内候选确认时间 windowCandidateTime');
+    assert.ok(lv.windowCandidateTime <= closeTs, `QUANT-03: windowCandidateTime(${lv.windowCandidateTime}) 不得晚于当前收盘(${closeTs})`);
     assert.ok(Number.isFinite(lv.bandLow) && Number.isFinite(lv.bandHigh), 'QUANT-03: 必须包含形成区间');
     assert.ok(lv.bandLow <= lv.price + 1e-3 && lv.bandHigh >= lv.price - 1e-3, 'QUANT-03: 中心价应位于形成区间内');
     assert.ok(['range_extreme', 'range_extreme_single', 'multi_cluster', 'single_pivot'].includes(lv.source), `QUANT-03: 非法来源 ${lv.source}`);
     assert.ok(['confirmed_flip', 'breakout_pending', 'none'].includes(lv.flipStatus), `QUANT-03: 非法 flipStatus ${lv.flipStatus}`);
     if (lv.tier === 'B') {
+      assert.equal(lv.formalTimeStatus, 'observation_only', 'QUANT-03: B 级 formalTimeStatus 应为 observation_only');
       assert.equal(lv.firstFormalTime, null, 'QUANT-03: B 级 firstFormalTime 必须为 null');
+      assert.ok(Number.isFinite(lv.firstCandidateTime) && lv.firstCandidateTime <= closeTs, 'QUANT-03: B 级 firstCandidateTime 必须合法且 <= closeTs');
       assert.equal(lv.firstVisibleTime, lv.firstCandidateTime, 'QUANT-03: B 级 firstVisibleTime 应等于候选确认时间');
       assert.equal(lv.observationOnly, true, 'QUANT-03: B 级必须标记 observationOnly=true');
       assert.equal(lv.canEnterFormal, false, 'QUANT-03: B 级必须标记 canEnterFormal=false');
       assert.ok(['spacing', 'slot_limit', 'confirmation'].includes(lv.dropReason), `QUANT-03: 非法 B 级落选原因 ${lv.dropReason}`);
+    } else if (lv.formalTimeStatus === 'window_truncated') {
+      assert.equal(lv.firstFormalTime, null, 'QUANT-03: 起点延续的 window_truncated 正式位 firstFormalTime 必须为 null');
+      assert.equal(lv.firstCandidateTime, null, 'QUANT-03: 起点延续的 window_truncated 正式位 firstCandidateTime 必须为 null');
+      assert.equal(lv.firstVisibleTime, null, 'QUANT-03: 起点延续的 window_truncated 正式位 firstVisibleTime 必须为 null');
+      assert.equal(lv.stability.retainedBars, null, 'QUANT-03: window_truncated 正式位 retainedBars 必须为 null');
+      assert.equal(lv.stability.seededAtOrigin, true, 'QUANT-03: window_truncated 正式位 seededAtOrigin 必须为 true');
+      assert.equal(lv.observationOnly, false, 'QUANT-03: S/A 正式位 observationOnly 应为 false');
+      assert.equal(lv.canEnterFormal, true, 'QUANT-03: S/A 正式位 canEnterFormal 应为 true');
     } else {
-      assert.ok(Number.isFinite(lv.firstFormalTime), 'QUANT-03: S/A 正式位必须带 firstFormalTime');
+      assert.equal(lv.formalTimeStatus, 'exact', 'QUANT-03: 窗内新入选 S/A 正式位 formalTimeStatus 应为 exact');
+      assert.ok(Number.isFinite(lv.firstCandidateTime) && lv.firstCandidateTime <= closeTs, 'QUANT-03: exact 正式位必须带合法 firstCandidateTime');
+      assert.ok(Number.isFinite(lv.firstFormalTime), 'QUANT-03: exact S/A 正式位必须带 firstFormalTime');
       assert.ok(lv.firstCandidateTime <= lv.firstFormalTime && lv.firstFormalTime <= closeTs, 'QUANT-03: 正式位必须满足 firstCandidateTime <= firstFormalTime <= closeTs');
       assert.equal(lv.firstVisibleTime, lv.firstFormalTime, 'QUANT-03: 正式位 firstVisibleTime 必须等于 firstFormalTime，绝不早于正式入选');
       assert.equal(lv.observationOnly, false, 'QUANT-03: S/A 正式位 observationOnly 应为 false');
@@ -114,7 +127,10 @@ function makeSynthetic4h(count = 280, seed = 303) {
     let resumed = null;
     for (let end = splitLen + 1; end <= bars.length; end += 1) {
       const ts = bars[end - 1].time + 14400;
-      resumed = detectTiered4hLevels(bars.slice(0, end), ts, 'ETH', { prevFormal: restoredFormal });
+      resumed = detectTiered4hLevels(bars.slice(0, end), ts, 'ETH', {
+        prevFormal: restoredFormal,
+        originCloseTs: midSnap.meta.originCloseTs,
+      });
       restoredFormal = resumed.formalLevels;
     }
     assert.deepEqual(resumed, fullHist.latest, `QUANT-03: 跨 48 根边界断点（splitLen=${splitLen}）恢复必须与持续运行 100% 一致`);
@@ -381,17 +397,32 @@ function makeSynthetic4h(count = 280, seed = 303) {
   assert.ok(!resInv.formalLevels.some((l) => Math.abs(l.price - 55000) < 1), 'QUANT-03: 失效关键位必须立即从正式位移除');
 }
 
-// ── 7. v10 默认路径隔离 + 历史观察快照因果 + cryptoQuant 无浏览器全局 ──
+// ── 7. v10 默认路径零三级开销 + opt-in 三级历史观察快照因果 + cryptoQuant 无浏览器全局 ──
 {
   const bars4 = makeSynthetic4h(260, 424);
-  const an4 = analyzeSingleTimeframe(bars4, '4h', { nowSec: bars4[240].time + 14400 });
-  assert.ok(an4.tieredLevels4h && Array.isArray(an4.tieredLevels4h.formalLevels), 'QUANT-03: analyzeSingleTimeframe(4h) 应附带只读 tieredLevels4h');
-  const cmp = compareTiered4hLevels(an4.majorLevels4h, an4.tieredLevels4h);
+  const nowSec = bars4[240].time + 14400;
+
+  // 7a) 默认 v10（未显式开启 includeTiered）：必须跳过三级重放（tieredLevels4h === null 且 watchSignals4h 不做三级计算）
+  const an4Default = analyzeSingleTimeframe(bars4, '4h', { nowSec });
+  assert.equal(an4Default.tieredLevels4h, null, 'QUANT-03: 默认 v10 analyzeSingleTimeframe(4h) 不得产生三级重放开销');
+  for (const w of an4Default.watchSignals4h || []) {
+    assert.equal(w.asOfTieredLevels, null, 'QUANT-03: 默认 v10 观察点不应额外重放 asOfTieredLevels');
+    assert.equal(w.tieredWatch, null, 'QUANT-03: 默认 v10 观察点不应额外重放 tieredWatch');
+  }
+
+  // 7b) opt-in includeTiered: true：单次构建 buildTiered4hHistory 并共享给 tieredLevels4h 与 watchSignals4h
+  const an4Tiered = analyzeSingleTimeframe(bars4, '4h', { nowSec, includeTiered: true });
+  assert.ok(an4Tiered.tieredLevels4h && Array.isArray(an4Tiered.tieredLevels4h.formalLevels), 'QUANT-03: opt-in analyzeSingleTimeframe(4h) 应附带只读 tieredLevels4h');
+  const cmp = compareTiered4hLevels(an4Tiered.majorLevels4h, an4Tiered.tieredLevels4h);
   assert.equal(typeof cmp.sameFormal, 'boolean', 'QUANT-03: compareTiered4hLevels 应返回结构化差异');
 
-  const watches = detect4hWatchSignals(bars4, an4.osc, an4.ema200, null, bars4[240].time + 14400);
-  for (const w of watches) {
-    assert.ok(Array.isArray(w.asOfBLevels), 'QUANT-03: 历史观察点应冻结因果 asOfBLevels');
+  for (const w of an4Tiered.watchSignals4h || []) {
+    assert.ok(Array.isArray(w.asOfTieredLevels), 'QUANT-03: 三级历史观察点应冻结因果 asOfTieredLevels');
+    assert.ok(Array.isArray(w.asOfBLevels), 'QUANT-03: 三级历史观察点应冻结因果 asOfBLevels');
+    assert.ok(w.tieredWatch && typeof w.tieredWatch.badge === 'string', 'QUANT-03: 三级历史观察点应独立计算 tieredWatch 共振口径');
+    if (w.tieredWatch.hitLevel && w.tieredWatch.hitLevel.role !== 'EMA200') {
+      assert.notEqual(w.tieredWatch.hitLevel.tier, 'B', 'QUANT-03: B 级观察位严禁触发 tieredWatch 共振命中');
+    }
     for (const b of w.asOfBLevels) {
       assert.ok(b.firstVisibleTime <= w.startTime, 'QUANT-03: 历史观察点 asOfBLevels.firstVisibleTime 不得晚于波段起点');
       assert.equal(b.canEnterFormal, false, 'QUANT-03: 历史观察点 B 级不可进正式单');
@@ -561,5 +592,177 @@ function makeSynthetic4h(count = 280, seed = 303) {
   assert.deepEqual(tieredHist.bLevels.map((l) => [l.code, l.price]), [['B1', 48697.17]]);
 }
 
-console.log('✓ QUANT-03: 固定起点持续/冷启动/跨48根分段等价、双时间戳语义、B级硬拦截、角色死区、远近配额与双视图分离自检通过');
+// ── 10. 长窄箱体窗口边界一致性（box-regression）+ 滚动窗口前进 + 持久化检查点续算与降级回退 ──
+{
+  // 10a) 1100 / 800 / 600 根长窄箱体：持续保留的老位必须诚实标为 window_truncated，且三长度的 formalLevels 与 bLevels 完全位级一致
+  const H4 = 14400;
+  const start = 1760000000 - (1760000000 % H4);
+  const boxBars = [];
+  for (let i = 0; i < 1105; i += 1) {
+    const c = 100 + 5 * Math.sin((i * Math.PI) / 9);
+    boxBars.push({ time: start + i * H4, open: c, high: c + 0.3, low: c - 0.3, close: c, volume: 100 });
+  }
+  const b1100 = boxBars.slice(0, 1100);
+  const r1100 = detectTiered4hLevels(b1100.slice(-1100), Infinity, 'BTC');
+  const r800 = detectTiered4hLevels(b1100.slice(-800), Infinity, 'BTC');
+  const r600 = detectTiered4hLevels(b1100.slice(-600), Infinity, 'BTC');
+  assert.ok(r1100.formalLevels.length >= 2, 'QUANT-03: 长窄箱体应识别出上下沿正式位');
+  assert.deepEqual(r800.formalLevels, r1100.formalLevels, 'QUANT-03: 800 根截断窗口与 1100 根长箱体的 formalLevels（含时间戳与保留状态）必须完全一致');
+  assert.deepEqual(r600.formalLevels, r1100.formalLevels, 'QUANT-03: 600 根截断窗口与 1100 根长箱体的 formalLevels（含时间戳与保留状态）必须完全一致');
+  assert.deepEqual(r800.bLevels, r1100.bLevels, 'QUANT-03: 800 根与 1100 根长箱体 bLevels 必须完全一致');
+  assert.deepEqual(r600.bLevels, r1100.bLevels, 'QUANT-03: 600 根与 1100 根长箱体 bLevels 必须完全一致');
+  for (const lv of r1100.formalLevels) {
+    assert.equal(lv.formalTimeStatus, 'window_truncated', 'QUANT-03: 长箱体自窗口起点延续至今的老位应标记 window_truncated');
+    assert.equal(lv.firstFormalTime, null, 'QUANT-03: window_truncated 老位 firstFormalTime 必须为 null（不伪造窗口起点）');
+    assert.equal(lv.firstCandidateTime, null, 'QUANT-03: window_truncated 老位 firstCandidateTime 必须为 null');
+    assert.equal(lv.firstVisibleTime, null, 'QUANT-03: window_truncated 老位 firstVisibleTime 必须为 null');
+    assert.equal(lv.stability.retainedBars, null, 'QUANT-03: window_truncated 老位 retainedBars 必须为 null');
+    assert.equal(lv.stability.seededAtOrigin, true, 'QUANT-03: window_truncated 老位 seededAtOrigin 必须为 true');
+    assert.ok(Number.isFinite(lv.windowCandidateTime), 'QUANT-03: window_truncated 老位应保留当前 220 根窗内 windowCandidateTime');
+  }
+
+  // 10b) 滚动窗口前进 5 根（1105 根全量 vs 滚动末尾 600 根）：正式位与 B 级位仍 100% 一致
+  const full1105 = detectTiered4hLevels(boxBars, Infinity, 'BTC');
+  const rolling600 = detectTiered4hLevels(boxBars.slice(-600), Infinity, 'BTC');
+  assert.deepEqual(rolling600.formalLevels, full1105.formalLevels, 'QUANT-03: 滚动 600 根窗口前进后必须与全量 1105 根 formalLevels 一致');
+  assert.deepEqual(rolling600.bLevels, full1105.bLevels, 'QUANT-03: 滚动 600 根窗口前进后必须与全量 1105 根 bLevels 一致');
+
+  // 10c) 持久化检查点续算（serializeTiered4hCheckpoint + resumeTiered4hHistory）及损坏/缺失检查点确定性降级
+  const trendBars = makeSynthetic4h(420, 888);
+  const fullRun = buildTiered4hHistory(trendBars, Infinity, 'BTC');
+  const cpCloseTs = trendBars[299].time + H4;
+  const cpState = fullRun.byCloseTs.get(cpCloseTs);
+  const serialized = JSON.parse(JSON.stringify(serializeTiered4hCheckpoint(cpState, 'BTC')));
+  assert.equal(serialized.version, 1, 'QUANT-03: 检查点版本号应为 1');
+  assert.equal(serialized.asOfCloseTs, cpCloseTs);
+
+  // 在裁剪后的较短窗口（末尾 360 根，只要检查点前覆盖 >= 220 根）续算，应与全量 420 根 100% 位级一致
+  const resumedShort = resumeTiered4hHistory(trendBars.slice(-360), serialized, Infinity, 'BTC');
+  assert.equal(resumedShort.mode, 'resumed_checkpoint', 'QUANT-03: 合法检查点应走增量续算路径');
+  assert.equal(resumedShort.resumedFromCheckpoint, true);
+  assert.deepEqual(resumedShort.latest, fullRun.latest, 'QUANT-03: 合法检查点续算结果必须与全量连续运行 100% 位级一致');
+
+  // 缺失 / 损坏 / 版本不匹配 / 过时检查点必须确定性回退至冷启动 buildTiered4hHistory
+  const coldExpected = buildTiered4hHistory(trendBars.slice(-360), Infinity, 'BTC');
+  for (const badCp of [null, { version: 99, asOfCloseTs: cpCloseTs, formalLevels: [] }, { version: 1, asOfCloseTs: cpCloseTs, formalLevels: [{ price: -1 }] }, { version: 1, asOfCloseTs: 123456, formalLevels: [] }]) {
+    const fb = resumeTiered4hHistory(trendBars.slice(-360), badCp, Infinity, 'BTC');
+    assert.equal(fb.mode, 'cold_fallback', 'QUANT-03: 无效检查点必须走冷启动回退');
+    assert.equal(fb.resumedFromCheckpoint, false);
+    assert.deepEqual(fb.latest, coldExpected.latest, 'QUANT-03: 检查点降级回退必须与冷启动 buildTiered4hHistory 完全一致');
+  }
+}
+
+// ── 11. 三级历史观察共振口径隔离（resolveWatchView + 禁止沿用 v10 编号 + B 级严禁触发共振）──
+{
+  // 11a) 复现 BTC 12/24 20:00 分歧场景：v10 命中 换2(49822.95)，三级视图中 换1=49822.95 而 换2=46270.47（差 7.13%）
+  const divergentWatch = {
+    id: 'W4H_1798113600_BEAR',
+    side: 'BEAR',
+    confirmedAt: 1798142400,
+    hasLevel: true,
+    hitLevel: { code: '换2', kind: '支阻互换', role: 'FLIP', price: 49822.95, distPct: 0.15, shortfallPct: -0.15 },
+    nearestLevel: null,
+    badge: '★换2+超买',
+    tieredWatch: {
+      hasLevel: true,
+      hitLevel: { code: '换1', kind: '支阻互换', role: 'FLIP', tier: 'A', price: 49822.95, distPct: 0.15, shortfallPct: -0.15 },
+      nearestLevel: null,
+      badge: '★换1+超买',
+    },
+  };
+  const v10W = resolveWatchView(divergentWatch, 'v10');
+  assert.equal(v10W.badge, '★换2+超买');
+  assert.equal(v10W.hitLevel.code, '换2');
+
+  const tieredW = resolveWatchView(divergentWatch, 'tiered');
+  assert.equal(tieredW.badge, '★换1+超买', 'QUANT-03: 三级视图观察徽章必须显示三级编号 换1，严禁沿用 v10 的 换2');
+  assert.equal(tieredW.hitLevel.code, '换1');
+  assert.equal(tieredW.hitLevel.tier, 'A');
+
+  // 11b) 若某观察点缺失 tieredWatch，三级视图绝不回退读取 v10 的 hitLevel/badge
+  const noTieredWatch = { ...divergentWatch, tieredWatch: null };
+  const safeFallback = resolveWatchView(noTieredWatch, 'tiered');
+  assert.equal(safeFallback.hasLevel, false, 'QUANT-03: 缺失 tieredWatch 时三级视图严禁回退 v10 命中');
+  assert.equal(safeFallback.hitLevel, null);
+  assert.equal(safeFallback.badge, '超买');
+
+  // 11c) detect4hWatchSignals(includeTiered: true) 中即使传入含 B 级的快照，B 级也绝不可触发 tieredWatch.hitLevel
+  const bars = makeSynthetic4h(260, 515);
+  const nowSec = bars[250].time + 14400;
+  const an4 = analyzeSingleTimeframe(bars, '4h', { nowSec, includeTiered: true });
+  for (const w of an4.watchSignals4h || []) {
+    if (w.tieredWatch?.hitLevel && w.tieredWatch.hitLevel.role !== 'EMA200') {
+      assert.ok(w.tieredWatch.hitLevel.tier === 'S' || w.tieredWatch.hitLevel.tier === 'A', 'QUANT-03: tieredWatch.hitLevel 只能来自 S/A 正式位');
+      const matchedInFormal = (w.asOfTieredLevels || []).some(
+        (lv) => lv.code === w.tieredWatch.hitLevel.code && Math.abs(lv.price - w.tieredWatch.hitLevel.price) < 1e-6
+      );
+      assert.ok(matchedInFormal, 'QUANT-03: tieredWatch.hitLevel 编号与价格必须严格匹配 asOfTieredLevels');
+    }
+  }
+}
+
+// ── 12. research/quant03-backtest.mjs inspectNamedCases 严格收盘截断与未收盘 4H 突变免疫（SOL / XAU / XAG）──
+{
+  const H4 = 14400;
+  const close1600 = Math.floor(Date.parse('2026-12-29T16:00:00+08:00') / 1000);
+  const endCap1845 = Math.floor(Date.parse('2026-12-29T18:45:00+08:00') / 1000);
+  const buildSeriesEndingAt1600 = (basePrice, amp, count = 240) => {
+    const firstOpen = close1600 - count * H4;
+    const out = [];
+    for (let i = 0; i < count; i += 1) {
+      const mid = basePrice + amp * Math.sin(i / 5.5) + amp * 0.4 * Math.cos(i / 13.0);
+      out.push({
+        time: firstOpen + i * H4,
+        open: mid * 0.999,
+        high: mid * 1.008,
+        low: mid * 0.992,
+        close: mid,
+        volume: 100,
+      });
+    }
+    return out;
+  };
+  const cleanDatasets = {
+    SOL: { '4h': buildSeriesEndingAt1600(60.365, 2.2) },
+    XAU: { '4h': buildSeriesEndingAt1600(3586.27, 45) },
+    XAG: { '4h': buildSeriesEndingAt1600(43.0817, 1.4) },
+  };
+  const baseCases = inspectNamedCases(cleanDatasets, endCap1845);
+  assert.equal(baseCases.sol60365.verifiable, true);
+  assert.equal(baseCases.xau3586.verifiable, true);
+  assert.equal(baseCases.xag4308.verifiable, true);
+  assert.equal(baseCases.sol60365.lastClosed4hCloseUtc8, '2026-12-29 16:00');
+  assert.equal(baseCases.xau3586.lastClosed4hCloseUtc8, '2026-12-29 16:00');
+  assert.equal(baseCases.xag4308.lastClosed4hCloseUtc8, '2026-12-29 16:00');
+
+  // 追加一根 16:00 开盘（20:00 才收盘）的未收盘 4H K 线并剧烈突变，再加 2 根未来 K 线
+  const mutateWithUnclosedAndFuture = (bars, mult) => {
+    const last = bars[bars.length - 1];
+    return [
+      ...bars,
+      { time: close1600, open: last.close, high: last.close * mult * 1.06, low: last.close * mult * 0.94, close: last.close * mult, volume: 999 },
+      { time: close1600 + H4, open: last.close * mult, high: last.close * mult * 1.1, low: last.close * mult * 0.9, close: last.close * mult * 1.04, volume: 999 },
+    ];
+  };
+  const mutatedDatasets = {
+    SOL: { '4h': mutateWithUnclosedAndFuture(cleanDatasets.SOL['4h'], 1.05) },
+    XAU: { '4h': mutateWithUnclosedAndFuture(cleanDatasets.XAU['4h'], 0.95) },
+    XAG: { '4h': mutateWithUnclosedAndFuture(cleanDatasets.XAG['4h'], 1.08) },
+  };
+  const mutatedCases = inspectNamedCases(mutatedDatasets, endCap1845);
+  assert.deepEqual(mutatedCases, baseCases, 'QUANT-03: inspectNamedCases 必须严格忽略未收盘 16:00->20:00 4H 突变与未来 K 线');
+
+  // 历史不足时显式标记 verifiable: false，不静默产出伪结果
+  const shortDatasets = {
+    SOL: { '4h': cleanDatasets.SOL['4h'].slice(-20) },
+    XAU: { '4h': cleanDatasets.XAU['4h'].slice(-20) },
+    XAG: { '4h': cleanDatasets.XAG['4h'].slice(-20) },
+  };
+  const shortCases = inspectNamedCases(shortDatasets, endCap1845);
+  assert.equal(shortCases.sol60365.verifiable, false, 'QUANT-03: 已收盘 4H 不足 40 根时 SOL 样例必须标记 verifiable=false');
+  assert.equal(shortCases.xau3586.verifiable, false, 'QUANT-03: 已收盘 4H 不足 40 根时 XAU 样例必须标记 verifiable=false');
+  assert.equal(shortCases.xag4308.verifiable, false, 'QUANT-03: 已收盘 4H 不足 40 根时 XAG 样例必须标记 verifiable=false');
+}
+
+console.log('✓ QUANT-03: 固定起点持续/冷启动/跨48根分段等价、长箱体窗口一致性、检查点续算、双时间戳、三级观察共振隔离、收盘截断与双视图分离自检通过');
 

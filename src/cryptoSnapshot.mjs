@@ -435,5 +435,44 @@ export function resolveDisplayKeyLevels({
   };
 }
 
+/**
+ * 严格按当前视图模式解析 4H 观察点的共振命中与徽章：
+ * - mode === 'v10'（默认）：始终返回 v10 生产口径（hasLevel / hitLevel / nearestLevel / badge），不混用三级编号。
+ * - mode === 'tiered'（隔离对照）：严格返回基于波段起点 asOfTieredLevels 计算的 tieredWatch 口径，
+ *   绝不沿用 v10 的 hitLevel.code（如 v10 换2 vs 三级 换1）；若缺 tieredWatch 则诚实返回无命中观察态，不回退 v10。
+ */
+export function resolveWatchView(watch, mode = 'v10') {
+  if (!watch) return null;
+  const viewMode = mode === 'tiered' ? 'tiered' : 'v10';
+  if (viewMode === 'tiered') {
+    const tw = watch.tieredWatch;
+    if (tw) {
+      return {
+        viewMode: 'tiered',
+        hasLevel: Boolean(tw.hasLevel),
+        hitLevel: tw.hitLevel || null,
+        nearestLevel: tw.nearestLevel || null,
+        badge: tw.badge,
+      };
+    }
+    const isOS = watch.side === 'BULL';
+    const rawBadge = isOS ? '超卖' : '超买';
+    return {
+      viewMode: 'tiered',
+      hasLevel: false,
+      hitLevel: null,
+      nearestLevel: null,
+      badge: watch.confirmedAt ? rawBadge : `形成中·${rawBadge}`,
+    };
+  }
+  return {
+    viewMode: 'v10',
+    hasLevel: Boolean(watch.hasLevel),
+    hitLevel: watch.hitLevel || null,
+    nearestLevel: watch.nearestLevel || null,
+    badge: watch.badge,
+  };
+}
+
 
 

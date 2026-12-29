@@ -1412,6 +1412,48 @@ html[data-mobile-crypto="1"] body {
   background: rgba(14, 165, 233, 0.1);
 }
 
+.crypto-nb-tiered-obs {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: rgba(20, 184, 166, 0.08);
+  border: 1px dashed rgba(20, 184, 166, 0.36);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.crypto-nb-tiered-obs em {
+  font-style: normal;
+  color: var(--dim);
+}
+
+.cw-source-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  margin-left: 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--dim);
+}
+
+.cw-source-tag.is-tiered {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+[data-theme="light"] .cw-source-tag.is-tiered {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+}
+
 .crypto-layers-menu label.is-disabled {
   opacity: 0.48;
   cursor: not-allowed;
