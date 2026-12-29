@@ -1,0 +1,28 @@
+name: QUANT-02 seven market replay
+on:
+  push:
+    branches: [research/quant02-check-379d7b7]
+    paths: ['research/multi.mjs','.github/workflows/quant02-replay.yml']
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [ETH, SOL, HYPE, BNB, XAU, XAG, BTC]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 187de7d533909d02e61979a0d36ffd15b380a2ed
+          path: base
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - run: node research/multi.mjs ${{ matrix.symbol }}
