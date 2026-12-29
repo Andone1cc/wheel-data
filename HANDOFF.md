@@ -2,7 +2,7 @@
 
 最后更新：2026-12-29 · Gemini
 
-## QUANT-03（分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`，待 Codex 验收，关联 Issue #5）
+## QUANT-03（分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`，PR [#6](https://github.com/Andone1cc/wheel-data/pull/6) 待 Codex 验收，关联 Issue #5）
 - **版本与隔离边界**：生产默认仍为 **`v10`**（`levelMode = 'v10'`），未修改 v10 触达/开单/空间/风控/同位锁阈值、未修改冻结归档与策略手册、未写生产 Redis 或触发真实提醒。新三级 4H 关键位引擎（`S / A / B`）作为隔离只读/对照实现，详见 [docs/QUANT-03.md](docs/QUANT-03.md) 与可复跑脚本 [`research/quant03-backtest.mjs`](research/quant03-backtest.mjs)。
 - **核心改动**：
   - `src/cryptoQuant.js`：实现 `classifyTiered4hLevel` / `stepTiered4hLevels` / `detectTiered4hLevels` / `compareTiered4hLevels`；补充因果 `firstVisibleTime`、`source`（明确区分 `range_extreme_single` 与 `single_pivot` 口径）、`flipStatus`（`confirmed_flip` vs `breakout_pending`）、`bandWidthPct / centerToBandLowPct / centerToBandHighPct`；修复纯高/纯低死区反标 Bug（`HYPE 68.0615`）；限制远端非极值 `>12%` 最多 2 槽；`evaluateV2Candidate` 与 `stepTiered4hLevels` 硬拦截 B 级观察位禁止进入正式单；`detect4hWatchSignals` 附带只读因果 `asOfBLevels`（不改 v10 `asOfLevels` 与徽章）。

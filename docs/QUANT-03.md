@@ -1,6 +1,6 @@
 # QUANT-03 · 三级 4H 关键位（S/A/B）与因果回放
 
-Gemini → Codex，待独立验收。分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`（最新 `origin/main`），关联 Issue [#5](https://github.com/Andone1cc/wheel-data/issues/5)。
+Gemini → Codex，待独立验收。分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`（最新 `origin/main`），PR [#6](https://github.com/Andone1cc/wheel-data/pull/6)，关联 Issue [#5](https://github.com/Andone1cc/wheel-data/issues/5)。
 
 > **严格隔离声明**：生产默认引擎仍保持 `v10`（`levelMode = 'v10'`）100% 不变；不修改任何 v10 触达/开单/空间/风控/同位锁阈值；不修改冻结归档（`cryptoBacktestArchive.js`、`cryptoCausalArchive.js`、`cryptoReviewArchive.js`）、策略手册、生产 Redis 或真实提醒通道。新三级引擎仅作为只读/隔离对照运行，七标的实测结论进一步验证了当前阶段应继续保持隔离、不自动替代生产 v10。
 
