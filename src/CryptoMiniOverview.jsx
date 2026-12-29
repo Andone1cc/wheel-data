@@ -80,6 +80,9 @@ export default function CryptoMiniOverview({
   mobileMode = false,
   showEma = true,
   majorLevels4h = [],
+  replayInfo = null, // { startTime, time, confirmedAt, badge }
+  highlightLevelPrice = null,
+  refPrice = null,
   trades = [],
   tradeTfSec = 14400,
   visibleTimeRange = null, // { fromTime, toTime }
@@ -129,7 +132,7 @@ export default function CryptoMiniOverview({
       .map((lv) => {
         const role = lv.role === 'RES' || lv.role === 'SUP' ? lv.role : 'FLIP';
         roleCounter[role] += 1;
-        return { ...lv, _role: role, _code: `${rolePrefix[role]}${roleCounter[role]}` };
+        return { ...lv, _role: role, _code: lv.code || `${rolePrefix[role]}${roleCounter[role]}` };
       });
     const visibleLevels = codedLevels.filter(
       (lv) => lv.price <= rawHigh + span * 0.14 && lv.price >= rawLow - span * 0.14
@@ -213,17 +216,29 @@ export default function CryptoMiniOverview({
         }
       }
 
-      // 2) 4H 关键位水平线（暗红压力 / 暗绿支撑 / 暗黄支阻互换：严格从最早形成点向右画线，不画形成之前的历史线）
+      // 2) 4H 关键位水平线（暗红压力 / 暗绿支撑 / 暗黄支阻互换：淡色形成区间 + 中心触发线；弱化远端与形成点）
+      const roleBandColors = {
+        RES: isLight ? 'rgba(220, 38, 38, 0.06)' : 'rgba(248, 113, 113, 0.07)',
+        SUP: isLight ? 'rgba(5, 150, 105, 0.06)' : 'rgba(52, 211, 153, 0.07)',
+        FLIP: isLight ? 'rgba(180, 83, 9, 0.06)' : 'rgba(245, 183, 49, 0.07)',
+      };
       const roleLineColors = {
-        RES: isLight ? 'rgba(220, 38, 38, 0.44)' : 'rgba(248, 113, 113, 0.48)',
-        SUP: isLight ? 'rgba(5, 150, 105, 0.44)' : 'rgba(52, 211, 153, 0.48)',
-        FLIP: isLight ? 'rgba(180, 83, 9, 0.46)' : 'rgba(245, 183, 49, 0.50)',
+        RES: isLight ? 'rgba(220, 38, 38, 0.50)' : 'rgba(248, 113, 113, 0.54)',
+        SUP: isLight ? 'rgba(5, 150, 105, 0.50)' : 'rgba(52, 211, 153, 0.54)',
+        FLIP: isLight ? 'rgba(180, 83, 9, 0.52)' : 'rgba(245, 183, 49, 0.56)',
       };
       const roleTextColors = {
         RES: isLight ? '#b91c1c' : '#fca5a5',
         SUP: isLight ? '#047857' : '#6ee7b7',
         FLIP: isLight ? '#a16207' : '#fcd34d',
       };
+      const anchorRefPrice = Number.isFinite(refPrice) && refPrice > 0 ? refPrice : lastClose;
+      const aboveNearest = visibleLevels
+        .filter((lv) => lv.price >= anchorRefPrice)
+        .sort((a, b) => a.price - b.price)[0] || null;
+      const belowNearest = visibleLevels
+        .filter((lv) => lv.price < anchorRefPrice)
+        .sort((a, b) => b.price - a.price)[0] || null;
       const firstBarTime = bars[0].time;
       const lastBarTime = bars[count - 1].time;
       const barStepSec = count >= 2 ? Math.max(60, bars[1].time - bars[0].time) : 14400;
@@ -258,6 +273,10 @@ export default function CryptoMiniOverview({
         if (y < padTop - 4 || y > padTop + plotH + 4) continue;
         const role = lv._role;
         const code = lv._code;
+        const isHighlighted = Number.isFinite(highlightLevelPrice) && Math.abs(lv.price - highlightLevelPrice) / Math.max(lv.price, 1e-9) < 0.0005;
+        const isNearest = lv === aboveNearest || lv === belowNearest;
+        const distPct = anchorRefPrice > 0 ? Math.abs(lv.price - anchorRefPrice) / anchorRefPrice : 0;
+        const isFar = !isHighlighted && !isNearest && distPct > 0.05;
 
         const touches = Array.isArray(lv.touches)
           ? [...lv.touches].filter((pt) => Number.isFinite(pt?.time)).sort((a, b) => a.time - b.time)
@@ -272,8 +291,23 @@ export default function CryptoMiniOverview({
           originInWin = true;
         }
 
+        // 淡色形成区间（bandLow ~ bandHigh，仅供参考）
+        if (Number.isFinite(lv.bandLow) && Number.isFinite(lv.bandHigh) && lv.bandHigh > lv.bandLow) {
+          const yTop = Math.max(padTop, yAt(lv.bandHigh));
+          const yBot = Math.min(padTop + plotH, yAt(lv.bandLow));
+          if (yBot - yTop >= 1) {
+            ctx.save();
+            ctx.globalAlpha = isFar ? 0.4 : 1;
+            ctx.fillStyle = roleBandColors[role] || roleBandColors.FLIP;
+            ctx.fillRect(startX, yTop, padLeft + plotW - startX, yBot - yTop);
+            ctx.restore();
+          }
+        }
+
+        ctx.save();
+        ctx.globalAlpha = isFar ? 0.38 : (isHighlighted ? 1 : 0.88);
         ctx.strokeStyle = roleLineColors[role];
-        ctx.lineWidth = 1;
+        ctx.lineWidth = isHighlighted ? 1.5 : 1;
         ctx.setLineDash(role === 'FLIP' ? [] : [3, 3]);
         ctx.beginPath();
         ctx.moveTo(startX, y);
@@ -289,16 +323,17 @@ export default function CryptoMiniOverview({
           ctx.lineTo(Math.round(startX) + 0.5, y + 2.5);
           ctx.stroke();
         }
+        ctx.restore();
 
         for (const pt of touches) {
           const ti = mapTouchIdx(pt);
           if (ti < 0) continue;
           const tx = xAt(ti);
           const ty = Math.max(padTop + 2, Math.min(padTop + plotH - 2, yAt(pt.price)));
-          levelTouchDots.push({ tx, ty, color: roleTextColors[role] });
+          levelTouchDots.push({ tx, ty, color: roleTextColors[role], alpha: isHighlighted ? 0.95 : (isFar ? 0.25 : 0.45), r: isHighlighted ? 2.4 : 1.7 });
         }
 
-        levelYs.push({ lv, y, code, role });
+        levelYs.push({ lv, y, code, role, isHighlighted, isNearest, isFar, distPct });
       }
       ctx.restore();
 
@@ -327,15 +362,16 @@ export default function CryptoMiniOverview({
         ctx.fillRect(cx - bodyW / 2, top, bodyW, bh);
       }
 
-      // 3b) 4H 关键位形成高低点锚点圆点（画在 K 线之上，清晰辨认由哪几个波段点构筑）
+      // 3b) 4H 关键位形成点弱化圆点（仅高亮位明显，其余低对比不挡 K 线）
       if (levelTouchDots.length) {
         ctx.save();
         for (const d of levelTouchDots) {
+          ctx.globalAlpha = d.alpha;
           ctx.fillStyle = d.color;
           ctx.strokeStyle = ringStroke;
-          ctx.lineWidth = 1;
+          ctx.lineWidth = 0.9;
           ctx.beginPath();
-          ctx.arc(d.tx, d.ty, 2.5, 0, Math.PI * 2);
+          ctx.arc(d.tx, d.ty, d.r, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
         }
@@ -466,13 +502,14 @@ export default function CryptoMiniOverview({
       ctx.fillText(formatCryptoPrice(lastClose, symbol), axisX + 1, curPriceY + 0.5);
       ctx.restore();
 
-      // 再按优先级放置 4H 关键位短标签（与主图一致的「压1/换1/撑1」+ 价格，精简紧凑不超栏宽）
+      // 再按「高亮 > 最近关键位 > 距现价由近及远 > 分数」优先级放置 4H 关键位短标签，确保最近关键位优先防遮挡
       ctx.save();
       ctx.font = '600 9px "IBM Plex Mono", "Noto Sans SC", sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      const byPrio = [...levelYs].sort((a, b) => (b.lv.score || 0) - (a.lv.score || 0));
-      for (const { lv, y, code, role } of byPrio) {
+      const labelPrio = (item) => (item.isHighlighted ? 1000 : 0) + (item.isNearest ? 500 : 0) - (item.distPct * 100) + (item.lv.score || 0) * 0.2;
+      const byPrio = [...levelYs].sort((a, b) => labelPrio(b) - labelPrio(a));
+      for (const { lv, y, code, role, isFar } of byPrio) {
         let ty = Math.max(9, Math.min(h - 9, y));
         // 若与现价胶囊仅差 1~3px，向远离现价方向微移以完整露出核心关键位（如上沿 50,874）
         if (Math.abs(ty - curPriceY) < 12.5) {
@@ -487,6 +524,7 @@ export default function CryptoMiniOverview({
         if (usedAxisYs.some((uy) => Math.abs(uy - ty) < 11.5)) continue;
         usedAxisYs.push(ty);
         // 左侧短连接刻度线指向水平关键位
+        ctx.globalAlpha = isFar ? 0.55 : 1;
         ctx.strokeStyle = roleLineColors[role] || roleLineColors.FLIP;
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -498,6 +536,7 @@ export default function CryptoMiniOverview({
         const pTxt = formatCryptoPrice(lv.price, symbol).replace(/\.0+$/, '');
         ctx.fillText(`${code} ${pTxt}`, axisX, ty + 0.5);
       }
+      ctx.globalAlpha = 1;
 
       // 若顶部/底部无关键位标签占用，则补上波段极值参考价
       const mutedText = isLight ? '#64748b' : '#94a3b8';
@@ -523,7 +562,7 @@ export default function CryptoMiniOverview({
     return () => {
       if (ro) ro.disconnect();
     };
-  }, [sliceData, height, theme, mobileMode, showEma, timeframe, trades, tradeTfSec, visibleTimeRange, symbol]);
+  }, [sliceData, height, theme, mobileMode, showEma, timeframe, trades, tradeTfSec, visibleTimeRange, symbol, highlightLevelPrice, refPrice]);
 
   if (!sliceData) return null;
 
@@ -543,7 +582,7 @@ export default function CryptoMiniOverview({
   return (
     <div
       ref={wrapRef}
-      className={`crypto-mini-overview${mobileMode ? ' is-mobile' : ''}`}
+      className={`crypto-mini-overview${mobileMode ? ' is-mobile' : ''}${replayInfo ? ' is-replay' : ''}`}
       style={{ height }}
       onClick={handleClick}
       title="点击缩略图任意位置，将主图视野定位到对应波段"
@@ -553,7 +592,11 @@ export default function CryptoMiniOverview({
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block' }} />
       <div className="crypto-mini-overview-tag">
         <b>{timeframe.toUpperCase()} 走势概览</b>
-        <span>近 {sliceData.count} 根 ({fmtShortDate(sliceData.firstTime)}–{fmtShortDate(sliceData.lastTime)})</span>
+        {replayInfo ? (
+          <span className="cmo-replay-pill">历史复盘 · 波段起点 {fmtShortDate(replayInfo.startTime)} 关键位</span>
+        ) : (
+          <span>近 {sliceData.count} 根 ({fmtShortDate(sliceData.firstTime)}–{fmtShortDate(sliceData.lastTime)})</span>
+        )}
       </div>
     </div>
   );

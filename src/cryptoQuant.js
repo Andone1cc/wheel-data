@@ -763,16 +763,12 @@ export function analyzeSingleTimeframe(candles, tfKey, { nowSec = Math.floor(Dat
  * 按 ±0.6%~1.0% 聚类（触碰间隔 ≥ 6 根 = 24h），只保留「≥ 2 次触碰」或「现行箱体绝对高低点」，
  * 剔除近期实体反复穿烂的杂波位，整张图最多保留 6 条清晰大级别水平线。
  */
-export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol = '') {
-  if (!Array.isArray(candles4h) || candles4h.length < 40) return [];
-  const closed = Number.isFinite(closeTs)
-    ? candles4h.filter((b) => b.time + 14400 <= closeTs)
-    : candles4h;
-  if (closed.length < 40) return [];
+function extractRaw4hLevelCandidates(closed = [], symbol = '') {
+  if (!Array.isArray(closed) || closed.length < 40) return null;
 
   const win = closed.slice(-220);
   const spot = win[win.length - 1].close;
-  if (!(spot > 0)) return [];
+  if (!(spot > 0)) return null;
 
   const recent60 = win.slice(-60);
   const ranges = recent60.map((b) => (b.high - b.low) / b.close).sort((a, b) => a - b);
@@ -925,19 +921,11 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const kept = [];
-  for (const lv of scored) {
-    if (kept.some((k) => Math.abs(k.price - lv.price) / k.price < minSpacing)) continue;
-    kept.push(lv);
-    if (kept.length >= 6) break;
-  }
 
-  // v9.1：不挤掉近处（≤12%）多次确认位的前提下，补充清晰、波段显著的单次 4H 大前高/大前低；
-  // 若 6 个槽位已满，仅允许距现价 ≤12% 的近期清晰前高/前低替换掉距现价 >12% 的远期非极值老线
+  const singleExtras = [];
   if (pivots.length >= 2) {
     const orderedPivots = [...pivots].sort((a, b) => a.idx - b.idx);
     const recent8 = win.slice(-8);
-    const singleExtras = [];
     for (let i = 0; i < orderedPivots.length; i += 1) {
       const p = orderedPivots[i];
       const age = win.length - 1 - p.idx;
@@ -1004,27 +992,283 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
       });
     }
     singleExtras.sort((a, b) => a.distSpot - b.distSpot || b.score - a.score);
-    for (const lv of singleExtras) {
-      if (kept.some((k) => Math.abs(k.price - lv.price) / k.price < minSpacing)) continue;
-      if (kept.length < 6) {
-        kept.push(lv);
-      } else if (lv.distSpot <= 0.12) {
-        // 仅替换距现价 >12% 且非箱体绝对极值的远期老线，绝不挤掉近处多次确认位
-        let farIdx = -1;
-        let farDist = 0.12;
-        for (let k = 0; k < kept.length; k += 1) {
-          if (kept[k].isRangeExtreme) continue;
-          const d = Math.abs(kept[k].price - spot) / spot;
-          if (d > farDist) {
-            farDist = d;
-            farIdx = k;
-          }
+  }
+
+  return { scored, singleExtras, spot, clusterTol, minSpacing, medRange, boxTop, boxBot };
+}
+
+export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol = '') {
+  if (!Array.isArray(candles4h) || candles4h.length < 40) return [];
+  const closed = Number.isFinite(closeTs)
+    ? candles4h.filter((b) => b.time + 14400 <= closeTs)
+    : candles4h;
+  const raw = extractRaw4hLevelCandidates(closed, symbol);
+  if (!raw) return [];
+
+  const { scored, singleExtras, spot, minSpacing } = raw;
+  const kept = [];
+  for (const lv of scored) {
+    if (kept.some((k) => Math.abs(k.price - lv.price) / k.price < minSpacing)) continue;
+    kept.push(lv);
+    if (kept.length >= 6) break;
+  }
+
+  // v9.1：不挤掉近处（≤12%）多次确认位的前提下，补充清晰、波段显著的单次 4H 大前高/大前低；
+  // 若 6 个槽位已满，仅允许距现价 ≤12% 的近期清晰前高/前低替换掉距现价 >12% 的远期非极值老线
+  for (const lv of singleExtras) {
+    if (kept.some((k) => Math.abs(k.price - lv.price) / k.price < minSpacing)) continue;
+    if (kept.length < 6) {
+      kept.push(lv);
+    } else if (lv.distSpot <= 0.12) {
+      // 仅替换距现价 >12% 且非箱体绝对极值的远期老线，绝不挤掉近处多次确认位
+      let farIdx = -1;
+      let farDist = 0.12;
+      for (let k = 0; k < kept.length; k += 1) {
+        if (kept[k].isRangeExtreme) continue;
+        const d = Math.abs(kept[k].price - spot) / spot;
+        if (d > farDist) {
+          farDist = d;
+          farIdx = k;
         }
-        if (farIdx >= 0) kept[farIdx] = lv;
       }
+      if (farIdx >= 0) kept[farIdx] = lv;
     }
   }
   return kept.sort((a, b) => b.price - a.price);
+}
+
+/**
+ * QUANT-02 隔离对照算法：因果迟滞（Hysteresis）4H 关键位稳定性状态机（单步纯函数）。
+ * 解决动态 minSpacing 轻微波动导致有效关键位在某根 4H 消失、下一根又恢复的抖动问题。
+ * 规则（仅读已收盘 4H，绝无硬编码价位/日期，绝无未来函数）：
+ * - 保留（Retention）：上一根已激活关键位在当前候选池中仍有效（同价区 ≤ clusterTol*1.35、未穿烂、未滑出 22%），
+ *   优先保留并更新其最新触碰/角色，最小非重叠间距由 enterSpacing 放宽至 retainSpacing = max(1.2%, minSpacing*0.72)。
+ * - 失效（Invalidation）：候选池已淘汰（滑出 220 根窗 / 距现价 >22% / 近 24 根实体穿烂 ≥4 次 / 单次位近期被穿）、
+ *   或与更高分保留位发生价区重叠（间距 < retainSpacing）时立即剔除。
+ * - 替换（Replacement）：空槽优先按 enterSpacing（箱体极值允许按 retainSpacing）补入新候选；
+ *   满 6 槽时仅允许近处（≤12%）或箱体极值新候选替换远期（>12%）非极值老线，或以显著分差（≥1.35×+3）替换更远的非极值弱位。
+ */
+export function stepStable4hLevels(prevActive = [], raw = null) {
+  if (!raw) return [];
+  const { scored, singleExtras, spot, clusterTol, minSpacing } = raw;
+  const enterSpacing = minSpacing;
+  const retainSpacing = Math.max(0.012, minSpacing * 0.72);
+  const matchTol = clusterTol * 1.35;
+  const pool = [...scored, ...singleExtras];
+  const usedPool = new Set();
+
+  // 1) 保留与失效：匹配上一根已收盘 4H 的激活关键位
+  const retainedCandidates = [];
+  for (const prev of prevActive || []) {
+    if (!Number.isFinite(prev?.price)) continue;
+    let bestIdx = -1;
+    let bestErr = Infinity;
+    for (let i = 0; i < pool.length; i += 1) {
+      if (usedPool.has(i)) continue;
+      const cand = pool[i];
+      const err = Math.abs(cand.price - prev.price) / prev.price;
+      if (err > matchTol) continue;
+      const parityPenalty = Boolean(cand.isSinglePivot) === Boolean(prev.isSinglePivot) ? 0 : 0.002;
+      if (err + parityPenalty < bestErr) {
+        bestErr = err + parityPenalty;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      usedPool.add(bestIdx);
+      const matched = pool[bestIdx];
+      retainedCandidates.push({
+        ...matched,
+        stability: {
+          status: 'retained',
+          retainedBars: (prev.stability?.retainedBars || 0) + 1,
+          enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+          retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+        },
+      });
+    }
+  }
+
+  // 1b) 同区升级：若同价区（< retainSpacing）内出现触碰更多且分数更高的新聚类，原地升级，避免弱 2 触老线永久压制强 3 触位
+  for (let r = 0; r < retainedCandidates.length; r += 1) {
+    const cur = retainedCandidates[r];
+    if (cur.isRangeExtreme) continue;
+    let upgradeIdx = -1;
+    for (let i = 0; i < scored.length; i += 1) {
+      if (usedPool.has(i)) continue;
+      const cand = scored[i];
+      const gap = Math.abs(cand.price - cur.price) / Math.min(cand.price, cur.price);
+      if (gap >= retainSpacing) continue;
+      const clearlyStronger = (cand.touchCount > cur.touchCount && cand.score >= cur.score + 1.0)
+        || (cand.score >= cur.score + 2.5);
+      if (clearlyStronger && (upgradeIdx < 0 || cand.score > scored[upgradeIdx].score)) {
+        upgradeIdx = i;
+      }
+    }
+    if (upgradeIdx >= 0) {
+      usedPool.add(upgradeIdx);
+      const upgraded = scored[upgradeIdx];
+      retainedCandidates[r] = {
+        ...upgraded,
+        stability: {
+          status: 'upgraded',
+          retainedBars: 0,
+          replacedPrice: cur.price,
+          enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+          retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+        },
+      };
+    }
+  }
+
+  // 保留位按极值优先 + 分数降序做 retainSpacing 冲突消解
+  retainedCandidates.sort((a, b) => (Number(Boolean(b.isRangeExtreme)) - Number(Boolean(a.isRangeExtreme))) || (b.score - a.score));
+  const kept = [];
+  for (const lv of retainedCandidates) {
+    if (kept.some((k) => Math.abs(k.price - lv.price) / Math.min(k.price, lv.price) < retainSpacing)) continue;
+    kept.push(lv);
+    if (kept.length >= 6) break;
+  }
+
+  const pickReplaceVictim = (cand) => {
+    const candDist = Math.abs(cand.price - spot) / spot;
+    // 优先替换距现价 >12% 的远期非极值老线
+    let farIdx = -1;
+    let farDist = 0.12;
+    for (let k = 0; k < kept.length; k += 1) {
+      if (kept[k].isRangeExtreme) continue;
+      const d = Math.abs(kept[k].price - spot) / spot;
+      if (d > farDist) {
+        farDist = d;
+        farIdx = k;
+      }
+    }
+    if (farIdx >= 0 && (candDist <= 0.12 || cand.isRangeExtreme)) return farIdx;
+    // 其次仅当新候选为箱体极值，或分数显著领先且更靠近现价时，替换最弱的非极值位
+    let weakIdx = -1;
+    let weakScore = Infinity;
+    for (let k = 0; k < kept.length; k += 1) {
+      if (kept[k].isRangeExtreme) continue;
+      const kd = Math.abs(kept[k].price - spot) / spot;
+      const stronger = cand.isRangeExtreme || (cand.score >= kept[k].score * 1.35 + 3 && candDist < kd);
+      if (stronger && kept[k].score < weakScore) {
+        weakScore = kept[k].score;
+        weakIdx = k;
+      }
+    }
+    return weakIdx;
+  };
+
+  // 2) 补入新多次聚类候选（普通位用 enterSpacing；箱体极值或近处 ≥3 触强聚类允许以 retainSpacing 与保留位共存，不挤掉已保留位）
+  for (let i = 0; i < scored.length; i += 1) {
+    if (usedPool.has(i)) continue;
+    const cand = scored[i];
+    const candDist = Math.abs(cand.price - spot) / spot;
+    const reqSpace = (cand.isRangeExtreme || (cand.touchCount >= 3 && candDist <= 0.12)) ? retainSpacing : enterSpacing;
+    if (kept.some((k) => Math.abs(k.price - cand.price) / Math.min(k.price, cand.price) < reqSpace)) continue;
+    if (kept.length < 6) {
+      kept.push({
+        ...cand,
+        stability: {
+          status: 'new',
+          retainedBars: 0,
+          enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+          retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+        },
+      });
+    } else {
+      const victimIdx = pickReplaceVictim(cand);
+      if (victimIdx >= 0) {
+        kept[victimIdx] = {
+          ...cand,
+          stability: {
+            status: 'replaced',
+            retainedBars: 0,
+            replacedPrice: kept[victimIdx].price,
+            enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+            retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+          },
+        };
+      }
+    }
+  }
+
+  // 3) 补入清晰单次大前高/大前低（与 v9.1 一致：尊重 enterSpacing，满槽仅替换 >12% 远期非极值老线）
+  for (let i = 0; i < singleExtras.length; i += 1) {
+    if (usedPool.has(scored.length + i)) continue;
+    const cand = singleExtras[i];
+    if (kept.some((k) => Math.abs(k.price - cand.price) / Math.min(k.price, cand.price) < enterSpacing)) continue;
+    if (kept.length < 6) {
+      kept.push({
+        ...cand,
+        stability: {
+          status: 'new',
+          retainedBars: 0,
+          enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+          retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+        },
+      });
+    } else if (cand.distSpot <= 0.12) {
+      let farIdx = -1;
+      let farDist = 0.12;
+      for (let k = 0; k < kept.length; k += 1) {
+        if (kept[k].isRangeExtreme) continue;
+        const d = Math.abs(kept[k].price - spot) / spot;
+        if (d > farDist) {
+          farDist = d;
+          farIdx = k;
+        }
+      }
+      if (farIdx >= 0) {
+        kept[farIdx] = {
+          ...cand,
+          stability: {
+            status: 'replaced',
+            retainedBars: 0,
+            replacedPrice: kept[farIdx].price,
+            enterSpacing: Number((enterSpacing * 100).toFixed(3)),
+            retainSpacing: Number((retainSpacing * 100).toFixed(3)),
+          },
+        };
+      }
+    }
+  }
+
+  return kept.sort((a, b) => b.price - a.price);
+}
+
+/**
+ * QUANT-02 隔离对照：按确定性已收盘 4H 因果重放（默认回放最近 48 根已收盘 4H = 8 天预热）计算稳定关键位。
+ * 保证无未来函数、无硬编码、仅依赖 closeTs 之前已收盘 4H 数据且完全可复现。
+ */
+export function detectStableMajor4hLevels(candles4h = [], closeTs = Infinity, symbol = '', options = {}) {
+  if (!Array.isArray(candles4h) || candles4h.length < 40) return [];
+  const closed = Number.isFinite(closeTs)
+    ? candles4h.filter((b) => b.time + 14400 <= closeTs)
+    : candles4h;
+  if (closed.length < 40) return [];
+  const replayBars = Math.max(1, Math.min(closed.length - 40, Number(options.replayBars) || 48));
+  let active = [];
+  for (let end = closed.length - replayBars; end <= closed.length; end += 1) {
+    const raw = extractRaw4hLevelCandidates(closed.slice(0, end), symbol);
+    active = stepStable4hLevels(active, raw);
+  }
+  return active;
+}
+
+/** 对照 v10 关键位与稳定对照关键位集合差异（只读辅助，用于 UI 与回测报告） */
+export function compareMajor4hLevelSets(v10Levels = [], stableLevels = []) {
+  const tol = 0.004;
+  const hasMatch = (list, target) => (list || []).some(
+    (lv) => Number.isFinite(lv?.price) && Math.abs(lv.price - target.price) / target.price <= tol
+  );
+  const retainedOnly = (stableLevels || []).filter((lv) => !hasMatch(v10Levels, lv));
+  const droppedInStable = (v10Levels || []).filter((lv) => !hasMatch(stableLevels, lv));
+  return {
+    same: retainedOnly.length === 0 && droppedInStable.length === 0,
+    retainedOnly,
+    droppedInStable,
+  };
 }
 
 /**
@@ -1105,9 +1349,10 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     // 冻结在这一轮开始前能看到的水平位。今天的聚类中心、角色和排名不能回填过去。
     const counts = { RES: 0, SUP: 0, FLIP: 0 };
     const prefix = { RES: '压', SUP: '撑', FLIP: '换' };
-    const candidates = detectMajor4hLevels(closed, startTime).map((lv) => ({
+    const asOfLevels = detectMajor4hLevels(closed, startTime).map((lv) => ({
       ...lv, code: prefix[lv.role] + (++counts[lv.role]),
     }));
+    const candidates = [...asOfLevels];
     const e200 = ema200ByTime.get(peakBar.time);
     if (Number.isFinite(e200) && e200 > 0) {
       candidates.push({
@@ -1182,6 +1427,8 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
       hasLevel,
       hitLevel,
       nearestLevel,
+      asOfLevels,
+      asOfEma200: Number.isFinite(e200) && e200 > 0 ? e200 : null,
       badge: cl.confirmedAt ? badge : `形成中·${badge}`,
     });
   }
@@ -2659,8 +2906,12 @@ function evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, options = {}) {
   const minUnlockSep = Math.max(0.024, Math.min(0.050, medRange4 * 2.0));
   const lockedLevel = options.lockedLevel || null;
 
-  // 使用统一的 4H 大级别真硬位（近 220 根/36 天自适应 ZigZag + 多次触碰聚类 + 空位单次大前高/大前低，最多 6 条水平线）
-  const major4 = detectMajor4hLevels(s4, closeTs, symbol);
+  // 使用统一的 4H 大级别真硬位（生产默认 v10 不变；隔离对照回测可显式传入 levelMode: 'stable'）
+  const major4 = typeof options.resolveLevels === 'function'
+    ? options.resolveLevels(s4, closeTs, symbol)
+    : (options.levelMode === 'stable'
+      ? detectStableMajor4hLevels(s4, closeTs, symbol)
+      : detectMajor4hLevels(s4, closeTs, symbol));
 
   const candidates = [];
   for (const side of ['SHORT', 'LONG']) {
@@ -2877,6 +3128,17 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     }
     : null;
 
+  const useStableLevels = options.levelMode === 'stable';
+  const stableLevelCache = useStableLevels ? new Map() : null;
+  const resolveLevelsAt = (bars4, ts) => {
+    if (!useStableLevels) return detectMajor4hLevels(bars4, ts, symbol);
+    const key = Math.floor(ts / 14400) * 14400;
+    if (!stableLevelCache.has(key)) {
+      stableLevelCache.set(key, detectStableMajor4hLevels(bars4, key, symbol));
+    }
+    return stableLevelCache.get(key);
+  };
+
   const tryUnlockOnBar = (bar, closeTs) => {
     if (!lockedLevel || bar.time <= lockedLevel.ts) return;
     const sep = lockedLevel.minUnlockSep;
@@ -2884,7 +3146,7 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
       && Math.abs(bar.low - lockedLevel.price) / lockedLevel.price < sep) {
       return;
     }
-    const major4Cur = detectMajor4hLevels(c4, closeTs, symbol);
+    const major4Cur = resolveLevelsAt(c4, closeTs);
     for (const lv of major4Cur) {
       if (Math.abs(lv.price - lockedLevel.price) / lockedLevel.price < sep) continue;
       if (bar.low <= lv.price * 1.004 && bar.high >= lv.price * 0.996) {
@@ -2937,7 +3199,12 @@ export function scanLiveForwardTrades(timeframes = {}, symbol = '', options = {}
     if (s4.length < 208 || s1.length < 36) continue;
 
     const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol, { skipChart: true });
-    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { allowFormal, allowProbe, lockedLevel });
+    const cand = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, {
+      allowFormal,
+      allowProbe,
+      lockedLevel,
+      resolveLevels: useStableLevels ? resolveLevelsAt : undefined,
+    });
     if (!cand) continue;
 
     const bar4hTime = Math.floor(curTs / 14400) * 14400;
@@ -3257,10 +3524,19 @@ export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor
   const an = analyzeMultiTimeframe({ '4h': s4, '1h': s1, '15m': s15 }, symbol, { skipChart: true });
   const candidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol);
   const closed1 = s1.filter((b) => b.time + 3600 <= closeTs);
+  const levels = detectMajor4hLevels(s4, closeTs, symbol);
+  const stableLevels = detectStableMajor4hLevels(s4, closeTs, symbol);
+  const zones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectMajor4hLevels(s4, ts, symbol));
+  const stableZones = closedLevelZones(s15, an.tf['15m'].pattern15m, (ts) => detectStableMajor4hLevels(s4, ts, symbol));
+  const stableCandidate = evaluateV2Candidate(an, s4, s1, s15, closeTs, symbol, { levelMode: 'stable' });
   return {
     closeTs, candidate, comparison: candidate ? compareBuffEvidence(candidate) : null,
     tf4: an.tf['4h'], tf1: analyzeSingleTimeframe(closed1, '1h'), tf15: an.tf['15m'],
-    zones: closedLevelZones(s15, an.tf['15m'].pattern15m, ts => detectMajor4hLevels(s4, ts, symbol)),
-    levels: detectMajor4hLevels(s4, closeTs, symbol),
+    zones,
+    levels,
+    stableLevels,
+    stableZones,
+    stableCandidate,
+    levelComparison: compareMajor4hLevelSets(levels, stableLevels),
   };
 }

@@ -1,12 +1,18 @@
 # 当前进度
 
-最后更新：2026-12-29 · Codex
+最后更新：2026-12-29 · Gemini
 
-## PR #3 · 等待 Antigravity 二次复核
-- 本轮针对 ea3d721 上的收盘边界、徽章、宽档和分页评审，详见 docs/QUANT-01.md 与 check-snapshot.mjs。主分支未合入。请以 PR 最新 SHA 为准，勿合并研究分支。
+## QUANT-02 · 等待 Codex 独立验收（分支 `gemini/quant-02-4h`）
+- 基于 PR #3 合入后的最新 `origin/main`（`187de7d`）新建分支 `gemini/quant-02-4h` 并提交 PR（未合并、未部署、未写生产 Redis、未改冻结归档与策略手册），详见 [docs/QUANT-02.md](docs/QUANT-02.md) 与 `check-quant-02.mjs`。
+- **4H 关键位稳定性对照（严格隔离）**：新增因果滞回状态机 `stepStable4hLevels` / `detectStableMajor4hLevels` 与 `compareMajor4hLevelSets`，消除动态 `minSpacing` 轻微抖动导致的单根消失再现（已核对北京时间 `2026-12-29` BTC `48,697.2` 在 `08:00` 稳定保留、`10:00` 15m 低 `48,676.5` / 收 `48,718.7` 仅命中 `stableZones` 观察区而不强造开单）。生产默认 `levelMode = 'v10'`、正式单、0.2% 观察轨与同位锁保持 100% 不变。
+- **历史观察复盘联动**：`detect4hWatchSignals` 冻结波段起点可见 `asOfLevels`（含历史编号）与 `asOfEma200`，选中后主图、缩略图、跨周期（`4H/1H/15m`）与下方距离栏同步还原起点关键位，标明复盘起点与确认时间并提供一键「回到实时」（已核对 `12/16 20:00 撑1 42,520`、`12/24 20:00 换2 49,823`、`12/25 16:00 高 50,686 对 压1 50,968.4 仅近压`）。
+- **桌面与移动端 UI 优化**：增加淡色形成区间（标注仅供参考）+ 中心触发线、弱化远端与默认形成点、点按关键位查详情、最近关键位价格轴优先防遮挡；新增上下方最近关键位与三口径距离栏（现价 / 已收 15m 极值 / 已收 15m 收盘）；新增 5 项逐项叠 Buff 条件清单（`buildBuffChecklist`），确保缺数据或仅观察绝不显示「可开单」。
+- **验证与回滚**：通过 `npm ci && npm run check && npm run build`，完成 2026-10-01 至 2026-12-29 14:15 BTC 同源逐根回测对照与桌面/375px/393px/深浅色/跨周期/回到实时浏览器实测；无 Redis 迁移，回滚仅需撤销本 PR 提交。
+
+## 前次进度 · Codex（PR #3 已合入 `main` `187de7d`）
+- 本轮针对 ea3d721 上的收盘边界、徽章、宽档和分页评审，详见 docs/QUANT-01.md 与 check-snapshot.mjs。
 - 逆势试探继续按原逻辑存档、模拟和锁定，默认不显示，手机持仓和新交易提醒仅含正式单。已有警报仍可查询。首批减半仅对照展示，不更改实际信号或正式风险。
-- 使用 npm ci、npm run check、npm run build。复核时不触发真实推送或生产写入。请重点复核断页、延迟确认、切 5m、桌面与移动端观察筛选。独立回测位于 research/btc-replay-2026q4。
-- 回滚可还原本轮提交，无 Redis 迁移。合并须待复审通过。
+- 使用 npm ci、npm run check、npm run build。独立回测位于 research/btc-replay-2026q4。
 
 ## 前次进度 · Gemini
 
