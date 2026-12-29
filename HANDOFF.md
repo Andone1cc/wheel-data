@@ -2,8 +2,11 @@
 
 最后更新：2026-12-29 · Gemini
 
-## QUANT-02 · 等待 Codex 复验（分支 `gemini/quant-02-4h`，PR #4）
-- 基于 PR #3 合入后的最新 `origin/main`（`187de7d`）沿用 `gemini/quant-02-4h` 分支完成 Codex 首轮评审全部 5 项返工修复（未合并、未部署、未写生产 Redis、未改冻结归档与策略手册），详见 [docs/QUANT-02.md](docs/QUANT-02.md)、[`research/quant02-backtest.mjs`](research/quant02-backtest.mjs) 与 `check-quant-02.mjs`。
+## 最新改动（`main`，继 PR #4 `7ac064d` 合入后）
+- **精简图表下方中段展示（`src/CryptoKlinePanel.jsx`）**：按用户截图反馈，移除实时距离栏底部的「淡色形成区间仅供参考…」静态脚注、「稳定对照保留（仅对照）」胶囊及「稳定对照观察（隔离）」紫色条，减少手机与桌面中段占位（点按关键位详情浮层仍保留形成区间仅供参考提示；`cryptoQuant.js` 内 `stableLevels / stableZones` 隔离对照与回测脚本均保持不变）。
+
+## QUANT-02（PR #4 已合入 `main` `7ac064d`）
+- 基于 PR #3 合入后的最新 `origin/main`（`187de7d`）沿用 `gemini/quant-02-4h` 分支完成 Codex 首轮评审全部 5 项返工修复（未写生产 Redis、未改冻结归档与策略手册），详见 [docs/QUANT-02.md](docs/QUANT-02.md)、[`research/quant02-backtest.mjs`](research/quant02-backtest.mjs) 与 `check-quant-02.mjs`。
 - **4H 关键位稳定性对照（严格隔离）**：因果滞回状态机 `stepStable4hLevels` / `detectStableMajor4hLevels` 严格限定满 6 槽仅替换 `>12%` 远端非极值老线（全近端不替换）；`minSpacing` 上下限文档已与代码 `1.4%–3.2%` 对齐；2026-10-01 至 12-29 14:15 BTC 同源逐根复跑 4H 单根闪烁 `37 → 23`（-37.8%），所有轨道 PF 严格由 `computeTradeStats` 计算（观察轨 `0.88U / 9.50U = PF 0.09`），12/29 `48,697.17` 与 `10:00` 15m 核对一致。生产默认 `levelMode = 'v10'` 100% 不变。
 - **历史观察复盘联动与隔离**：`asOfEma200` 改为 `startTime` 前最后一根已收 4H EMA200（`time + 14400 <= startTime`），缺历史返回 `null` 绝不回退实时；原极值柱 EMA200 共振另标极值时间不改原信号；复盘态隐藏实时观察区与计划线，并在下方实时 Buff/分批卡加「实时隔离」提示防止混读；「回到最新」与「回到实时」统一清空复盘与待跳转并同步主图/缩略图/距离栏。
 - **三口径距离统一与独立点击**：抽出 `computeKeyLevelDistances` + `formatKeyLevelExtDist` 供距离栏与点按详情浮层共用（近 6 根内有效 W/M 取双脚最深极点，否则回退末根已收 15m）；主图点击/悬浮分发与 `chartTrades.length` 解耦，关闭开单记录或无交易时点击关键位仍可用。

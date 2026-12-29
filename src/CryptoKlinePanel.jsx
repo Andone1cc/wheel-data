@@ -3524,14 +3524,6 @@ export default function CryptoKlinePanel({
                     );
                   })}
                 </div>
-                <div className="crypto-nb-foot">
-                  <span>淡色形成区间仅供参考，触发按中心线 · 点按画线或上方卡片查触点详情</span>
-                  {setup.levelComparison?.retainedOnly?.length > 0 && (
-                    <span className="crypto-nb-shadow" title="稳定算法隔离对照：保留了被动态间距轻微抖动挤掉的关键位，未改动生产 v10 信号">
-                      稳定对照保留 {setup.levelComparison.retainedOnly.map((lv) => `${lv.kind} ${formatCryptoPrice(lv.price, symbol)}`).join(' / ')}（仅对照）
-                    </span>
-                  )}
-                </div>
               </>
             )}
           </div>
@@ -3548,21 +3540,6 @@ export default function CryptoKlinePanel({
                 <span>15m 极值 {formatCryptoPrice(z.price, symbol)} · {z.gap < 0 ? '刺破收回' : '距离'} {(100 * Math.abs(z.gap)).toFixed(3)}%</span>
                 {z.rightGap > 0.008 && <span>右脚偏离 {(100 * z.rightGap).toFixed(2)}% &gt; 0.80%</span>}
                 <span>{z.zone === 'WATCH' ? '距关键位超过 0.35%，仅观察' : '仅位置条件，需核对三周期信号'}</span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {!isWatchReplay && showWatchSignals && !setup.zones?.length && setup.stableZones?.length > 0 && (
-          <div aria-label="4H 稳定对照观察区" style={{ display: 'grid', gap: 5, margin: '8px 0', fontSize: 12, lineHeight: 1.55 }}>
-            {setup.stableZones.map((z) => (
-              <div key={`st:${z.side}:${z.level}`} style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '2px 10px',
-                padding: '6px 10px', borderRadius: 6, borderLeft: '3px dashed #a78bfa',
-                background: 'rgba(167,139,250,.09)' }}>
-                <b>稳定对照观察（隔离）· {z.side === 'SHORT' ? '压力' : '支撑'}</b>
-                <span>{z.kind} {formatCryptoPrice(z.level, symbol)}</span>
-                <span>已收15m极值 {formatCryptoPrice(z.price, symbol)} · {z.gap < 0 ? '刺破收回' : '距离'} {(100 * Math.abs(z.gap)).toFixed(3)}%</span>
-                <span>生产 v10 未命中，仅对照观察、不自动开单</span>
               </div>
             ))}
           </div>
