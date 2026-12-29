@@ -6,6 +6,7 @@ import { BTC_VERIFIED_ARCHIVE_TRADES as ARCHIVE, BTC_ARCHIVE_CUTOFF_TS as CUTOFF
 import { BTC_REVIEW_ARCHIVE_TRADES as REVIEW_ARCHIVE } from './src/cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL as CAUSAL_ARCHIVE, CAUSAL_ARCHIVE_CUTOFF_TS as CAUSAL_CUTOFF } from './src/cryptoCausalArchive.js';
 import './check-signals.mjs';
+import './check-snapshot.mjs';
 import './audit-v10.mjs';
 import { buildSymbolTradeRecords, scanLiveForwardTrades, inspectClosedSetup } from './src/cryptoQuant.js';
 

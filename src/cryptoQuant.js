@@ -1124,15 +1124,13 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     let nearestLevel = null;
     for (const lv of candidates) {
       const shortfall = isOS ? (extPrice - lv.price) / lv.price : (lv.price - extPrice) / lv.price;
-      const pierce = Math.max(0, -shortfall);
+      const zone = levelZone(shortfall, isOS ? peakBar.close >= lv.price : peakBar.close <= lv.price);
       const absDist = Math.abs(extPrice - lv.price) / lv.price;
       // 方向相反的线须先发生角色转换。刺破后收盘仍在错误一侧不算收回。
       const dirOk = lv.role === 'FLIP' || lv.role === 'EMA200'
         || lv.role === (isOS ? 'SUP' : 'RES');
-      const reclaimed = isOS ? peakBar.close >= lv.price : peakBar.close <= lv.price;
 
-      // 4H 支撑/阻力/互换区观察容差：未触达 ≤ 1.00%，刺破收回 ≤ 1.20%
-      if (dirOk && reclaimed && shortfall <= 0.01 && pierce <= 0.012) {
+      if (dirOk && zone === 'TEST') {
         if (!hitLevel || absDist < hitLevel._absDist) {
           hitLevel = {
             code: lv.code,
@@ -1147,7 +1145,7 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
       }
 
       // 记录尚未到达时最近的顺方向关键位（给纯超买/超卖卡片提供参考距离）
-      if (dirOk && lv.role !== 'EMA200' && shortfall > 0) {
+      if (dirOk && lv.role !== 'EMA200' && zone === 'WATCH') {
         if (!nearestLevel || shortfall < nearestLevel._shortfall) {
           nearestLevel = {
             code: lv.code,
@@ -1167,7 +1165,7 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     const hasLevel = Boolean(hitLevel);
     const badge = hasLevel
       ? (isOS ? `★${hitLevel.code}+超卖` : `★${hitLevel.code}+超买`)
-      : (isOS ? '超卖' : '超买');
+      : nearestLevel ? (isOS ? '近撑·超卖' : '近压·超买') : (isOS ? '超卖' : '超买');
 
     results.push({
       id: `W4H_${startTime}_${side}`,
@@ -3206,6 +3204,37 @@ export function compareBuffEvidence(c) {
   };
 }
 
+// 只读观察，不修改 v10 扫描或风险。使用未舍入的有向距离，负数为刺破。
+export function levelZone(gap, reclaimed) {
+  if (!Number.isFinite(gap) || !reclaimed || Math.abs(gap) > 0.0065 + 1e-12) return null;
+  return gap > 0.0035 + 1e-12 ? 'WATCH' : 'TEST';
+}
+
+export function closedLevelZones(bars, pattern, levelsBefore) {
+  const last = bars.at(-1);
+  const zones = [];
+  if (!last) return zones;
+  for (const side of ['SHORT', 'LONG']) {
+    const long = side === 'LONG';
+    const pat = long ? pattern?.doubleBottom : pattern?.doubleTop;
+    const left = long ? pat?.l1 : pat?.h1;
+    const right = long ? pat?.l2 : pat?.h2;
+    const recent = left && right && right.time <= last.time && last.time - right.time <= 6 * 900;
+    const price = recent ? (long ? Math.min : Math.max)(left.price, right.price) : (long ? last.low : last.high);
+    const levels = levelsBefore(recent ? left.time : last.time);
+    for (const lv of levels) {
+      if (!lv.hasMatureTouch || !(lv.price > 0)) continue;
+      if (lv.role !== 'FLIP' && lv.role !== (long ? 'SUP' : 'RES')) continue;
+      const gap = (long ? 1 : -1) * (price - lv.price) / lv.price;
+      const zone = levelZone(gap, long ? last.close >= lv.price : last.close <= lv.price);
+      if (!zone) continue;
+      zones.push({ side, price, level: lv.price, kind: lv.kind, gap, zone,
+        rightGap: recent ? (long ? 1 : -1) * (right.price - lv.price) / lv.price : null });
+    }
+  }
+  return zones.sort((a, b) => Math.abs(a.gap) - Math.abs(b.gap));
+}
+
 // 最近一根收盘时的技术条件，未应用账户已有持仓、冷却、同位锁或存档去重。
 // 复用扫描器的 260 根窗口、历史截面和评估器，不能将此结果写入交易记录。
 export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor(Date.now() / 1000)) {
@@ -3231,6 +3260,7 @@ export function inspectClosedSetup(frames = {}, symbol = '', nowSec = Math.floor
   return {
     closeTs, candidate, comparison: candidate ? compareBuffEvidence(candidate) : null,
     tf4: an.tf['4h'], tf1: analyzeSingleTimeframe(closed1, '1h'), tf15: an.tf['15m'],
+    zones: closedLevelZones(s15, an.tf['15m'].pattern15m, ts => detectMajor4hLevels(s4, ts, symbol)),
     levels: detectMajor4hLevels(s4, closeTs, symbol),
   };
 }

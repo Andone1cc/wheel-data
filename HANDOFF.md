@@ -1,6 +1,14 @@
 # 当前进度
 
-最后更新：2026-12-28 · Gemini
+最后更新：2026-12-29 · Codex
+
+## PR #3 · 等待 Antigravity 二次复核
+- 本轮针对 ea3d721 上的收盘边界、徽章、宽档和分页评审，详见 docs/QUANT-01.md 与 check-snapshot.mjs。主分支未合入。请以 PR 最新 SHA 为准，勿合并研究分支。
+- 逆势试探继续按原逻辑存档、模拟和锁定，默认不显示，手机持仓和新交易提醒仅含正式单。已有警报仍可查询。首批减半仅对照展示，不更改实际信号或正式风险。
+- 使用 npm ci、npm run check、npm run build。复核时不触发真实推送或生产写入。请重点复核断页、延迟确认、切 5m、桌面与移动端观察筛选。独立回测位于 research/btc-replay-2026q4。
+- 回滚可还原本轮提交，无 Redis 迁移。合并须待复审通过。
+
+## 前次进度 · Gemini
 
 ## 刚完成
 - **修复 A 股期权链实时行情超时回退为历史缓存问题（`src/cnOptionDirect.js`、`src/App.jsx`、`api/data.js`、`vercel.json`、`server.js`）**：
