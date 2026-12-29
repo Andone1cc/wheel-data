@@ -38,19 +38,19 @@ export function TradeStatsBar({ stats, selectedId, onStep, saved, savedTitle, re
   return (
     <div className="crypto-trade-bar">
       <div className="crypto-trade-stats">
-        <b>开单 {stats.total}</b>
+        <b>{probeFilter?.value === 'PROBE' ? '观察' : probeFilter?.value === 'ALL' ? '合计' : '正式'} {stats.total}</b>
         <span>
           <i style={{ color: TRADE_COLORS.win }}>盈 {stats.wins}</i>{' '}
           <i style={{ color: TRADE_COLORS.loss }}>损 {stats.losses}</i>{' '}
           {stats.open > 0 && <i style={{ color: TRADE_COLORS.open }}>持仓 {stats.open}</i>}
         </span>
         <span>胜率 {stats.winRatePct}%</span>
-        <span title="按 1,000U 本金：1.0% = 10U · 0.5% = 5U · 逆势试探 0.2% = 2U；未计手续费与滑点">累计 {signed(stats.totalPnlU)}U</span>
+        <span title="按 1,000U 本金：1.0% = 10U · 0.5% = 5U · 逆势试探 0.2% = 2U；未计手续费与滑点">{probeFilter?.value === 'PROBE' ? '模拟' : probeFilter?.value === 'ALL' ? '含观察' : '累计'} {signed(stats.totalPnlU)}U</span>
         {saved && <span className="crypto-trade-src" title={savedTitle}>{saved}</span>}
       </div>
       <div className="crypto-trade-nav">
         {probeFilter && (
-          <div className="crypto-archive-switch" role="tablist" aria-label="正式单与逆势0.2%筛选">
+          <div className="crypto-archive-switch" role="tablist" aria-label="正式单与逆势观察筛选">
             {probeFilter.options.map((opt) => (
               <button
                 key={opt.key}
@@ -120,7 +120,7 @@ export function TradeRecordList({ trades, symbol, selectedId, onPick }) {
                         fontWeight: 600,
                       }}
                     >
-                      0.2%
+                      观察
                     </span>
                   )}
                 </td>
@@ -230,7 +230,7 @@ export default function CryptoTradeCard({ trade, symbol, dock = 'right', timefra
           {trade.id} {isShort ? '做空' : '做多'}
           {trade.isCounterProbe && (
             <span style={{ marginLeft: 5, fontSize: 10, padding: '1px 5px', borderRadius: 4, background: 'rgba(167,139,250,0.18)', color: '#c4b5fd', fontWeight: 600 }}>
-              逆势 0.2%
+              仅观察 · 模拟 0.2%
             </span>
           )}
         </strong>

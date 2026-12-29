@@ -5,6 +5,9 @@ import { createHash } from 'node:crypto';
 import { detect15mPattern, inspectClosedSetup, calcEMA, calcOscillator, detectMajor4hLevels, scanLiveForwardTrades } from '../src/cryptoQuant.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from '../src/cryptoCausalArchive.js';
 
+import { scanLiveForwardTrades as baseline } from '../src/cryptoQuant.before.js';
+import { shadowFirstWeight } from '../src/cryptoSnapshot.mjs';
+// Against PR #3 b5fe55327ec2f0f401d3559aaed4fa3b19fad6ce and baseline ea3d72153a8e89c44bbfd23647584a1251cab0ed.
 const utc8 = s => Date.parse('2026-' + s + ':00+08:00') / 1000;
 const fmt = t => new Date((t+28800)*1000).toISOString().slice(5,16).replace('T',' ');
 const earlier = process.argv.includes('--q3');
@@ -89,6 +92,9 @@ for(const close of [event,event+14400,event+28800]) {
 }
 }
 const trades=scanLiveForwardTrades(frames,'BTC',{nowSec:end,afterTs:start-1,fullHistory:true,archive:true});
+const control=baseline(frames,'BTC',{nowSec:end,afterTs:start-1,fullHistory:true,archive:true});
+assert.deepEqual(trades,control,'unexpected v10 trade change');
+log('PARITY',[earlier?'Q3':'Q4',trades.length,control.length]);
 for(const t of trades)log('TRADE',[t.dt,t.side,t.keyLevelLabel,t.isCounterProbe?'P':'T',t.signals,t.tfTable[1].pos,t.entry,t.sl,t.t1,t.t2,t.status,t.realizedR,t.tranches.map(k=>[k.tag,k.dt,k.entry,k.w,k.r,k.res,k.closed])]);
 if(!earlier){
 const prior=CAUSAL_ARCHIVE_BY_SYMBOL.BTC;
@@ -113,6 +119,11 @@ for(let t=event;t<=event+20*3600;t+=900){
   const snap=inspectClosedSetup(frames,'BTC',t);
   assert(!snap.reason,snap.reason);
   const p=snap.tf15.pattern15m, m=p?.doubleTop;
+  if(t===event+5*3600+900){
+    log('OBSERVE',[fmt(t),snap.zones,snap.candidate?.side]);
+    assert.ok(snap.zones.some(z=>z.zone==='WATCH' && z.side==='SHORT' && z.rightGap>.008));
+    assert.equal(snap.candidate,null);
+  }
   if(snap.candidate) raw.push([fmt(t),snap.candidate.side]);
   if(t<=event+6*3600 && (p?.emaCross?.barsAgo===0||t===event||m)){
     log('CHECK',[fmt(t),m&&[m.h1.price,m.trough.price,m.h2.price],p?.emaCross?.side,p?.emaCross?.barsAgo,snap.candidate?.side]);
@@ -167,6 +178,14 @@ function report(name,arr,detail=false){
   if(detail)for(const x of arr) log('LEG',[name,fmt(x.t),x.d,x.legs.map(k=>[k.tag,k.entry]),x.done?fmt(x.until):null,x.done?rnd(x.net(5)):null]);
 }
 report('v10',base,true);
+const reduced=formal.map(t=>({...t,tranches:t.tranches.map(x=>{
+  if(x.tag!=='A')return x;
+  const h=closedAt(c1,3600,x.ts+900);
+  const w=shadowFirstWeight({side:t.side,isTrend:t.regime==='4H 顺势',entry:x.entry},e1.get(h.time));
+  assert.ok(w===.125 || w===.25);
+  return {...x,w};
+})}));
+report('shadow A',overlay(reduced),true);
 report('probe',overlay(trades.filter(t=>t.isCounterProbe)));
 report('A',filtered,true);
 for(const rr of [1.4,1.8]) report('A'+rr,overlay(formal,rr));

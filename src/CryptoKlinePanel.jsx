@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { mergeKlines, snapshotTime, shadowFirstWeight } from './cryptoSnapshot.mjs';
 import {
   createChart,
   CandlestickSeries,
@@ -161,6 +162,7 @@ function unpackCompactTimeframes(rawTimeframes, isCompact) {
 
 // 备用直连拉取（当移动 5G 偶发重置 Vercel 连接导致 Load failed 时，直接通过 CORS 拉取 OKX / Hyperliquid / Binance）
 async function fetchIntervalDirect(sym, iv, limit, outerSignal = null) {
+  const started = Date.now();
   const okxBarMap = { '4h': '4H', '1h': '1H', '15m': '15m', '5m': '5m' };
   const msPerBar = { '4h': 4 * 3600000, '1h': 3600000, '15m': 900000, '5m': 300000 };
   const capLimit = Math.min(600, Math.max(120, Number(limit) || 300));
@@ -216,7 +218,9 @@ async function fetchIntervalDirect(sym, iv, limit, outerSignal = null) {
             }
           }
         }
-        return { candles: parseOkx(rawRows).slice(-capLimit), source: `直连 OKX (${instId})` };
+        const sampleMs = j.data.reduce((ms, r) => String(r[8]) === '0'
+          ? Math.min(ms, Number(r[0]) + msPerBar[iv] - 1) : ms, started);
+        return { candles: parseOkx(rawRows).slice(-capLimit), source: `直连 OKX (${instId})`, sampleMs };
       }
     }
   } catch (e) {
@@ -252,7 +256,7 @@ async function fetchIntervalDirect(sym, iv, limit, outerSignal = null) {
           .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
           .sort((a, b) => a.time - b.time)
           .slice(-capLimit);
-        return { candles, source: `直连 Hyperliquid (${sym})` };
+        return { sampleMs: started, candles, source: `直连 Hyperliquid (${sym})` };
       }
     }
   } catch (e) {
@@ -281,7 +285,7 @@ async function fetchIntervalDirect(sym, iv, limit, outerSignal = null) {
           }))
           .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
           .sort((a, b) => a.time - b.time);
-        return { candles, source: `直连 Binance (${sym}USDT)` };
+        return { sampleMs: started, candles, source: `直连 Binance (${sym}USDT)` };
       }
     }
   } catch (e) {
@@ -297,10 +301,12 @@ async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSigna
     intervals.map((iv) => fetchIntervalDirect(sym, iv, limitsByIv?.[iv] || 300, outerSignal))
   );
   const timeframes = {};
+  const fetchedAtByTf = {};
   let primarySource = '';
   settled.forEach((r, idx) => {
     if (r.status === 'fulfilled' && r.value?.candles?.length) {
       timeframes[intervals[idx]] = r.value.candles;
+      fetchedAtByTf[intervals[idx]] = new Date(r.value.sampleMs).toISOString();
       if (!primarySource) primarySource = r.value.source;
     }
   });
@@ -323,7 +329,8 @@ async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSigna
     change24hPct,
     source: primarySource,
     timeframes,
-    fetchedAt: new Date().toISOString(),
+    fetchedAtByTf,
+    fetchedAt: new Date(Math.min(...Object.values(fetchedAtByTf).map(s => Date.parse(s)))).toISOString(),
   };
 }
 
@@ -354,6 +361,7 @@ async function fetchCryptoKlines(
 
   const buildUrl = (retryTag = 0) => {
     const q = new URLSearchParams({
+      snapshot: '2', // 避免复用无分周期时间的旧 CDN 响应
       symbol: sym,
       intervals: intervals.join(','),
       compact: '1',
@@ -380,7 +388,7 @@ async function fetchCryptoKlines(
         outerSignal
       );
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.timeframes && Object.keys(data.timeframes).length) {
+      if (res.ok && data?.timeframes && data.fetchedAtByTf && Object.keys(data.timeframes).length) {
         return {
           ...data,
           timeframes: unpackCompactTimeframes(data.timeframes, Boolean(data.compact)),
@@ -483,7 +491,7 @@ export default function CryptoKlinePanel({
   const [selectedWatchId, setSelectedWatchId] = useState(null);
   const [showRecords, setShowRecords] = useState(false);
   const [btcArchiveMode, setBtcArchiveMode] = useState('CAUSAL'); // CAUSAL (严格因果) | REVIEW (复盘案例23笔+75图)
-  const [tradeFilter, setTradeFilter] = useState('ALL'); // ALL (含逆势0.2%) | FORMAL (仅正式单) | PROBE (仅逆势0.2%)
+  const [tradeFilter, setTradeFilter] = useState('FORMAL');
   const [layersOpen, setLayersOpen] = useState(false);
   const [cardDock, setCardDock] = useState('right');
   const [viewMoved, setViewMoved] = useState(false); // 视野离开默认位置时显示「回到最新」
@@ -573,19 +581,7 @@ export default function CryptoKlinePanel({
         refresh && !onlyIntervals ? fetchServerTrades(clean) : Promise.resolve(undefined),
       ]);
       if (reqId !== loadReqIdRef.current || controller.signal.aborted) return;
-      setDataMap((prev) => {
-        const existing = prev[clean];
-        return {
-          ...prev,
-          [clean]: {
-            ...(existing || {}),
-            ...payload,
-            change24hPct: payload.change24hPct ?? existing?.change24hPct ?? null,
-            timeframes: { ...(existing?.timeframes || {}), ...(payload.timeframes || {}) },
-            _deepLoaded: onlyIntervals ? Boolean(existing?._deepLoaded ?? true) : true,
-          },
-        };
-      });
+      setDataMap(prev => ({ ...prev, [clean]: mergeKlines(prev[clean], payload, !onlyIntervals) }));
       if (refresh && serverData) {
         setServerTrades((prev) => ({ ...prev, [clean]: serverData }));
       }
@@ -652,14 +648,7 @@ export default function CryptoKlinePanel({
         const pollIvs = timeframeRef.current === '5m' ? ['4h', '1h', '15m', '5m'] : ['4h', '1h', '15m'];
         const payload = await fetchCryptoKlines(symbol, pollIvs, false, DEEP_KLINE_LIMITS);
         if (cancelled || pointerDownRef.current) return;
-        setDataMap((prev) => ({
-          ...prev,
-          [symbol]: {
-            ...payload,
-            timeframes: { ...prev[symbol]?.timeframes, ...payload.timeframes },
-            _deepLoaded: true,
-          },
-        }));
+        setDataMap(prev => ({ ...prev, [symbol]: mergeKlines(prev[symbol], payload, true) }));
       } catch {
         // 单次失败忽略，下一轮再试
       }
@@ -719,7 +708,7 @@ export default function CryptoKlinePanel({
     setScanLoading(true);
     setError('');
     const syms = watchlist.map((w) => w.symbol);
-    const next = { ...dataMap };
+    const updates = {};
     const batchSize = 2;
     let okCount = 0;
     for (let i = 0; i < syms.length; i += batchSize) {
@@ -739,25 +728,15 @@ export default function CryptoKlinePanel({
         if (res.status === 'fulfilled') {
           okCount += 1;
           const s = batch[idx];
-          const prevTf = next[s]?.timeframes || {};
-          const mergedTf = { ...prevTf };
-          Object.entries(res.value.timeframes || {}).forEach(([k, arr]) => {
-            if (!arr?.length) return;
-            const prev = mergedTf[k] || [];
-            if (prev.length && prev.at(-1).time > arr.at(-1).time) return;
-            // 浅扫也要替换重叠区，防止用新时间戳把旧缓存的未收盘值当成终值。
-            const prefix = prev.filter((bar) => bar.time < arr[0].time);
-            mergedTf[k] = [...prefix, ...arr].slice(-Math.max(prev.length, arr.length));
-          });
-          next[s] = {
-            ...res.value,
-            timeframes: mergedTf,
-            _deepLoaded: Boolean(next[s]?._deepLoaded || s === symbol),
-          };
+          updates[s] = res.value;
         }
       });
     }
-    setDataMap(next);
+    setDataMap(prev => {
+      const next = { ...prev };
+      for (const [s, data] of Object.entries(updates)) next[s] = mergeKlines(prev[s], data, s === symbol);
+      return next;
+    });
     if (okCount === 0) setError('全币种扫描失败，请检查网络后重试');
     setScanLoading(false);
   };
@@ -772,11 +751,7 @@ export default function CryptoKlinePanel({
     loadSymbol(clean, false);
   };
 
-  // 按该批行情的采样时刻判断收盘，防止旧缓存跨过整点后被误认作终值。
-  const snapshotTime = (payload) => {
-    const fetched = Date.parse(payload?.fetchedAt);
-    return Math.floor(Math.min(Date.now(), Number.isFinite(fetched) ? fetched : Date.now()) / 1000);
-  };
+
   // 计算已加载币种的多周期 Buff + AI 风控诊断汇总
   const analysisMap = useMemo(() => {
     const out = {};
@@ -797,7 +772,9 @@ export default function CryptoKlinePanel({
   const serverRecord = serverTrades[symbol];
   const tradeRecords = useMemo(() => {
     if (!activePayload?._deepLoaded || !activePayload.timeframes) return null;
-    const useLocal = serverRecord === null;
+    const nowSec = snapshotTime(activePayload);
+    if (!nowSec) return null;
+    const useLocal = serverRecord === null && !['4h','1h','15m'].some(iv => activePayload.errors?.[iv]);
     const btcArchive = btcArchiveMode === 'REVIEW'
       ? BTC_REVIEW_ARCHIVE_TRADES
       : (CAUSAL_ARCHIVE_BY_SYMBOL.BTC || BTC_REVIEW_ARCHIVE_TRADES);
@@ -805,7 +782,7 @@ export default function CryptoKlinePanel({
       activePayload.timeframes,
       symbol,
       useLocal ? liveTrades : (serverRecord?.trades || []),
-      { scan: useLocal, ...(symbol === 'BTC' ? { archiveTrades: btcArchive } : {}) }
+      { nowSec, scan: useLocal, ...(symbol === 'BTC' ? { archiveTrades: btcArchive } : {}) }
     );
   }, [activePayload, symbol, liveTrades, serverRecord, btcArchiveMode]);
 
@@ -829,11 +806,12 @@ export default function CryptoKlinePanel({
   const allSymbolTrades = tradeRecords?.trades || EMPTY_TRADES;
   const formalTradeCount = useMemo(() => allSymbolTrades.filter((t) => !t.isCounterProbe).length, [allSymbolTrades]);
   const probeTradeCount = useMemo(() => allSymbolTrades.filter((t) => t.isCounterProbe).length, [allSymbolTrades]);
+  const visibleFilter = probeTradeCount ? tradeFilter : 'FORMAL';
   const filteredTrades = useMemo(() => {
-    if (tradeFilter === 'FORMAL') return allSymbolTrades.filter((t) => !t.isCounterProbe);
-    if (tradeFilter === 'PROBE') return allSymbolTrades.filter((t) => t.isCounterProbe);
+    if (visibleFilter === 'FORMAL') return allSymbolTrades.filter((t) => !t.isCounterProbe);
+    if (visibleFilter === 'PROBE') return allSymbolTrades.filter((t) => t.isCounterProbe);
     return allSymbolTrades;
-  }, [allSymbolTrades, tradeFilter]);
+  }, [allSymbolTrades, visibleFilter]);
   const filteredStats = useMemo(() => computeTradeStats(filteredTrades), [filteredTrades]);
 
   const tradeTfSec = TRADE_TF_SEC[timeframe] || 0;
@@ -880,6 +858,7 @@ export default function CryptoKlinePanel({
     setSelectedTradeId(null);
     setSelectedWatchId(null);
     pendingJumpRef.current = null;
+    setTradeFilter('FORMAL');
   }, [symbol]);
 
   useEffect(() => {
@@ -888,9 +867,15 @@ export default function CryptoKlinePanel({
   }, [timeframe]);
 
   // 当前查看的方向（默认跟随 AI 综合推荐，也可手动切换审视做多 / 做空预案）
-  const setups = useMemo(() => Object.fromEntries(Object.entries(dataMap).map(([sym, data]) =>
-    [sym, inspectClosedSetup(data?.timeframes, sym, snapshotTime(data))]
-  )), [dataMap]);
+  const setups = useMemo(() => Object.fromEntries(Object.entries(dataMap).map(([sym, data]) => {
+    const now = snapshotTime(data);
+    const error = ['4h','1h','15m'].find(iv => data?.errors?.[iv]);
+    if (!now || error || Math.floor(now / 900) < Math.floor(Date.now() / 900000)) {
+      return [sym, { closeTs: now ? Math.floor(now / 900) * 900 : 0,
+        reason: error ? error + ' 行情未完成更新' : '等待最新收盘数据', candidate: null }];
+    }
+    return [sym, inspectClosedSetup(data.timeframes, sym, now)];
+  })), [dataMap]);
   const setup = setups[symbol] || { reason: '等待行情', closeTs: 0 };
   const activeSide = buffTab === 'AUTO'
     ? (setup.candidate?.side || activeAnalysis?.aiAdvice?.side || 'LONG')
@@ -898,7 +883,7 @@ export default function CryptoKlinePanel({
   const activeEval = activeAnalysis?.evalBySide?.[activeSide] || activeAnalysis?.aiAdvice || null;
   const candidate = setup.candidate?.side === activeSide ? setup.candidate : null;
   const preview = activeEval?.plan || activeAnalysis?.tradePlan || null;
-  // 主档直接使用 v10 截面。宽档保留手动测算，不能在扩大止损后继续沿用原风险档位。
+  // 主档直接使用 v10 截面。宽档仅预览价格，不能在扩大止损后继续沿用原风险档位。
   const activePlan = useMemo(() => {
     if (!preview) return null;
     const entry = candidate?.entry ?? preview.entry;
@@ -2614,21 +2599,6 @@ export default function CryptoKlinePanel({
     chart.timeScale().setVisibleLogicalRange({ from, to });
   };
 
-  const toneColor = (tone) => {
-    if (tone === 'profit') return '#3dd68c';
-    if (tone === 'teal') return '#2dd4bf';
-    if (tone === 'loss') return '#f87171';
-    if (tone === 'amber') return '#f5b731';
-    return 'var(--dim)';
-  };
-
-  const toneBg = (tone) => {
-    if (tone === 'profit') return 'rgba(61, 214, 140, 0.14)';
-    if (tone === 'teal') return 'rgba(45, 212, 191, 0.14)';
-    if (tone === 'loss') return 'rgba(248, 113, 113, 0.14)';
-    if (tone === 'amber') return 'rgba(245, 183, 49, 0.14)';
-    return 'rgba(148, 163, 184, 0.12)';
-  };
 
   const chipBtn = (isActive, onClick, label, key) => (
     <button
@@ -2643,6 +2613,10 @@ export default function CryptoKlinePanel({
 
   const getCoinRadarBadge = (snapshot) => {
     const c = snapshot?.candidate;
+    if (!c && !snapshot?.reason && snapshot?.zones?.length) return {
+      text: snapshot.zones[0].zone === 'WATCH' ? '关键位观察' : '到位待确认',
+      bg: 'rgba(245,183,49,0.14)', color: 'var(--dim)',
+    };
     if (!c) return { text: snapshot?.reason ? '待补数据' : '等待条件', bg: 'rgba(148,163,184,0.12)', color: 'var(--dim)' };
     if (c.isCounterProbe) return {
       text: snapshot.comparison.excludeProbe ? '单触点·仅复核' : '仅观察',
@@ -2654,7 +2628,7 @@ export default function CryptoKlinePanel({
       color: c.side === 'SHORT' ? '#f87171' : '#3dd68c',
     };
   };
-
+  const viewBadge = getCoinRadarBadge({ ...setup, candidate, zones: setup.zones?.filter(z => z.side === activeSide) });
   // 推送通知深链（/m?symbol=BTC&trade=N01）数据加载后自动定位并展开该单详情卡
   useEffect(() => {
     const pending = pendingDeepTradeRef.current;
@@ -2662,6 +2636,7 @@ export default function CryptoKlinePanel({
     const hit = tradeRecords.trades.find((t) => String(t.id).toUpperCase() === pending.id);
     if (hit) {
       pendingDeepTradeRef.current = null;
+      setTradeFilter(hit.isCounterProbe ? 'PROBE' : 'FORMAL');
       setSelectedTradeId(hit.id);
     }
   }, [symbol, tradeRecords]);
@@ -2678,6 +2653,7 @@ export default function CryptoKlinePanel({
         const hit = tradeRecords.trades.find((t) => String(t.id).toUpperCase() === String(tradeId).toUpperCase());
         if (hit) {
           pendingDeepTradeRef.current = null;
+          setTradeFilter(hit.isCounterProbe ? 'PROBE' : 'FORMAL');
           jumpToTrade(hit);
           return;
         }
@@ -3003,9 +2979,9 @@ export default function CryptoKlinePanel({
             {!mobileMode && activeEval && (
               <span
                 className="crypto-signal-verdict"
-                style={{ background: getCoinRadarBadge(setup).bg, color: getCoinRadarBadge(setup).color }}
+                style={{ background: viewBadge.bg, color: viewBadge.color }}
               >
-                {candidate ? (candidate.isCounterProbe ? '仅观察' : '收盘候选') : '等待收盘条件'}
+                {viewBadge.text}
               </span>
             )}
           </div>
@@ -3141,7 +3117,7 @@ export default function CryptoKlinePanel({
                   </>
                 ) : (
                   <>
-                    <span className="cw-tag pure">纯极值</span>
+                    <span className="cw-tag pure">{selectedWatch.nearestLevel ? '仅观察' : '纯极值'}</span>
                     <span>
                       未确认同向关键位共振
                       {selectedWatch.nearestLevel
@@ -3185,9 +3161,25 @@ export default function CryptoKlinePanel({
           />
         </div>
 
+        {showWatchSignals && setup.zones?.length > 0 && (
+          <div aria-label="4H 关键位观察区" style={{ display: 'grid', gap: 5, margin: '8px 0', fontSize: 12, lineHeight: 1.55 }}>
+            {setup.zones.map(z => (
+              <div key={z.side + ':' + z.level} style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '2px 10px',
+                padding: '6px 10px', borderRadius: 6, borderLeft: '3px solid ' + (z.zone === 'WATCH' ? '#e5a520' : '#14b8a6'),
+                background: z.zone === 'WATCH' ? 'rgba(229,165,32,.10)' : 'rgba(20,184,166,.09)' }}>
+                <b>{z.zone === 'WATCH' ? '4H 观察区' : '4H 位置达标'} · {z.side === 'SHORT' ? '压力' : '支撑'}</b>
+                <span>{z.kind} {formatCryptoPrice(z.level, symbol)}</span>
+                <span>15m 极值 {formatCryptoPrice(z.price, symbol)} · {z.gap < 0 ? '刺破收回' : '距离'} {(100 * Math.abs(z.gap)).toFixed(3)}%</span>
+                {z.rightGap > 0.008 && <span>右脚偏离 {(100 * z.rightGap).toFixed(2)}% &gt; 0.80%</span>}
+                <span>{z.zone === 'WATCH' ? '距关键位超过 0.35%，仅观察' : '仅位置条件，需核对三周期信号'}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
         {showWatchSignals && watchSignals4h.length > 0 && (
           <div className="crypto-watch-strip" aria-label="4H 观察信号快捷栏">
-            <span className="cw-strip-label" title="实框★ = 4H关键位+超买超卖共振；虚框 = 纯4H超买超卖未遇前高前低；点击可切 1H / 15m 观察">
+            <span className="cw-strip-label" title="实框★ = 4H关键位+超买超卖共振；近撑/近压 = 距关键位 0.35%–0.65%，仅观察；点击可切 1H / 15m 观察">
               4H 观察
             </span>
             <div className="cw-strip-list">
@@ -3242,17 +3234,17 @@ export default function CryptoKlinePanel({
             recordsOpen={mobileMode ? mobileTab === 'records' : showRecords}
             onToggleRecords={() => (mobileMode ? setMobileTab((t) => (t === 'records' ? 'plan' : 'records')) : setShowRecords((v) => !v))}
             probeFilter={probeTradeCount > 0 ? {
-              value: tradeFilter,
+              value: visibleFilter,
               onChange: (mode) => { setTradeFilter(mode); setSelectedTradeId(null); },
               options: [
                 { key: 'ALL', label: `全部 ${allSymbolTrades.length}`, title: '同时展示正式单（1.0%/0.5%）与独立记录的逆势 0.2% 试探单' },
                 { key: 'FORMAL', label: `正式 ${formalTradeCount}`, title: '仅展示顺势 A/B 级与逆势双满足 0.5% 正式单' },
-                { key: 'PROBE', label: `逆0.2% ${probeTradeCount}`, title: '仅展示未双满足的逆势 0.2% 试探观察单（P/NP 编号）' },
+                { key: 'PROBE', label: `观察 ${probeTradeCount}`, title: '逆势试探仅记录模拟结果，不计入正式持仓或推送' },
               ],
             } : null}
             archiveSwitch={symbol === 'BTC' ? {
               value: btcArchiveMode,
-              onChange: (mode) => { setBtcArchiveMode(mode); setSelectedTradeId(null); },
+              onChange: (mode) => { setBtcArchiveMode(mode); setTradeFilter('FORMAL'); setSelectedTradeId(null); },
               options: [
                 { key: 'CAUSAL', label: `严格因果 ${CAUSAL_ARCHIVE_BY_SYMBOL.BTC?.length || 25}`, title: '2026-10-01 至 12-20 逐根 15m 盲扫（含独立逆势 0.2% 试探单，与其余 6 标的同口径）' },
                 { key: 'REVIEW', label: `复盘案例 ${BTC_REVIEW_ARCHIVE_TRADES.length}`, title: '精选 23 笔标准形态复盘案例（含 75 张 4H/1H/15m 复盘图）' },
@@ -3411,7 +3403,8 @@ export default function CryptoKlinePanel({
         const tierLabel = setup.reason || (!candidate ? '等待收盘候选'
           : setup.comparison.excludeProbe ? '单触点 · 试算排除'
             : isCounterProbeLive ? '仅观察 · ' + candidate.missingReason
-            : stopTier === 'WIDE' ? '宽档模拟' : 'v10 候选 · ' + candidate.sizingTag);
+            : stopTier === 'WIDE' ? '宽档仅预览价格' : 'v10 候选 · ' + candidate.sizingTag);
+        const shadow = effectiveRiskPct > 0 ? shadowFirstWeight(candidate, tf1?.lastEma21) : null;
         const batchRiskPct = effectiveRiskPct;
         const totalRiskU = sizing.riskAmountU;
         const totalNotionalU = sizing.notionalU;
@@ -3429,13 +3422,11 @@ export default function CryptoKlinePanel({
             <div className="glass-card opt-section-card crypto-ai-card">
               <div className="opt-section-head" style={{ marginBottom: 10 }}>
                 <div className="opt-section-title">
-                  <span className="opt-section-bar" style={{ background: isCounterProbeLive ? '#a78bfa' : toneColor(activeEval.actionTone) }} />
+                  <span className="opt-section-bar" style={{ background: viewBadge.color }} />
                   <span>{symbol} 三周期位置与信号</span>
                   <span
                     className="crypto-ai-pill"
-                    style={isCounterProbeLive
-                      ? { background: 'rgba(167,139,250,0.16)', color: '#c4b5fd' }
-                      : { background: toneBg(activeEval.actionTone), color: toneColor(activeEval.actionTone) }}
+                    style={{ background: viewBadge.bg, color: viewBadge.color }}
                   >
                     {tierLabel}
                   </span>
@@ -3473,7 +3464,7 @@ export default function CryptoKlinePanel({
               </div>
 
               <div className="crypto-tier-inline" style={{ marginTop: 10 }}>
-                <span>截至 {formatCrosshairTime(setup.closeTs)} · 15m 收盘快照</span>
+                <span>截至 {setup.closeTs > 0 ? formatCrosshairTime(setup.closeTs) : '—'} · 15m 收盘快照</span>
                 <span>4H 水平线按已收盘数据，指标含当时可见的 15m 合成值。</span>
                 {candidate && <span>结构空间 {candidate.structRr2.toFixed(2)}R · 右脚偏离 {pct(candidate.matched.p2Shortfall * 100)}</span>}
                 {candidate && <span>去重试算 {setup.comparison.hits}/3 · {setup.comparison.grade}（v10 原计分 {candidate.clarityHits}/3）</span>}
@@ -3510,7 +3501,9 @@ export default function CryptoKlinePanel({
                   </div>
                 </div>
               </div>
-
+              {stopTier === 'WIDE' && <div className="crypto-tier-inline">
+                宽档仅预览止损和目标价。止损距离已改变，不沿用主档风险与仓位。
+              </div>}
               <div className="crypto-tf-summary-wrap">
                 <table className="crypto-tf-summary-table">
                   <thead>
@@ -3529,7 +3522,12 @@ export default function CryptoKlinePanel({
                   </tbody>
                 </table>
               </div>
-
+              {shadow != null && (
+                <div className="crypto-tier-inline" style={{ margin: '8px 0' }}>
+                  <span>首批对照试算 · {shadow < 0.25 ? '逆势或未通过 1H EMA21' : '顺势且通过 1H EMA21'}</span>
+                  <span>A 批 {shadow * 100}% · 风险 {(totalRiskU * shadow).toFixed(2)}U · 正式规则仍为 25%</span>
+                </div>
+              )}
               <div className="crypto-plan-strip">
                 <div><span>SL</span><b style={{ color: '#f87171' }}>{px(activeStopPrice)}</b><small>-{sizing.riskDistPct.toFixed(2)}%</small></div>
                 <div><span>T1</span><b style={{ color: '#2dd4bf' }}>{px(fixedT1Price)}</b><small>固定 1.50R · 平半推保本</small></div>
