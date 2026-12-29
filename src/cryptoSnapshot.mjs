@@ -256,3 +256,76 @@ export function buildBuffChecklist(setup, side, opts = {}) {
   };
 }
 
+/**
+ * 统一计算 4H 关键位三口径距离（供下方距离栏与点按详情浮层共用，保证 100% 同口径）：
+ * - 现价距离 liveDistPct
+ * - 已收 15m 极值距离 extDistPct（近 6 根已收 15m 内有效 W/M 取双脚最深极点，否则回退末根已收 15m 高/低）
+ * - 已收 15m 收盘距离 closeDistPct
+ */
+export function computeKeyLevelDistances(levelPrice, ctx = {}) {
+  const { liveSpot = null, lastClosed15 = null, pattern15m = null } = ctx || {};
+  const hasLevel = Number.isFinite(levelPrice) && levelPrice > 0;
+  const hasLive = Number.isFinite(liveSpot) && liveSpot > 0;
+  const hasClosed15 = Boolean(
+    lastClosed15
+    && Number.isFinite(lastClosed15.time)
+    && Number.isFinite(lastClosed15.high)
+    && Number.isFinite(lastClosed15.low)
+    && Number.isFinite(lastClosed15.close)
+    && lastClosed15.close > 0
+  );
+  const refPrice = hasLive ? liveSpot : (hasClosed15 ? lastClosed15.close : null);
+  const isAbove = typeof ctx?.isAbove === 'boolean'
+    ? ctx.isAbove
+    : (hasLevel && refPrice != null ? levelPrice >= refPrice : true);
+
+  if (!hasLevel) {
+    return { isAbove, liveDistPct: null, extInfo: null, extDistPct: null, closeDistPct: null };
+  }
+
+  const liveDistPct = hasLive ? ((levelPrice - liveSpot) / liveSpot) * 100 : null;
+  const closeDistPct = hasClosed15 ? ((levelPrice - lastClosed15.close) / lastClosed15.close) * 100 : null;
+
+  let extInfo = null;
+  if (hasClosed15) {
+    const pat = isAbove ? pattern15m?.doubleTop : pattern15m?.doubleBottom;
+    const p1 = isAbove ? pat?.h1 : pat?.l1;
+    const p2 = isAbove ? pat?.h2 : pat?.l2;
+    const isRecent = Boolean(
+      p1 && p2
+      && Number.isFinite(p1.price) && Number.isFinite(p2.price)
+      && Number.isFinite(p2.time)
+      && p2.time <= lastClosed15.time
+      && (lastClosed15.time - p2.time) <= 6 * 900
+    );
+    if (isRecent) {
+      extInfo = {
+        price: isAbove ? Math.max(p1.price, p2.price) : Math.min(p1.price, p2.price),
+        label: isAbove ? ' M顶极高' : ' W底极低',
+        source: 'pattern',
+      };
+    } else {
+      extInfo = {
+        price: isAbove ? lastClosed15.high : lastClosed15.low,
+        label: isAbove ? '高' : '低',
+        source: 'bar',
+      };
+    }
+  }
+
+  const extDistPct = extInfo
+    ? ((isAbove ? (levelPrice - extInfo.price) : (extInfo.price - levelPrice)) / levelPrice) * 100
+    : null;
+
+  return { isAbove, liveDistPct, extInfo, extDistPct, closeDistPct };
+}
+
+export function formatKeyLevelExtDist(extDistPct) {
+  if (extDistPct == null || !Number.isFinite(extDistPct)) return '—';
+  const abs = Math.abs(extDistPct);
+  const digits = abs < 0.2 ? 4 : (abs < 1 ? 3 : 2);
+  const numStr = abs.toFixed(digits);
+  return extDistPct < 0 ? `刺破${numStr}%` : `距${numStr}%`;
+}
+
+

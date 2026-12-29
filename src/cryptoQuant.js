@@ -1045,8 +1045,8 @@ export function detectMajor4hLevels(candles4h = [], closeTs = Infinity, symbol =
  *   优先保留并更新其最新触碰/角色，最小非重叠间距由 enterSpacing 放宽至 retainSpacing = max(1.2%, minSpacing*0.72)。
  * - 失效（Invalidation）：候选池已淘汰（滑出 220 根窗 / 距现价 >22% / 近 24 根实体穿烂 ≥4 次 / 单次位近期被穿）、
  *   或与更高分保留位发生价区重叠（间距 < retainSpacing）时立即剔除。
- * - 替换（Replacement）：空槽优先按 enterSpacing（箱体极值允许按 retainSpacing）补入新候选；
- *   满 6 槽时仅允许近处（≤12%）或箱体极值新候选替换远期（>12%）非极值老线，或以显著分差（≥1.35×+3）替换更远的非极值弱位。
+ * - 替换（Replacement）：空槽优先按 enterSpacing（近处 ≤12% 且 ≥3 触强聚类或箱体极值允许按 retainSpacing）补入新候选；
+ *   满 6 槽时仅允许近处（≤12%）或箱体极值新候选替换距现价 >12% 的远期非极值老线；若 6 槽均在 ≤12% 内或为箱体极值，则不替换。
  */
 export function stepStable4hLevels(prevActive = [], raw = null) {
   if (!raw) return [];
@@ -1132,7 +1132,8 @@ export function stepStable4hLevels(prevActive = [], raw = null) {
 
   const pickReplaceVictim = (cand) => {
     const candDist = Math.abs(cand.price - spot) / spot;
-    // 优先替换距现价 >12% 的远期非极值老线
+    if (!(candDist <= 0.12 || cand.isRangeExtreme)) return -1;
+    // 满 6 槽时仅允许替换距现价 >12% 的远期非极值老线；若全为近端（≤12%）或箱体极值则不替换
     let farIdx = -1;
     let farDist = 0.12;
     for (let k = 0; k < kept.length; k += 1) {
@@ -1143,20 +1144,7 @@ export function stepStable4hLevels(prevActive = [], raw = null) {
         farIdx = k;
       }
     }
-    if (farIdx >= 0 && (candDist <= 0.12 || cand.isRangeExtreme)) return farIdx;
-    // 其次仅当新候选为箱体极值，或分数显著领先且更靠近现价时，替换最弱的非极值位
-    let weakIdx = -1;
-    let weakScore = Infinity;
-    for (let k = 0; k < kept.length; k += 1) {
-      if (kept[k].isRangeExtreme) continue;
-      const kd = Math.abs(kept[k].price - spot) / spot;
-      const stronger = cand.isRangeExtreme || (cand.score >= kept[k].score * 1.35 + 3 && candDist < kd);
-      if (stronger && kept[k].score < weakScore) {
-        weakScore = kept[k].score;
-        weakIdx = k;
-      }
-    }
-    return weakIdx;
+    return farIdx;
   };
 
   // 2) 补入新多次聚类候选（普通位用 enterSpacing；箱体极值或近处 ≥3 触强聚类允许以 retainSpacing 与保留位共存，不挤掉已保留位）
@@ -1346,20 +1334,31 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
     }
     if (!peakBar || peakBar.time < windowStart || !Number.isFinite(extPrice)) continue;
     const peak = items.find((pt) => pt.time === peakBar.time);
-    // 冻结在这一轮开始前能看到的水平位。今天的聚类中心、角色和排名不能回填过去。
+    // 冻结在这一轮开始前能看到的水平位与 EMA200（time + 14400 <= startTime）。今天的聚类中心、角色和排名不能回填过去。
     const counts = { RES: 0, SUP: 0, FLIP: 0 };
     const prefix = { RES: '压', SUP: '撑', FLIP: '换' };
     const asOfLevels = detectMajor4hLevels(closed, startTime).map((lv) => ({
       ...lv, code: prefix[lv.role] + (++counts[lv.role]),
     }));
+    let asOfEma200 = null;
+    let asOfEma200Time = null;
+    for (const pt of (ema200_4h || [])) {
+      if (pt.time + 14400 <= startTime && candleByTime.has(pt.time) && Number.isFinite(pt.value) && pt.value > 0) {
+        if (asOfEma200Time == null || pt.time > asOfEma200Time) {
+          asOfEma200Time = pt.time;
+          asOfEma200 = pt.value;
+        }
+      }
+    }
     const candidates = [...asOfLevels];
-    const e200 = ema200ByTime.get(peakBar.time);
-    if (Number.isFinite(e200) && e200 > 0) {
+    // 保持原信号口径：极值柱 EMA200 共振仅用于判定原共振徽章，并另标极值时间，不混入波段起点前 asOfEma200
+    const peakEma200 = ema200ByTime.get(peakBar.time);
+    if (Number.isFinite(peakEma200) && peakEma200 > 0) {
       candidates.push({
         code: 'EMA200',
         kind: '4H EMA200',
         role: 'EMA200',
-        price: e200,
+        price: peakEma200,
         highCount: 1,
         lowCount: 1,
       });
@@ -1384,6 +1383,7 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
             price: lv.price,
             distPct: Number((absDist * 100).toFixed(2)),
             shortfallPct: Number((shortfall * 100).toFixed(2)),
+            ...(lv.role === 'EMA200' ? { ema200At: peakBar.time } : {}),
             _absDist: absDist,
           };
         }
@@ -1428,7 +1428,9 @@ export function detect4hWatchSignals(candles4h = [], osc4h = [], ema200_4h = [],
       hitLevel,
       nearestLevel,
       asOfLevels,
-      asOfEma200: Number.isFinite(e200) && e200 > 0 ? e200 : null,
+      asOfEma200,
+      asOfEma200Time,
+      peakEma200: Number.isFinite(peakEma200) && peakEma200 > 0 ? peakEma200 : null,
       badge: cl.confirmedAt ? badge : `形成中·${badge}`,
     });
   }

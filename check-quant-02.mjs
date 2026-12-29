@@ -14,7 +14,11 @@ import {
   inspectClosedSetup,
   scanLiveForwardTrades,
 } from './src/cryptoQuant.js';
-import { buildBuffChecklist } from './src/cryptoSnapshot.mjs';
+import {
+  buildBuffChecklist,
+  computeKeyLevelDistances,
+  formatKeyLevelExtDist,
+} from './src/cryptoSnapshot.mjs';
 
 function makeSynthetic4h(count = 260, seed = 42) {
   let s = seed >>> 0;
@@ -311,4 +315,185 @@ function makeSynthetic4h(count = 260, seed = 42) {
   assert.equal(formalOk.items.length, 5);
 }
 
-console.log('OK：QUANT-02 4H 关键位稳定性对照、历史观察复盘冻结与叠 Buff 条件核对回归全部通过');
+// ── 6. 满 6 槽边界单测：全近端（≤12%）绝不替换；仅当存在 >12% 远端非极值时才替换 ──
+{
+  const mkLv = (price, role, touchCount, score, opts = {}) => ({
+    price,
+    bandLow: price * 0.996,
+    bandHigh: price * 1.004,
+    role,
+    kind: role === 'RES' ? '箱体上沿' : role === 'SUP' ? '箱体下沿' : '支阻互换',
+    touchCount,
+    firstTime: 1760000000,
+    lastTime: 1765000000,
+    touches: Array.from({ length: touchCount }, (_, i) => ({ time: 1760000000 + i * 86400, price, kind: role === 'RES' ? 'H' : 'L' })),
+    isRangeExtreme: Boolean(opts.isRangeExtreme),
+    isSinglePivot: Boolean(opts.isSinglePivot),
+    score,
+  });
+
+  // 6a) 6 槽全部在 ≤12% 近端内：即使新候选分数远高（30.0 vs 8.0），也严禁替换任何近端已保留位
+  const spot = 50000;
+  const sixNear = [
+    mkLv(55500, 'RES', 2, 8.0),  // +11.0% (≤12%)
+    mkLv(53500, 'RES', 2, 8.5),  // +7.0%
+    mkLv(51600, 'FLIP', 2, 9.0), // +3.2%
+    mkLv(48500, 'FLIP', 2, 8.2), // -3.0%
+    mkLv(46500, 'SUP', 2, 8.4),  // -7.0%
+    mkLv(44500, 'SUP', 2, 8.1),  // -11.0% (≤12%)
+  ];
+  const superStrongNear = mkLv(50100, 'FLIP', 5, 30.0); // 距各槽 ≥2.9%，分数碾压，但 6 槽全为近端
+  const resAllNear = stepStable4hLevels(sixNear, {
+    spot,
+    clusterTol: 0.008,
+    minSpacing: 0.025,
+    scored: [superStrongNear, ...sixNear],
+    singleExtras: [],
+  });
+  assert.equal(resAllNear.length, 6);
+  assert.ok(!resAllNear.some((l) => Math.abs(l.price - 50100) < 1), 'QUANT-02: 满 6 槽且全在 ≤12% 近端时绝不能挤掉近端已保留位');
+  for (const prev of sixNear) {
+    assert.ok(resAllNear.some((l) => Math.abs(l.price - prev.price) < 1), `QUANT-02: 近端已保留位 ${prev.price} 不应被替换`);
+  }
+
+  // 6b) 若有 >12% 远端非极值老线（57500, +15%），近端新候选（50100）应仅替换该远端非极值位
+  const fiveNearOneFar = [
+    mkLv(57500, 'RES', 2, 9.5),  // +15.0% (>12%, 非极值，应被替换)
+    ...sixNear.slice(1),
+  ];
+  const resWithFar = stepStable4hLevels(fiveNearOneFar, {
+    spot,
+    clusterTol: 0.008,
+    minSpacing: 0.025,
+    scored: [superStrongNear, ...fiveNearOneFar],
+    singleExtras: [],
+  });
+  assert.equal(resWithFar.length, 6);
+  assert.ok(resWithFar.some((l) => Math.abs(l.price - 50100) < 1), 'QUANT-02: 存在 >12% 远端非极值老线时，近端强位应替换之');
+  assert.ok(!resWithFar.some((l) => Math.abs(l.price - 57500) < 1), 'QUANT-02: 远端 >12% 非极值位 57500 应被替换出列');
+
+  // 6c) 若远端 >12% 是箱体极值（isRangeExtreme: true），同样受保护不可替换
+  const fiveNearOneFarExtreme = [
+    mkLv(57500, 'RES', 3, 14.0, { isRangeExtreme: true }),
+    ...sixNear.slice(1),
+  ];
+  const resFarExtreme = stepStable4hLevels(fiveNearOneFarExtreme, {
+    spot,
+    clusterTol: 0.008,
+    minSpacing: 0.025,
+    scored: [superStrongNear, ...fiveNearOneFarExtreme],
+    singleExtras: [],
+  });
+  assert.ok(resFarExtreme.some((l) => Math.abs(l.price - 57500) < 1), 'QUANT-02: 远端箱体极值位不可被替换');
+  assert.ok(!resFarExtreme.some((l) => Math.abs(l.price - 50100) < 1), 'QUANT-02: 无可替换的非极值远端时不应挤掉任何已保留位');
+}
+
+// ── 7. 历史复盘 asOfEma200 严格取 startTime 前最后已收 4H（time+14400<=startTime），缺历史绝不回退实时 ──
+{
+  const bars = makeSynthetic4h(280, 303);
+  const nowSec = bars[bars.length - 1].time + 14400;
+  const tf4 = analyzeSingleTimeframe(bars, '4h', { nowSec });
+  const signals = detect4hWatchSignals(bars, tf4.osc, tf4.ema200, null, nowSec);
+  assert.ok(signals.length > 0, 'QUANT-02: 合成 4H 应产生观察信号');
+  for (const sig of signals) {
+    if (sig.asOfEma200 != null) {
+      assert.ok(
+        sig.asOfEma200Time != null && sig.asOfEma200Time + 14400 <= sig.startTime,
+        `QUANT-02: ${sig.id} asOfEma200 必须来自 startTime 前已收 4H（time+14400<=startTime），不得取 peakBar.time`
+      );
+      const exactPt = tf4.ema200.find((p) => p.time === sig.asOfEma200Time);
+      assert.equal(sig.asOfEma200, exactPt?.value, `QUANT-02: ${sig.id} asOfEma200 值应与对应历史 4H 收盘值一致`);
+    }
+  }
+
+  // 7b) 构造缺少 startTime 之前 EMA200 历史的数据（仅提供最后一个观察点之后/当根的 EMA200），
+  // 验证 asOfEma200 必须返回 null，绝不回退到极值柱或实时 EMA200；同时极值柱共振仍保留原信号并标注 ema200At
+  const target = signals[signals.length - 1];
+  const peakOnlyEma200 = [
+    { time: target.time, value: target.price }, // 放在 peakBar.time 处触发原 EMA200 共振
+    { time: bars[bars.length - 1].time, value: 99999 }, // 实时末根 EMA200，绝不能被回退采用
+  ];
+  const resNoHist = detect4hWatchSignals(bars, tf4.osc, peakOnlyEma200, null, nowSec);
+  const found = resNoHist.find((s) => s.startTime === target.startTime && s.side === target.side);
+  assert.ok(found, 'QUANT-02: 应复现目标观察信号');
+  assert.equal(found.asOfEma200, null, 'QUANT-02: 缺少 startTime 前已收 4H EMA200 时必须返回 null，严禁回退实时或极值柱值');
+  assert.equal(found.asOfEma200Time, null);
+  if (found.hitLevel?.role === 'EMA200') {
+    assert.equal(found.hitLevel.ema200At, found.time, 'QUANT-02: 极值柱 EMA200 共振应显式标注极值时间');
+  }
+}
+
+// ── 8. 距离栏与详情弹窗共用三口径距离计算（W底 / M顶 / 过期回退 / 缺数据）──
+{
+  const tNow = 1798500000;
+
+  // 8a) Codex 指定 W 底复现样例：中心 48697.1667，W 低 48676.5 / 48800（近 6 根内），末根低 49000、收 49050，现价 49060
+  const ctxW = {
+    liveSpot: 49060,
+    lastClosed15: { time: tNow, high: 49120, low: 49000, close: 49050 },
+    pattern15m: {
+      doubleBottom: {
+        l1: { time: tNow - 10 * 900, price: 48676.5 },
+        l2: { time: tNow - 2 * 900, price: 48800 },
+      },
+      doubleTop: null,
+    },
+  };
+  const barW = computeKeyLevelDistances(48697.1667, { ...ctxW, isAbove: false }); // 距离栏显式传下方
+  const popW = computeKeyLevelDistances(48697.1667, ctxW); // 弹窗自动判定下方
+  assert.deepEqual(barW, popW, 'QUANT-02: 距离栏与详情弹窗必须输出完全一致的三口径结果');
+  assert.equal(barW.extInfo.source, 'pattern');
+  assert.equal(barW.extInfo.price, 48676.5);
+  assert.equal(formatKeyLevelExtDist(barW.extDistPct), '刺破0.0424%');
+  assert.equal(formatKeyLevelExtDist(popW.extDistPct), '刺破0.0424%');
+
+  // 8b) M 顶样例：上方中心 50765.7，M 顶双高 50720 / 50810（近 6 根内），末根高 50400、收 50300，现价 50310
+  const ctxM = {
+    liveSpot: 50310,
+    lastClosed15: { time: tNow, high: 50400, low: 50250, close: 50300 },
+    pattern15m: {
+      doubleTop: {
+        h1: { time: tNow - 9 * 900, price: 50720 },
+        h2: { time: tNow - 3 * 900, price: 50810 },
+      },
+      doubleBottom: null,
+    },
+  };
+  const barM = computeKeyLevelDistances(50765.7, { ...ctxM, isAbove: true });
+  const popM = computeKeyLevelDistances(50765.7, ctxM);
+  assert.deepEqual(barM, popM, 'QUANT-02: M 顶距离栏与弹窗必须完全一致');
+  assert.equal(barM.extInfo.source, 'pattern');
+  assert.equal(barM.extInfo.price, 50810);
+  assert.equal(formatKeyLevelExtDist(barM.extDistPct), '刺破0.0873%');
+
+  // 8c) 形态过期（p2 距末根已收 15m 超过 6 根 = 7 根）→ 必须回退末根已收 15m 低 49000（距 0.622%）
+  const ctxExpired = {
+    ...ctxW,
+    pattern15m: {
+      doubleBottom: {
+        l1: { time: tNow - 14 * 900, price: 48676.5 },
+        l2: { time: tNow - 7 * 900, price: 48800 },
+      },
+      doubleTop: null,
+    },
+  };
+  const expRes = computeKeyLevelDistances(48697.1667, ctxExpired);
+  assert.equal(expRes.extInfo.source, 'bar');
+  assert.equal(expRes.extInfo.price, 49000);
+  assert.equal(formatKeyLevelExtDist(expRes.extDistPct), '距0.622%');
+
+  // 8d) 缺数据（无现价、无已收 15m / 仅缺现价）→ 优雅返回 null 与 '—'，绝无 NaN
+  const allMissing = computeKeyLevelDistances(48697.1667, { liveSpot: null, lastClosed15: null, pattern15m: null });
+  assert.equal(allMissing.liveDistPct, null);
+  assert.equal(allMissing.extDistPct, null);
+  assert.equal(allMissing.closeDistPct, null);
+  assert.equal(formatKeyLevelExtDist(allMissing.extDistPct), '—');
+
+  const noLive = computeKeyLevelDistances(48697.1667, { ...ctxW, liveSpot: null });
+  assert.equal(noLive.liveDistPct, null);
+  assert.equal(formatKeyLevelExtDist(noLive.extDistPct), '刺破0.0424%');
+  assert.ok(Number.isFinite(noLive.closeDistPct));
+}
+
+console.log('OK：QUANT-02 4H 关键位稳定性对照、历史观察复盘冻结、统一三口径距离与叠 Buff 条件核对回归全部通过');
+
