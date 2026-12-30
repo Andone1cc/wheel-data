@@ -21,5 +21,6 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci
+      - run: node check-tv-events.cjs
       - run: npm run check
       - run: npm run build
