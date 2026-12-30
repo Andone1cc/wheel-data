@@ -2,6 +2,13 @@
 
 最后更新：2026-12-30 · Gemini
 
+## 进行中：QUANT-04（分支 `gemini/quant-04-shadow`，基线 `8f052bd`，`Refs #7`，待 Codex 验收与衔接接收端）
+- **第一阶段（本次优先交付 PR）：「波段过滤器 0822 只读副图」**
+  - 新增统一模型、双同名 `Plot` CSV 解析、去重与只读增量客户端 [`src/waveFilter0822.js`](src/waveFilter0822.js)，以及响应式深浅色副图 [`src/WaveFilter0822Subchart.jsx`](src/WaveFilter0822Subchart.jsx) / [`src/waveFilter0822.css`](src/waveFilter0822.css)，挂载于 [`src/CryptoKlinePanel.jsx`](src/CryptoKlinePanel.jsx) `图层 → 副图波段过滤器 0822 (只读)`（**默认关闭**，保留原副图，关闭时零 UI 变动、零额外请求）。
+  - 支持用户本机合法数据 CSV/JSON 导入（按列下标映射 `time`、`背离线`、`超买区域`、`超卖区域`、`二级超买`、`二级超卖`、两个同名 `Plot`）、独立原始 `波动预警` 灰影与 `顶底背离` 多空/中性文字（严禁拿超买超卖猜背离）、未知 `firstSeenAt` 仅限历史静态图展示并严禁进入因果视图、可测试本地增量追加与统一去重，以及标的/来源/周期一致性严格隔离。
+  - **预留给 Codex 的只读增量接口入口**：前端仅在用户手动启用后调用同源只读 `GET /api/tv-events?symbol=BTCUSDT.P&interval=15&exchange=BINANCE`（周期用分钟数字 `5/15/60/240`，复用页面现有 `whl-cloud-pwd` Bearer 凭证、不写死凭证，无权限/未配置优雅显示「未连接」）。**本分支未改 `api/*`、未改 `vercel.json`、未触碰生产数据/提醒或 v10 策略**。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与专项自检 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
+- **第二阶段（已在同分支前置提交留档，待后续推进）**：#7 原多周期叠 Buff 放量收回/延续离线研究引擎 [`src/cryptoShadowResearch.js`](src/cryptoShadowResearch.js) 与 Binance 官方校验聚合脚本 [`research/quant04-shadow-replay.mjs`](research/quant04-shadow-replay.mjs)（commit `929cf34`，未接入生产与 UI）。
+
 ## 最新改动（`main`，继 PR #6 `4e51259` 合入后）
 - **默认开启图表「三级 S/A 视图」、调小压力支撑字号并新增文字标注开关（`src/CryptoKlinePanel.jsx` / `src/CryptoMiniOverview.jsx`）**：按用户要求将图表默认展示层 `levelViewMode` 设为 `'tiered'`（进页即展示 S/A 级关键位、距离栏等级标与三级 4H 观察，B 级观察位仍默认关闭可在「图层」一键叠加，取消勾选「三级 S/A 视图」可随时切回 v10 图层）；移除副图下方 `.crypto-nb-tiered-banner` 蓝条；调小压力/支撑文字与价格数字字号（主图 `10px → 8.5px`、形成点 `9px → 8px`、走势概览右轴 `9px → 8px`），并在「图层」新增 **`关键位文字标注`** 开关（`showKeyLevelLabels`，**默认关闭**，开启后才在主图右侧绘制文字/价格胶囊，关闭时主图只保留淡色区间与水平中心线且点按线体仍可弹详情）。**生产开单引擎、交易存档、手机推送与叠 Buff 判定仍 100% 保持 `v10` 不变**。
 

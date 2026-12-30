@@ -36,6 +36,7 @@ import {
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeColor, tradeTone } from './CryptoTradeCard.jsx';
 import CryptoAlertSheet from './CryptoAlertSheet.jsx';
 import CryptoMiniOverview from './CryptoMiniOverview.jsx';
+import WaveFilter0822Subchart from './WaveFilter0822Subchart.jsx';
 import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
@@ -511,6 +512,7 @@ export default function CryptoKlinePanel({
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
   const [showOverview, setShowOverview] = useState(true); // 副图：近 135 根 K 线走势缩略概览
+  const [showWave0822, setShowWave0822] = useState(false); // 副图：波段过滤器 0822 只读副图（默认关闭，开启前零 UI 变化、零额外请求）
   const [visibleTimeRange, setVisibleTimeRange] = useState(null);
   const [showTrades, setShowTrades] = useState(true);
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
@@ -3275,6 +3277,7 @@ export default function CryptoKlinePanel({
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
+                    ['副图波段过滤器 0822 (只读)', showWave0822, () => setShowWave0822((v) => !v)],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
                   ].filter(Boolean).map(([label, on, toggle, disabled, disabledTip]) => (
                     <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? disabledTip : undefined}>
@@ -3775,6 +3778,19 @@ export default function CryptoKlinePanel({
             visibleTimeRange={visibleTimeRange}
             fullDisplayCount={displayCountRef.current || activeTfObj.candles.length}
             onSelectBarIndex={panChartToDisplayIndex}
+          />
+        )}
+
+        {showWave0822 && (
+          <WaveFilter0822Subchart
+            candles={activeTfObj?.candles || []}
+            timeframe={timeframe}
+            symbol={symbol}
+            chartSource={activePayload?.source || ''}
+            theme={theme}
+            mobileMode={mobileMode}
+            visibleTimeRange={visibleTimeRange}
+            asOfReplayTs={isWatchReplay ? selectedWatch?.startTime : null}
           />
         )}
 
