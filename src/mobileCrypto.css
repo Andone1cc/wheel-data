@@ -1307,9 +1307,157 @@ html[data-mobile-crypto="1"] body {
   border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
+.crypto-lv-code.tier-b {
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+  border: 1px dashed rgba(148, 163, 184, 0.45);
+}
+
 [data-theme="light"] .crypto-lv-code.role-res { color: #b91c1c; }
 [data-theme="light"] .crypto-lv-code.role-sup { color: #047857; }
 [data-theme="light"] .crypto-lv-code.role-flip { color: #b45309; }
+[data-theme="light"] .crypto-lv-code.tier-b { color: #475569; border-color: rgba(100, 116, 139, 0.48); }
+
+.crypto-lv-tier {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.crypto-lv-tier.tier-s {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+}
+
+.crypto-lv-tier.tier-a {
+  background: rgba(99, 102, 241, 0.15);
+  color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.34);
+}
+
+.crypto-lv-tier.tier-b {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border: 1px dashed rgba(148, 163, 184, 0.42);
+}
+
+[data-theme="light"] .crypto-lv-tier.tier-s { color: #0369a1; }
+[data-theme="light"] .crypto-lv-tier.tier-a { color: #4338ca; }
+[data-theme="light"] .crypto-lv-tier.tier-b { color: #475569; }
+
+.crypto-nb-b-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+
+.crypto-nb-b-title {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.crypto-nb-chip.is-b-tier {
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.45);
+  color: var(--dim);
+}
+
+.crypto-nb-chip.is-b-tier.active {
+  border-color: rgba(148, 163, 184, 0.85);
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--ink);
+}
+
+.crypto-nb-b-reason {
+  opacity: 0.78;
+  font-size: 10px;
+}
+
+.crypto-nb-tiered-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.crypto-nb-v10-btn {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+[data-theme="light"] .crypto-nb-v10-btn {
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.1);
+}
+
+.crypto-nb-tiered-obs {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: rgba(20, 184, 166, 0.08);
+  border: 1px dashed rgba(20, 184, 166, 0.36);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.crypto-nb-tiered-obs em {
+  font-style: normal;
+  color: var(--dim);
+}
+
+.cw-source-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  margin-left: 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--dim);
+}
+
+.cw-source-tag.is-tiered {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+[data-theme="light"] .cw-source-tag.is-tiered {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+}
+
+.crypto-layers-menu label.is-disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
 
 /* 4H 关键位点按详情浮层 */
 .crypto-lv-popover {
@@ -1317,7 +1465,7 @@ html[data-mobile-crypto="1"] body {
   z-index: 9;
   left: 12px;
   bottom: 34px;
-  width: min(360px, calc(100% - 96px));
+  width: min(380px, calc(100% - 96px));
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--line);
@@ -1346,6 +1494,7 @@ html[data-mobile-crypto="1"] body {
 .crypto-lv-popover.role-res { border-color: rgba(239, 68, 68, 0.48); }
 .crypto-lv-popover.role-sup { border-color: rgba(16, 185, 129, 0.48); }
 .crypto-lv-popover.role-flip { border-color: rgba(245, 158, 11, 0.48); }
+.crypto-lv-popover.is-b-tier { border-style: dashed; border-color: rgba(148, 163, 184, 0.65); }
 
 .crypto-lv-popover header {
   display: flex;
