@@ -501,7 +501,8 @@ export default function CryptoKlinePanel({
   // 图表叠加层开关（关键位置 + 关键信号 + 计划止盈止损线）
   const [showEma, setShowEma] = useState(true);
   const [showKeyLevels, setShowKeyLevels] = useState(true); // 默认标注 4H 关键位（从最早形成点向右画线并标注形成点，可一键显隐）
-  const [levelViewMode, setLevelViewMode] = useState('v10'); // 'v10'（生产默认，100% 保持原状）| 'tiered'（三级 S/A/B 隔离对照视图）
+  const [showKeyLevelLabels, setShowKeyLevelLabels] = useState(false); // 关键位主图文字/价格标注（默认关闭保持主图干净，可在「图层」按需打开）
+  const [levelViewMode, setLevelViewMode] = useState('tiered'); // 默认开启「三级 S/A 视图（隔离对照）」画线展示；取消勾选可切回 'v10'（生产开单/推送/存档始终保持 v10）
   const [showBLevels, setShowBLevels] = useState(false); // 独立 B 级观察位开关（仅三级对照视图可用，默认关闭，严禁进正式单）
   const [showWatchSignals, setShowWatchSignals] = useState(true); // 默认标注 4H 观察点（关键位+超买/超卖共振 & 纯超买/超卖，点击切 1H/15m）
   // 信号默认全部打开；各周期可在「图层」里单独关
@@ -1049,6 +1050,7 @@ export default function CryptoKlinePanel({
     theme,
     showEma,
     showKeyLevels,
+    showKeyLevelLabels,
     levelViewMode,
     showBLevels,
     codedDisplayMajor4h,
@@ -1716,11 +1718,11 @@ export default function CryptoKlinePanel({
                     context.arc(tx, ty, 3.6, 0, Math.PI * 2);
                     context.fill();
                     context.stroke();
-                    context.font = '700 9px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+                    context.font = '600 8px "IBM Plex Mono", "Noto Sans SC", sans-serif';
                     context.textAlign = 'center';
                     context.textBaseline = 'middle';
                     context.fillStyle = lv.textColor;
-                    const ny = pt.kind === 'H' ? Math.max(9, ty - 9) : Math.min(H - 9, ty + 9);
+                    const ny = pt.kind === 'H' ? Math.max(8, ty - 8) : Math.min(H - 8, ty + 8);
                     context.fillText(`${lv.code}${pt.num}`, tx, ny);
                   } else {
                     context.globalAlpha = lv.isBTier ? 0.24 : (lv.isFar ? 0.22 : (emphasized ? 0.52 : 0.34));
@@ -1736,52 +1738,54 @@ export default function CryptoKlinePanel({
                 drawnLabels.push({ lv, py, isSelected, emphasized });
               }
 
-              // 4) 右端紧凑防叠字价格标签：严格优先「选中 > 复盘命中 > 上下方最近正式位 > 距离近 > 分数」，B 级排在正式位之后
-              const usedYs = curPriceY != null ? [curPriceY] : [];
-              context.font = '600 10px "IBM Plex Mono", "Noto Sans SC", sans-serif';
-              context.textAlign = 'right';
-              context.textBaseline = 'middle';
-              const prioOf = (d) => (d.isSelected ? 1000 : 0)
-                + (d.lv.isReplayFocus ? 900 : 0)
-                + (d.lv.isNearest ? 800 : 0)
-                - (d.lv.isBTier ? 250 : 0)
-                - (d.lv.distPct * 100)
-                + d.lv.score * 0.2;
-              const byPrio = [...drawnLabels].sort((a, b) => prioOf(b) - prioOf(a));
-              for (const { lv, py, isSelected, emphasized } of byPrio) {
-                let ly = lv.role === 'SUP' ? py + 8 : py - 8;
-                if (ly < 10) ly = py + 8;
-                if (ly > H - 10) ly = py - 8;
-                if (usedYs.some((uy) => Math.abs(uy - ly) < 14)) {
-                  const alt = ly < py ? py + 8 : py - 8;
-                  if (alt >= 10 && alt <= H - 10 && !usedYs.some((uy) => Math.abs(uy - alt) < 14)) {
-                    ly = alt;
-                  } else if (emphasized) {
-                    const nudged = Math.max(10, Math.min(H - 10, py < (curPriceY ?? H / 2) ? py - 15 : py + 15));
-                    if (!usedYs.some((uy) => Math.abs(uy - nudged) < 13)) ly = nudged;
-                    else continue;
-                  } else {
-                    continue;
+              // 4) 右端紧凑防叠字价格标签：默认关闭保持主图干净，可在「图层 → 关键位文字标注」按需开启（更小字号防遮挡）
+              if (showKeyLevelLabels) {
+                const usedYs = curPriceY != null ? [curPriceY] : [];
+                context.font = '500 8.5px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+                context.textAlign = 'right';
+                context.textBaseline = 'middle';
+                const prioOf = (d) => (d.isSelected ? 1000 : 0)
+                  + (d.lv.isReplayFocus ? 900 : 0)
+                  + (d.lv.isNearest ? 800 : 0)
+                  - (d.lv.isBTier ? 250 : 0)
+                  - (d.lv.distPct * 100)
+                  + d.lv.score * 0.2;
+                const byPrio = [...drawnLabels].sort((a, b) => prioOf(b) - prioOf(a));
+                for (const { lv, py, isSelected, emphasized } of byPrio) {
+                  let ly = lv.role === 'SUP' ? py + 6.5 : py - 6.5;
+                  if (ly < 8) ly = py + 6.5;
+                  if (ly > H - 8) ly = py - 6.5;
+                  if (usedYs.some((uy) => Math.abs(uy - ly) < 12)) {
+                    const alt = ly < py ? py + 6.5 : py - 6.5;
+                    if (alt >= 8 && alt <= H - 8 && !usedYs.some((uy) => Math.abs(uy - alt) < 12)) {
+                      ly = alt;
+                    } else if (emphasized) {
+                      const nudged = Math.max(8, Math.min(H - 8, py < (curPriceY ?? H / 2) ? py - 13 : py + 13));
+                      if (!usedYs.some((uy) => Math.abs(uy - nudged) < 11)) ly = nudged;
+                      else continue;
+                    } else {
+                      continue;
+                    }
                   }
+                  usedYs.push(ly);
+                  const tw = context.measureText(lv.label).width;
+                  const rx = W - 4;
+                  const bx = rx - tw - 6;
+                  const by = Math.round(ly) - 5.5;
+                  context.save();
+                  context.globalAlpha = isSelected ? 1 : (emphasized ? 0.94 : (lv.isFar ? 0.42 : 0.68));
+                  context.fillStyle = pillBg;
+                  context.fillRect(bx, by, tw + 6, 11);
+                  if (isSelected || lv.isReplayFocus) {
+                    context.strokeStyle = lv.dotColor;
+                    context.lineWidth = 1;
+                    context.strokeRect(bx + 0.5, by + 0.5, tw + 5, 10);
+                  }
+                  context.fillStyle = lv.textColor;
+                  context.fillText(lv.label, rx - 3, Math.round(ly) + 0.5);
+                  context.restore();
+                  hitBoxes.push({ type: 'pill', key: lv.key, x0: bx - 3, x1: rx + 2, y0: by - 3, y1: by + 14, py });
                 }
-                usedYs.push(ly);
-                const tw = context.measureText(lv.label).width;
-                const rx = W - 4;
-                const bx = rx - tw - 8;
-                const by = Math.round(ly) - 7;
-                context.save();
-                context.globalAlpha = isSelected ? 1 : (emphasized ? 0.96 : (lv.isFar ? 0.45 : 0.72));
-                context.fillStyle = pillBg;
-                context.fillRect(bx, by, tw + 8, 14);
-                if (isSelected || lv.isReplayFocus) {
-                  context.strokeStyle = lv.dotColor;
-                  context.lineWidth = 1;
-                  context.strokeRect(bx + 0.5, by + 0.5, tw + 7, 13);
-                }
-                context.fillStyle = lv.textColor;
-                context.fillText(lv.label, rx - 4, Math.round(ly) + 0.5);
-                context.restore();
-                hitBoxes.push({ type: 'pill', key: lv.key, x0: bx - 3, x1: rx + 2, y0: by - 3, y1: by + 17, py });
               }
               context.restore();
             });
@@ -3254,6 +3258,10 @@ export default function CryptoKlinePanel({
                     ['EMA21 / EMA200', showEma, () => setShowEma((v) => !v)],
                     [timeframe === '15m' ? '信号：W/M 与破 21' : '信号：影线与结构', showSignals, () => setSignalsByTf((m) => ({ ...m, [timeframe]: !showSignals }))],
                     ['关键位水平线', showKeyLevels, () => setShowKeyLevels((v) => !v)],
+                    ['关键位文字标注', showKeyLevels && showKeyLevelLabels, () => {
+                      if (!showKeyLevels) return;
+                      setShowKeyLevelLabels((v) => !v);
+                    }, !showKeyLevels, '请先开启「关键位水平线」'],
                     ['三级 S/A 视图（隔离对照）', isTieredView, () => {
                       setSelectedLevelKey(null);
                       setLevelViewMode((m) => (m === 'tiered' ? 'v10' : 'tiered'));
@@ -3262,14 +3270,14 @@ export default function CryptoKlinePanel({
                       if (!isTieredView) return;
                       setSelectedLevelKey(null);
                       setShowBLevels((v) => !v);
-                    }, !isTieredView],
+                    }, !isTieredView, '请先开启「三级 S/A 视图（隔离对照）」'],
                     ['4H 观察点(超买超卖)', showWatchSignals, () => setShowWatchSignals((v) => !v)],
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
-                  ].filter(Boolean).map(([label, on, toggle, disabled]) => (
-                    <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? '请先开启「三级 S/A 视图（隔离对照）」' : undefined}>
+                  ].filter(Boolean).map(([label, on, toggle, disabled, disabledTip]) => (
+                    <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? disabledTip : undefined}>
                       <input type="checkbox" checked={on} disabled={Boolean(disabled)} onChange={toggle} />
                       {label}
                     </label>

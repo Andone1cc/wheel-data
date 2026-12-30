@@ -504,7 +504,7 @@ export default function CryptoMiniOverview({
 
       // 再按「高亮 > 最近关键位 > 距现价由近及远 > 分数」优先级放置 4H 关键位短标签，确保最近关键位优先防遮挡
       ctx.save();
-      ctx.font = '600 9px "IBM Plex Mono", "Noto Sans SC", sans-serif';
+      ctx.font = '500 8px "IBM Plex Mono", "Noto Sans SC", sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       const labelPrio = (item) => (item.isHighlighted ? 1000 : 0) + (item.isNearest ? 500 : 0) - (item.distPct * 100) + (item.lv.score || 0) * 0.2;

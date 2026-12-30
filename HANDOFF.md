@@ -3,7 +3,7 @@
 最后更新：2026-12-30 · Gemini
 
 ## 最新改动（`main`，继 PR #6 `4e51259` 合入后）
-- **精简三级视图中段占位（`src/CryptoKlinePanel.jsx`）**：按用户反馈移除副图下方 `.crypto-nb-tiered-banner`（「三级对照视图」蓝条与「切回 v10 默认」按钮），统一在「图层」菜单内开关三级视图与 B 级观察位；其余三级等级徽章（`S/A`）、`4H 观察（三级）`、B 级芯片条与叠 Buff `生产 v10 口径` 提示均保持不变。
+- **默认开启图表「三级 S/A 视图」、调小压力支撑字号并新增文字标注开关（`src/CryptoKlinePanel.jsx` / `src/CryptoMiniOverview.jsx`）**：按用户要求将图表默认展示层 `levelViewMode` 设为 `'tiered'`（进页即展示 S/A 级关键位、距离栏等级标与三级 4H 观察，B 级观察位仍默认关闭可在「图层」一键叠加，取消勾选「三级 S/A 视图」可随时切回 v10 图层）；移除副图下方 `.crypto-nb-tiered-banner` 蓝条；调小压力/支撑文字与价格数字字号（主图 `10px → 8.5px`、形成点 `9px → 8px`、走势概览右轴 `9px → 8px`），并在「图层」新增 **`关键位文字标注`** 开关（`showKeyLevelLabels`，**默认关闭**，开启后才在主图右侧绘制文字/价格胶囊，关闭时主图只保留淡色区间与水平中心线且点按线体仍可弹详情）。**生产开单引擎、交易存档、手机推送与叠 Buff 判定仍 100% 保持 `v10` 不变**。
 
 ## QUANT-03（PR #6 已合入 `main` `4e51259`，关联 Issue #5）
 - **版本与隔离边界**：生产默认引擎与默认图表视图均保持 **`v10`**（`levelMode = 'v10'`、`levelViewMode = 'v10'`）100% 不变，未修改 v10 触达/开单/空间/风控/同位锁阈值、未修改冻结归档与策略手册、未写生产 Redis 或触发真实提醒。新三级 4H 关键位引擎（`S / A / B`）严格作为隔离对照实现，详见 [docs/QUANT-03.md](docs/QUANT-03.md) 与可复跑脚本 [`research/quant03-backtest.mjs`](research/quant03-backtest.mjs)。
