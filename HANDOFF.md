@@ -1,8 +1,11 @@
 # 当前进度
 
-最后更新：2026-12-29 · Gemini
+最后更新：2026-12-30 · Gemini
 
-## QUANT-03（分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`，PR [#6](https://github.com/Andone1cc/wheel-data/pull/6) 四轮终验待 Codex 复验，关联 Issue #5）
+## 最新改动（`main`，继 PR #6 `4e51259` 合入后）
+- **精简三级视图中段占位（`src/CryptoKlinePanel.jsx`）**：按用户反馈移除副图下方 `.crypto-nb-tiered-banner`（「三级对照视图」蓝条与「切回 v10 默认」按钮），统一在「图层」菜单内开关三级视图与 B 级观察位；其余三级等级徽章（`S/A`）、`4H 观察（三级）`、B 级芯片条与叠 Buff `生产 v10 口径` 提示均保持不变。
+
+## QUANT-03（PR #6 已合入 `main` `4e51259`，关联 Issue #5）
 - **版本与隔离边界**：生产默认引擎与默认图表视图均保持 **`v10`**（`levelMode = 'v10'`、`levelViewMode = 'v10'`）100% 不变，未修改 v10 触达/开单/空间/风控/同位锁阈值、未修改冻结归档与策略手册、未写生产 Redis 或触发真实提醒。新三级 4H 关键位引擎（`S / A / B`）严格作为隔离对照实现，详见 [docs/QUANT-03.md](docs/QUANT-03.md) 与可复跑脚本 [`research/quant03-backtest.mjs`](research/quant03-backtest.mjs)。
 - **核心改动（已完成 Codex 首轮至四轮全部问题闭环）**：
   - `src/cryptoQuant.js`：

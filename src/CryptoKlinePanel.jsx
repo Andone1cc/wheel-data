@@ -3573,21 +3573,6 @@ export default function CryptoKlinePanel({
         {/* 上下方最近 4H 关键位与距离栏（实时区分现价/已收15m极值/已收15m收盘；历史观察时切为复盘清单+回到实时） */}
         {showKeyLevels && (codedDisplayMajor4h.length > 0 || codedDisplayB4h.length > 0) && (
           <div className={`crypto-nearest-bar${isWatchReplay ? ' is-replay' : ''}${isTieredView ? ' is-tiered-view' : ''}`} aria-label="4H 关键位与距离栏">
-            {isTieredView && (
-              <div className="crypto-nb-tiered-banner">
-                <span className="crypto-lv-tier tier-s">三级对照视图</span>
-                <span>
-                  {isWatchReplay ? '历史起点三级 S/A 快照（隔离 · 不影响 v10 生产）' : '实时三级 S/A 隔离对照（不影响 v10 生产开单）'}
-                </span>
-                <button
-                  type="button"
-                  className="crypto-nb-v10-btn"
-                  onClick={() => { setSelectedLevelKey(null); setLevelViewMode('v10'); }}
-                >
-                  切回 v10 默认
-                </button>
-              </div>
-            )}
             {isTieredView && !isWatchReplay && setup.tieredZones?.length > 0 && (
               <div className="crypto-nb-tiered-obs" aria-label="三级对照位置观察（仅对照）">
                 <span className="crypto-lv-tier tier-a">三级位置观察</span>
