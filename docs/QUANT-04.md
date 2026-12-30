@@ -29,12 +29,12 @@
 | CSV 表头 | 内部字段 | 图形表现 |
 | --- | --- | --- |
 | `time`（Unix 秒/毫秒或带显式时区 ISO） | `barTime`（对齐周期的 Unix 秒） | 横轴对齐主图 K 线 |
-| `背离线` | `fields.divergenceLine` | 蓝色阶梯线（Step Line） |
-| `超买区域` / `超卖区域` | `fields.overbought` / `fields.oversold` | 红/绿虚线阈值与右轴标签 |
-| `二级超买` / `二级超卖` | `fields.overbought2` / `fields.oversold2` | 浅红/浅绿点线阈值与右轴标签 |
-| 第 1 个 `Plot` / 第 2 个 `Plot` | `fields.plot1` / `fields.plot2` | 两组独立极值色柱（按列出现顺序映射，绝不互相覆盖） |
+| `背离线` | `fields.divergenceLine` | 灰色细阶梯线（Step Line，对齐 TV 视觉） |
+| `超买区域` / `超卖区域` | `fields.overbought` / `fields.oversold` | 上下两条灰色实线边界 |
+| `二级超买` / `二级超卖` | `fields.overbought2` / `fields.oversold2` | 极淡灰色点线边界 |
+| 第 1 个 `Plot` / 第 2 个 `Plot` | `fields.plot1` / `fields.plot2` | 从超买线上沿向上生长的红柱 / 从超卖线下沿向下生长的绿柱（按列出现顺序映射，互不覆盖） |
 | 独立原始列：`波动预警` / `volatility` | `kind: "volatility"` | 灰色半透明柱状阴影（仅原始列非空/非 0 触发） |
-| 独立原始列：`顶底背离` / `divergence` + `背离方向` / `direction` | `kind: "divergence"` | 多（`底多`）/ 空（`顶空`）/ 未知显示 `中性` |
+| 独立原始列：`顶底背离` / `divergence` + `背离方向` / `direction` | `kind: "divergence"` | TV 风格深灰尖角气泡：`空` / `多` / 原始短标签（如 `空1`），方向未知显示 `中性` |
 | 可选：`firstSeenAt` / `receivedAt` | `firstSeenAt` / `receivedAt` | 若历史 CSV 缺失，标为 `unknown_static_history` |
 
 ### 2.2 严禁猜测与因果隔离

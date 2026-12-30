@@ -8,7 +8,6 @@ import {
   buildWave0822SubchartModel,
   defaultTvSymbolForChart,
   directionDisplayText,
-  directionShortTag,
   extractBaseSymbol,
   fetchTvEventsReadOnly,
   formatDelaySec,
@@ -265,8 +264,8 @@ export default function WaveFilter0822Subchart({
     return subchartModel.points.slice(-120);
   }, [candles, visibleTimeRange, subchartModel.points]);
 
-  // 绘制 Canvas：阶梯线 + 上下一/二级阈值 + 双 Plot 极值色柱 + 波动预警灰影 + 顶底背离多空/中性文字
-  const canvasH = mobileMode ? 124 : 142;
+  // 绘制 Canvas（对齐 TradingView 视觉：上下灰实线阈值 + 浅灰阶梯线 + 从阈值向外生长的红/绿极值色柱 + 波动预警灰影 + 深灰尖角气泡背离标）
+  const canvasH = mobileMode ? 136 : 152;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -284,26 +283,28 @@ export default function WaveFilter0822Subchart({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isLight = theme === 'light';
-    const bg = isLight ? '#ffffff' : '#0d131c';
-    const gridCol = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.12)';
-    const zeroCol = isLight ? 'rgba(15, 23, 42, 0.22)' : 'rgba(148, 163, 184, 0.28)';
+    const bg = isLight ? '#fff9ee' : '#0d131c';
+    const gridCol = isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.12)';
     const axisText = isLight ? '#475569' : '#94a3b8';
-    const stepCol = isLight ? '#0284c7' : '#38bdf8';
-    const obCol = isLight ? 'rgba(220, 38, 38, 0.72)' : 'rgba(248, 113, 113, 0.76)';
-    const osCol = isLight ? 'rgba(5, 150, 105, 0.72)' : 'rgba(52, 211, 153, 0.76)';
-    const ob2Col = isLight ? 'rgba(185, 28, 28, 0.45)' : 'rgba(251, 113, 133, 0.45)';
-    const os2Col = isLight ? 'rgba(4, 120, 87, 0.45)' : 'rgba(16, 185, 129, 0.45)';
-    const volShadeCol = isLight ? 'rgba(100, 116, 139, 0.20)' : 'rgba(148, 163, 184, 0.18)';
+    const stepCol = isLight ? '#9aa1ae' : '#94a3b8';
+    const threshCol = isLight ? '#8c94a3' : 'rgba(148, 163, 184, 0.50)';
+    const thresh2Col = isLight ? 'rgba(140, 148, 163, 0.36)' : 'rgba(148, 163, 184, 0.22)';
+    const redBarCol = isLight ? '#ef4452' : '#f04e5e';
+    const redBar2Col = isLight ? '#dc2626' : '#fb7185';
+    const greenBarCol = isLight ? '#5eb86c' : '#45c470';
+    const greenBar2Col = isLight ? '#15803d' : '#22c55e';
+    const volShadeCol = isLight ? 'rgba(100, 116, 139, 0.15)' : 'rgba(148, 163, 184, 0.15)';
+    const liveNumCol = isLight ? '#34c749' : '#4ade80';
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
     const padLeft = 8;
-    const padRight = mobileMode ? 44 : 54;
-    const padTop = 16;
-    const padBot = 14;
+    const padRight = mobileMode ? 40 : 48;
+    const padTop = 24;
+    const padBot = 24;
     const plotW = Math.max(80, w - padLeft - padRight);
-    const plotH = Math.max(40, h - padTop - padBot);
+    const plotH = Math.max(44, h - padTop - padBot);
 
     const activeData = renderBars.filter((p) => !p.empty);
     if (!activeData.length) {
@@ -320,27 +321,29 @@ export default function WaveFilter0822Subchart({
       return;
     }
 
-    // 计算纵轴范围（覆盖背离线、阈值、两个 Plot 色柱）
-    let minV = -50;
-    let maxV = 50;
-    let hasCustomBounds = false;
+    // 计算纵轴范围及上下参考阈值（兼容对称 [-50,+50] 与正值区间 [0,50/100]）
+    let minV = Infinity;
+    let maxV = -Infinity;
+    let fallbackOB = null;
+    let fallbackOS = null;
     for (const p of activeData) {
+      if (Number.isFinite(p.overbought)) fallbackOB = p.overbought;
+      if (Number.isFinite(p.oversold)) fallbackOS = p.oversold;
       const vals = [p.divergenceLine, p.overbought, p.oversold, p.overbought2, p.oversold2, p.plot1, p.plot2]
         .filter((v) => Number.isFinite(v));
       for (const v of vals) {
-        if (!hasCustomBounds) {
-          minV = Math.min(-10, v);
-          maxV = Math.max(10, v);
-          hasCustomBounds = true;
-        } else {
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-        }
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
       }
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      minV = -50;
+      maxV = 50;
     }
     const span = Math.max(10, maxV - minV);
     minV -= span * 0.14;
     maxV += span * 0.14;
+    const midFallback = (fallbackOB != null && fallbackOS != null) ? (fallbackOB + fallbackOS) / 2 : 0;
 
     const yOf = (v) => padTop + ((maxV - v) / (maxV - minV)) * plotH;
     const n = renderBars.length;
@@ -353,35 +356,24 @@ export default function WaveFilter0822Subchart({
       if (!p.volatilityEvents?.length) continue;
       const x0 = padLeft + i * stepX;
       ctx.fillStyle = volShadeCol;
-      ctx.fillRect(x0, padTop, Math.max(2, stepX), plotH);
+      ctx.fillRect(x0, padTop - 4, Math.max(2, stepX), plotH + 8);
       if (stepX >= 7) {
-        ctx.fillStyle = isLight ? '#475569' : '#cbd5e1';
+        ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
         ctx.font = '600 8px "Noto Sans SC", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText('波', xOf(i), padTop + 1);
+        ctx.fillText('波', xOf(i), 3);
       }
     }
 
-    // 2) 零轴
-    const yZero = yOf(0);
-    if (yZero >= padTop && yZero <= padTop + plotH) {
-      ctx.strokeStyle = zeroCol;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(padLeft, Math.round(yZero) + 0.5);
-      ctx.lineTo(padLeft + plotW, Math.round(yZero) + 0.5);
-      ctx.stroke();
-    }
-
-    // 3) 上下阈值线（超买区域 / 超卖区域 / 二级超买 / 二级超卖，按逐柱阶梯画法兼容动态或常量阈值）
-    const drawThresholdSeries = (key, color, dash, tag) => {
-      let lastVal = null;
+    // 2) 上下阈值线（TV 风格：超买/超卖为干净灰实线，二级超买/超卖为极淡虚线，无多余中轴干扰）
+    const drawThresholdSeries = (key, color, dash, lineWidth = 1) => {
       let started = false;
       let prevY = null;
+      let firstX = null;
       ctx.save();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = lineWidth;
       ctx.setLineDash(dash);
       ctx.beginPath();
       for (let i = 0; i < n; i += 1) {
@@ -390,7 +382,8 @@ export default function WaveFilter0822Subchart({
         const x = xOf(i);
         const y = Math.round(yOf(v)) + 0.5;
         if (!started) {
-          ctx.moveTo(padLeft + i * stepX, y);
+          firstX = padLeft;
+          ctx.moveTo(firstX, y);
           ctx.lineTo(x, y);
           started = true;
         } else {
@@ -398,60 +391,75 @@ export default function WaveFilter0822Subchart({
           ctx.lineTo(x, y);
         }
         prevY = y;
-        lastVal = v;
       }
       if (started && prevY != null) {
         ctx.lineTo(padLeft + plotW, prevY);
         ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = color;
-        ctx.font = '500 8.5px "IBM Plex Mono", "Noto Sans SC", sans-serif';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(`${tag}${Number(lastVal.toFixed(0))}`, padLeft + plotW + 3, prevY);
       }
       ctx.restore();
     };
 
-    drawThresholdSeries('overbought2', ob2Col, [2, 3], '二买');
-    drawThresholdSeries('oversold2', os2Col, [2, 3], '二卖');
-    drawThresholdSeries('overbought', obCol, [4, 3], '买');
-    drawThresholdSeries('oversold', osCol, [4, 3], '卖');
+    drawThresholdSeries('overbought2', thresh2Col, [2, 3], 0.9);
+    drawThresholdSeries('oversold2', thresh2Col, [2, 3], 0.9);
+    drawThresholdSeries('overbought', threshCol, [], 1.1);
+    drawThresholdSeries('oversold', threshCol, [], 1.1);
 
-    // 4) 两个同名 Plot 极值色柱（Plot #1 与 Plot #2 分别渲染，不互相覆盖）
-    const barW1 = Math.max(2, Math.min(10, stepX * 0.62));
-    const barW2 = Math.max(1.5, Math.min(7, stepX * 0.42));
-    const baseY = Math.max(padTop, Math.min(padTop + plotH, yZero));
+    // 3) 两个同名 Plot 极值色柱（TV 风格：红柱从超买线上沿向上生长、绿柱从超卖线下沿向下生长，相邻柱留微缝）
+    const barW1 = Math.max(1.8, Math.min(12, stepX - (stepX >= 4 ? 1.2 : 0.4)));
+    const barW2 = Math.max(1.5, barW1 * 0.68);
+
+    const drawExtremeCapBar = (cx, val, obRef, osRef, isSecondary) => {
+      let anchor;
+      let isUpper;
+      if (obRef != null && val >= obRef) {
+        anchor = obRef;
+        isUpper = true;
+      } else if (osRef != null && val <= osRef) {
+        anchor = osRef;
+        isUpper = false;
+      } else {
+        isUpper = val >= midFallback;
+        anchor = isUpper ? (obRef ?? midFallback) : (osRef ?? midFallback);
+      }
+      const yAnchor = yOf(anchor);
+      const yVal = yOf(val);
+      const bw = isSecondary ? barW2 : barW1;
+      const topY = Math.min(yAnchor, yVal);
+      const barH = Math.max(2, Math.abs(yVal - yAnchor));
+      ctx.fillStyle = isUpper
+        ? (isSecondary ? redBar2Col : redBarCol)
+        : (isSecondary ? greenBar2Col : greenBarCol);
+      ctx.fillRect(cx - bw / 2, topY, bw, barH);
+    };
 
     for (let i = 0; i < n; i += 1) {
       const p = renderBars[i];
       const cx = xOf(i);
-      if (Number.isFinite(p.plot1)) {
-        const y1 = yOf(p.plot1);
-        ctx.fillStyle = p.plot1 >= 0
-          ? (isLight ? 'rgba(239, 68, 68, 0.58)' : 'rgba(248, 113, 113, 0.62)')
-          : (isLight ? 'rgba(16, 185, 129, 0.58)' : 'rgba(52, 211, 153, 0.62)');
-        ctx.fillRect(cx - barW1 / 2, Math.min(baseY, y1), barW1, Math.max(1.5, Math.abs(y1 - baseY)));
+      const obRef = Number.isFinite(p.overbought) ? p.overbought : fallbackOB;
+      const osRef = Number.isFinite(p.oversold) ? p.oversold : fallbackOS;
+      const hasP1 = Number.isFinite(p.plot1);
+      const hasP2 = Number.isFinite(p.plot2);
+      if (hasP1) {
+        drawExtremeCapBar(cx, p.plot1, obRef, osRef, false);
       }
-      if (Number.isFinite(p.plot2)) {
-        const y2 = yOf(p.plot2);
-        ctx.fillStyle = p.plot2 <= 0
-          ? (isLight ? 'rgba(5, 150, 105, 0.80)' : 'rgba(16, 185, 129, 0.82)')
-          : (isLight ? 'rgba(217, 119, 6, 0.78)' : 'rgba(251, 191, 36, 0.80)');
-        ctx.fillRect(cx - barW2 / 2, Math.min(baseY, y2), barW2, Math.max(1.5, Math.abs(y2 - baseY)));
+      if (hasP2) {
+        // 若 plot1 与 plot2 同侧共现，则 plot2 以略窄深色叠加以便双列均可见；否则独立满宽渲染
+        const sameSide = hasP1 && ((p.plot1 >= midFallback) === (p.plot2 >= midFallback));
+        drawExtremeCapBar(cx, p.plot2, obRef, osRef, sameSide);
       }
-      if (p.extremeEvents?.length && !Number.isFinite(p.plot1) && !Number.isFinite(p.plot2)) {
+      if (p.extremeEvents?.length && !hasP1 && !hasP2) {
+        const yMark = yOf(midFallback);
         ctx.fillStyle = isLight ? '#d97706' : '#fbbf24';
         ctx.beginPath();
-        ctx.arc(cx, baseY, 2.8, 0, Math.PI * 2);
+        ctx.arc(cx, yMark, 2.8, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // 5) 背离线阶梯线（Step Line）
+    // 4) 背离线阶梯线（TV 风格：浅灰细阶梯线）
     ctx.save();
     ctx.strokeStyle = stepCol;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
     let stepStarted = false;
     let prevStepY = null;
@@ -462,80 +470,145 @@ export default function WaveFilter0822Subchart({
         prevStepY = null;
         continue;
       }
-      const x = xOf(i);
-      const y = yOf(v);
+      const xLeft = padLeft + i * stepX;
+      const xRight = padLeft + (i + 1) * stepX;
+      const y = Math.round(yOf(v)) + 0.5;
       if (!stepStarted) {
-        ctx.moveTo(x, y);
+        ctx.moveTo(xLeft, y);
+        ctx.lineTo(xRight, y);
         stepStarted = true;
       } else {
-        ctx.lineTo(x, prevStepY);
-        ctx.lineTo(x, y);
+        ctx.lineTo(xLeft, prevStepY);
+        ctx.lineTo(xLeft, y);
+        ctx.lineTo(xRight, y);
       }
       prevStepY = y;
     }
     ctx.stroke();
     ctx.restore();
 
-    // 6) 顶底背离多空 / 中性文字（严格来自独立原始 divergenceEvents；方向未知一律中性）
+    // 5) TV 风格深灰圆角尖角气泡：顶底背离原始事件（方向未知一律显示「中性」，绝不从超买/超卖猜测）
+    const drawTvCallout = (cx, tipY, label, pointDir, isNeutral) => {
+      ctx.save();
+      ctx.font = '600 10px "Noto Sans SC", system-ui, sans-serif';
+      const tw = ctx.measureText(label).width;
+      const boxW = Math.max(22, Math.ceil(tw + 11));
+      const boxH = 18;
+      const tailH = 4.5;
+      const r = 3.5;
+
+      const bx = Math.max(padLeft + 1, Math.min(padLeft + plotW - boxW - 1, cx - boxW / 2));
+      const tailX = Math.max(bx + 5, Math.min(bx + boxW - 5, cx));
+      const by = pointDir === 'down'
+        ? Math.max(2, tipY - tailH - boxH)
+        : Math.min(h - boxH - 2, tipY + tailH);
+
+      const fill = isNeutral
+        ? (isLight ? '#5a6270' : '#475569')
+        : (isLight ? '#3f4450' : '#2d3544');
+      const stroke = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(148, 163, 184, 0.32)';
+
+      ctx.fillStyle = fill;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 0.8;
+
+      ctx.beginPath();
+      ctx.moveTo(bx + r, by);
+      ctx.lineTo(bx + boxW - r, by);
+      ctx.quadraticCurveTo(bx + boxW, by, bx + boxW, by + r);
+      ctx.lineTo(bx + boxW, by + boxH - r);
+      ctx.quadraticCurveTo(bx + boxW, by + boxH, bx + boxW - r, by + boxH);
+      if (pointDir === 'down') {
+        ctx.lineTo(tailX + 4, by + boxH);
+        ctx.lineTo(tailX, by + boxH + tailH);
+        ctx.lineTo(tailX - 4, by + boxH);
+      }
+      ctx.lineTo(bx + r, by + boxH);
+      ctx.quadraticCurveTo(bx, by + boxH, bx, by + boxH - r);
+      ctx.lineTo(bx, by + r);
+      ctx.quadraticCurveTo(bx, by, bx + r, by);
+      if (pointDir === 'up') {
+        ctx.lineTo(tailX - 4, by);
+        ctx.lineTo(tailX, by - tailH);
+        ctx.lineTo(tailX + 4, by);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, bx + boxW / 2, by + boxH / 2 + 0.5);
+      ctx.restore();
+    };
+
+    const GENERIC_RAW_TOKENS = new Set(['1', 'true', 'yes', 'on', 'long', 'short', 'bull', 'bear', 'bullish', 'bearish', 'buy', 'sell', 'up', 'down', 'unknown', 'neutral', 'none']);
     for (let i = 0; i < n; i += 1) {
       const p = renderBars[i];
       if (!p.divergenceEvents?.length) continue;
       const cx = xOf(i);
       p.divergenceEvents.forEach((ev, eIdx) => {
-        const tag = directionShortTag(ev.direction);
-        const anchorVal = Number.isFinite(p.divergenceLine)
-          ? p.divergenceLine
-          : (ev.direction === 'short' ? maxV * 0.7 : ev.direction === 'long' ? minV * 0.7 : 0);
-        const baseAnchorY = yOf(anchorVal);
+        const rawTxt = String(ev.rawLabel || '').trim();
+        const useRaw = rawTxt && !GENERIC_RAW_TOKENS.has(rawTxt.toLowerCase()) && rawTxt.length <= 6;
+        const label = useRaw
+          ? rawTxt
+          : (ev.direction === 'short' ? '空' : ev.direction === 'long' ? '多' : '中性');
         const isTop = ev.direction === 'short';
         const isBot = ev.direction === 'long';
-        const ly = isTop
-          ? Math.max(padTop + 7, baseAnchorY - 11 - eIdx * 12)
-          : isBot
-            ? Math.min(padTop + plotH - 7, baseAnchorY + 11 + eIdx * 12)
-            : Math.max(padTop + 8, Math.min(padTop + plotH - 8, baseAnchorY - 10 - eIdx * 12));
+        const isNeutral = !isTop && !isBot;
 
-        const pillFill = isTop
-          ? (isLight ? 'rgba(220, 38, 38, 0.14)' : 'rgba(248, 113, 113, 0.22)')
+        const topAnchorVal = Math.max(
+          ...[p.divergenceLine, p.plot1, p.plot2].filter((v) => Number.isFinite(v)),
+          fallbackOB ?? midFallback
+        );
+        const botAnchorVal = Math.min(
+          ...[p.divergenceLine, p.plot1, p.plot2].filter((v) => Number.isFinite(v)),
+          fallbackOS ?? midFallback
+        );
+        const anchorVal = isTop
+          ? (Number.isFinite(p.divergenceLine) ? Math.max(p.divergenceLine, Number.isFinite(p.plot1) ? p.plot1 : -Infinity) : topAnchorVal)
           : isBot
-            ? (isLight ? 'rgba(5, 150, 105, 0.14)' : 'rgba(52, 211, 153, 0.22)')
-            : (isLight ? 'rgba(100, 116, 139, 0.16)' : 'rgba(148, 163, 184, 0.24)');
-        const txtColor = isTop
-          ? (isLight ? '#b91c1c' : '#fca5a5')
-          : isBot
-            ? (isLight ? '#047857' : '#6ee7b7')
-            : (isLight ? '#475569' : '#cbd5e1');
+            ? (Number.isFinite(p.divergenceLine) ? Math.min(p.divergenceLine, Number.isFinite(p.plot2) ? p.plot2 : Infinity) : botAnchorVal)
+            : (Number.isFinite(p.divergenceLine) ? p.divergenceLine : midFallback);
 
-        ctx.save();
-        ctx.font = '600 9px "Noto Sans SC", sans-serif';
-        const tw = ctx.measureText(tag).width;
-        const bx = Math.max(padLeft + 1, Math.min(padLeft + plotW - tw - 7, cx - (tw + 6) / 2));
-        ctx.fillStyle = pillFill;
-        ctx.fillRect(bx, ly - 6, tw + 6, 12);
-        ctx.fillStyle = txtColor;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(tag, bx + (tw + 6) / 2, ly + 0.5);
-        ctx.restore();
+        const tipY = yOf(anchorVal) + (isBot ? eIdx * 22 : -eIdx * 22);
+        const pointDir = isBot ? 'up' : 'down';
+        drawTvCallout(cx, tipY, label, pointDir, isNeutral);
       });
     }
 
-    // 7) 悬浮竖线与右轴边框
-    ctx.strokeStyle = gridCol;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padLeft + plotW + 0.5, padTop);
-    ctx.lineTo(padLeft + plotW + 0.5, padTop + plotH);
-    ctx.stroke();
+    // 6) 右侧最新数值读数（TV 风格：在最新柱右侧显示亮绿数值）
+    let latestPoint = null;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const p = renderBars[i];
+      const v = Number.isFinite(p.divergenceLine) ? p.divergenceLine : (Number.isFinite(p.plot1) ? p.plot1 : p.plot2);
+      if (Number.isFinite(v)) {
+        latestPoint = { val: v, y: yOf(v) };
+        break;
+      }
+    }
+    if (latestPoint) {
+      ctx.save();
+      ctx.font = '600 12px "IBM Plex Mono", ui-monospace, monospace';
+      ctx.fillStyle = liveNumCol;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const valTxt = Number.isInteger(latestPoint.val) ? String(latestPoint.val) : latestPoint.val.toFixed(1).replace(/\.0$/, '');
+      const ly = Math.max(12, Math.min(h - 12, latestPoint.y));
+      ctx.fillText(valTxt, padLeft + plotW + 6, ly);
+      ctx.restore();
+    }
 
+    // 7) 悬浮竖线
     if (hoverPoint && Number.isInteger(hoverPoint.idx) && hoverPoint.idx >= 0 && hoverPoint.idx < n) {
       const hx = Math.round(xOf(hoverPoint.idx)) + 0.5;
       ctx.save();
-      ctx.strokeStyle = isLight ? 'rgba(2, 132, 199, 0.45)' : 'rgba(56, 189, 248, 0.45)';
+      ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.45)' : 'rgba(148, 163, 184, 0.45)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      ctx.moveTo(hx, padTop);
-      ctx.lineTo(hx, padTop + plotH);
+      ctx.moveTo(hx, 4);
+      ctx.lineTo(hx, h - 4);
       ctx.stroke();
       ctx.restore();
     }
@@ -546,7 +619,7 @@ export default function WaveFilter0822Subchart({
     if (!canvas || !renderBars.length) return;
     const rect = canvas.getBoundingClientRect();
     const padLeft = 8;
-    const padRight = mobileMode ? 44 : 54;
+    const padRight = mobileMode ? 40 : 48;
     const plotW = Math.max(80, rect.width - padLeft - padRight);
     const rx = e.clientX - rect.left - padLeft;
     if (rx < 0 || rx > plotW) {
@@ -822,7 +895,7 @@ export default function WaveFilter0822Subchart({
           </>
         ) : (
           <span className="wf0822-readout-hint">
-            图例：蓝阶梯=背离线 · 红/绿虚线=一/二级超买超卖 · 色柱=双同名 Plot · 灰影=原始波动预警事件 · 文字=原始顶底背离（方向未知显示中性，绝不用超买超卖猜测）
+            图例：灰阶梯=背离线 · 灰实线=超买/超卖边界 · 红/绿顶底色柱=双同名 Plot · 灰影=原始波动预警 · 深灰气泡=原始顶底背离（方向未知显示中性，绝不用超买超卖猜测）
           </span>
         )}
       </div>
