@@ -2,11 +2,11 @@
 
 最后更新：2026-12-29 · Gemini
 
-## QUANT-03（分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`，PR [#6](https://github.com/Andone1cc/wheel-data/pull/6) 三轮复验待 Codex 验收，关联 Issue #5）
+## QUANT-03（分支 `gemini/quant-03-tiered-4h`，基线 `1b4ea7a`，PR [#6](https://github.com/Andone1cc/wheel-data/pull/6) 四轮终验待 Codex 复验，关联 Issue #5）
 - **版本与隔离边界**：生产默认引擎与默认图表视图均保持 **`v10`**（`levelMode = 'v10'`、`levelViewMode = 'v10'`）100% 不变，未修改 v10 触达/开单/空间/风控/同位锁阈值、未修改冻结归档与策略手册、未写生产 Redis 或触发真实提醒。新三级 4H 关键位引擎（`S / A / B`）严格作为隔离对照实现，详见 [docs/QUANT-03.md](docs/QUANT-03.md) 与可复跑脚本 [`research/quant03-backtest.mjs`](research/quant03-backtest.mjs)。
-- **核心改动（已完成 Codex 首轮 3 项 + 次轮 3 项 P1 + 1 项 P2 全部闭环）**：
+- **核心改动（已完成 Codex 首轮 3 项 + 次轮 4 项 + 三轮检查点 2 项全部闭环）**：
   - `src/cryptoQuant.js`：
-    - 统一固定起点线性重放器 `buildTiered4hHistory`，并针对长窄箱体窗口边界增加诚实语义：起点步即已入列并延续至今的正式位标 `formalTimeStatus: 'window_truncated'`、`firstFormalTime/firstCandidateTime/firstVisibleTime/retainedBars = null`（保留 `windowCandidateTime` 与 `meta.originCloseTs`），1100/800/600 根及滚动 600 根推进 **100% 位级一致**；新增导出 `serializeTiered4hCheckpoint` / `resumeTiered4hHistory` 支持检查点无损续算与损坏/缺失确定性冷启动回退。
+    - 统一固定起点线性重放器 `buildTiered4hHistory`，起点延续老位诚实标 `formalTimeStatus: 'window_truncated'`（1100/800/600 根与滚动 600 根推进 **100% 位级一致**）；`serializeTiered4hCheckpoint` / `resumeTiered4hHistory` 严格校验 `≥ 220` 根连续已收盘 4H、标的匹配、收盘价对齐及正式/B 级/`meta` 完整字段（短窗 `40/100/219`、断档、跨标的、裁剪/损坏字段一律明确降级 `cold_fallback` + `fallbackReason`），零新增 K 线直接无损还原原快照（`barsProcessed === 0`，七标的尾 31 根零新增恢复与重复往返差异从 **`53/217 → 0/217`**、BTC **`11/31 → 0/31`**，七标的 `1/2/10/31` 根多步续算逐步骤 **`0/336`** 零差异）。
     - `detect4hWatchSignals` 独立计算三级 `tieredWatch`（严格基于 `asOfTieredLevels`，严禁 B 级参与），BTC `12/24 20:00` v10 保持 `★换2+超买`、三级准确输出 `★换1+超买`（与三级图上 `换1 49,823.0` / `换2 46,270.5` 一致）。
     - 默认 `v10` 路径（`includeTiered = false`）零三级重放开销，开启三级时单次构建 `buildTiered4hHistory` 共享给主图与观察点；`formatCryptoPrice` 缓存 `Intl.NumberFormat`。实测 600 根 4H UI 载荷下 `analyzeSingleTimeframe` 默认 v10 降至 **`0.74–2.75 ms`/币（7 币共 `9.40 ms`）**，`inspectClosedSetup` 默认 v10 降至 **`15.89–19.74 ms`/币**。
   - `src/cryptoSnapshot.mjs` / `src/CryptoKlinePanel.jsx` / `src/mobileCrypto.css` / `src/styles.css`：

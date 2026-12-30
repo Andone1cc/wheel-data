@@ -31,7 +31,9 @@ Gemini → Codex，第三轮复验（已完整修复 Codex 首轮 3 项 + 次轮
   - 保留当前 220 根窗口内的 `windowCandidateTime` 与 `meta.originCloseTs`（弹窗展示「早于当前历史窗口，至少自 MM-DD HH:mm 起持续保留」及「窗内候选确认」）。
   - 在 Codex 提出的 1100 / 800 / 600 根持久窄箱体回归（`100 + 5*sin(i*π/9)`）及滚动 600 根前进测试中，三种截断长度的 `formalLevels`（含价格、编号、角色、等级、区间、时间戳与保留状态）与 `bLevels` **100% 位级一致**。
   - 若在窗口内新入选（`new`）、替换（`replaced`）、同区升级（`upgraded`）或失效后重入，均精确记录 `formalTimeStatus: 'exact'`、`firstFormalTime`、`firstCandidateTime` 与 `retainedBars`。
-- **持久化检查点续算与确定性降级**：新增导出 `serializeTiered4hCheckpoint(state, symbol)` 与 `resumeTiered4hHistory(candles4h, checkpoint, closeTs, symbol)`。有效检查点在裁剪窗口（检查点前覆盖 `≥ 220` 根）下增量续算（`mode: 'resumed_checkpoint'`），与全量连续运行 **100% 位级等价**；检查点缺失、损坏、版本不匹配或时间错位时确定性回退至冷启动 `buildTiered4hHistory`（`mode: 'cold_fallback'`）。
+- **持久化检查点续算与确定性降级（修复三轮 P1 + P2）**：导出 `serializeTiered4hCheckpoint(state, symbol)` 与 `resumeTiered4hHistory(candles4h, checkpoint, closeTs, symbol)`。
+  - **严格校验**：校验 `version === 1`、`symbol` 精确匹配、正式 S/A 与 B 级观察位及 `meta` 全量必要字段、检查点前 **≥ 220 根**连续已收盘 4H K 线（覆盖完整 220 根候选回看窗与续算段无断档）以及检查点对应 4H 收盘价与 `meta.spot` 对齐；任一不满足（短窗 `40/100/219` 根、断档、跨标的、裁剪/损坏字段）均明确降级 `mode: 'cold_fallback'` 并附 `fallbackReason`，绝不误报 `resumed_checkpoint`。
+  - **零新增无损还原**：当无新增已收盘 K 线（`cpIdx === closed.length - 1`）时直接无损还原原快照（`barsProcessed: 0`），严禁二次推进改写 `replaced`/`upgraded`/`new` 等 `stability` 状态；同时归一化区间偏移 `-0 → 0`。七标的尾 31 根零新增恢复 + 重复往返实测 **`0/217` 零差异**（修复前 `53/217`、BTC `11/31 → 0/31`），七标的 `1/2/10/31` 根多步续算逐步骤深比较 **`0/336` 零差异**。
 - **跨历史起点收敛边界**：实盘 7 标的尾 31 根收盘在 `10/01 / 800根 / 600根 vs 全量 1,499根` 间全部收敛为 **`0/31` 零差异**。
 - **保留 / 升级 / 失效 / 远近配额**：
   1. 保留：上一根已激活正式 S/A 位仍在候选池（容差 `clusterTol × 1.35`）时优先保留，非重叠阈值放宽至比例滞回间距 `retainSpacing = max(1.0%, minSpacing × 0.72)`。

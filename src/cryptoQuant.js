@@ -944,9 +944,9 @@ export function extractRaw4hLevelCandidates(closed = [], symbol = '') {
     const firstCandidateTime = cl.touches.length >= 2
       ? (sortedConfirm[1] ?? sortedConfirm[0] ?? asOfCloseTs)
       : (sortedConfirm[0] ?? asOfCloseTs);
-    const bandWidthPct = Number((((cl.bandHigh - cl.bandLow) / cl.price) * 100).toFixed(2));
-    const centerToBandLowPct = Number((((cl.bandLow - cl.price) / cl.price) * 100).toFixed(2));
-    const centerToBandHighPct = Number((((cl.bandHigh - cl.price) / cl.price) * 100).toFixed(2));
+    const bandWidthPct = Number((((cl.bandHigh - cl.bandLow) / cl.price) * 100).toFixed(2)) + 0;
+    const centerToBandLowPct = Number((((cl.bandLow - cl.price) / cl.price) * 100).toFixed(2)) + 0;
+    const centerToBandHighPct = Number((((cl.bandHigh - cl.price) / cl.price) * 100).toFixed(2)) + 0;
     const source = isRangeExtreme
       ? (cl.touches.length < 2 ? 'range_extreme_single' : 'range_extreme')
       : 'multi_cluster';
@@ -1843,88 +1843,247 @@ export function buildTiered4hHistory(candles4h = [], closeTs = Infinity, symbol 
   };
 }
 
-/**
- * 序列化 QUANT-03 三级关键位因果检查点（用于持久层/长箱体跨窗口无损续算）。
- */
-export function serializeTiered4hCheckpoint(state, symbol = '') {
-  if (!state || !Array.isArray(state.formalLevels) || !Number.isFinite(state.meta?.asOfCloseTs)) {
-    return null;
+const TIERED_CHECKPOINT_MIN_HISTORY = 220;
+
+function cloneTieredValue(v) {
+  if (v === null || typeof v !== 'object') {
+    return Object.is(v, -0) ? 0 : v;
   }
+  if (Array.isArray(v)) return v.map(cloneTieredValue);
+  const out = {};
+  for (const [k, val] of Object.entries(v)) {
+    if (val !== undefined) out[k] = cloneTieredValue(val);
+  }
+  return out;
+}
+
+function validateTiered4hCheckpoint(checkpoint, symbol = '') {
+  if (!checkpoint || typeof checkpoint !== 'object') {
+    return { ok: false, reason: 'missing_checkpoint' };
+  }
+  if (checkpoint.version !== 1) {
+    return { ok: false, reason: 'unsupported_version' };
+  }
+  const reqSymbol = String(symbol || '').trim().toUpperCase();
+  const cpSymbol = typeof checkpoint.symbol === 'string' ? checkpoint.symbol.trim().toUpperCase() : null;
+  if (cpSymbol === null || cpSymbol !== reqSymbol) {
+    return { ok: false, reason: 'symbol_mismatch' };
+  }
+  if (!Number.isFinite(checkpoint.asOfCloseTs) || checkpoint.asOfCloseTs <= 0) {
+    return { ok: false, reason: 'invalid_as_of_close_ts' };
+  }
+  if (
+    checkpoint.originCloseTs !== null
+    && (!Number.isFinite(checkpoint.originCloseTs) || checkpoint.originCloseTs <= 0 || checkpoint.originCloseTs > checkpoint.asOfCloseTs)
+  ) {
+    return { ok: false, reason: 'invalid_origin_close_ts' };
+  }
+  const meta = checkpoint.meta;
+  if (
+    !meta
+    || typeof meta !== 'object'
+    || meta.asOfCloseTs !== checkpoint.asOfCloseTs
+    || (meta.originCloseTs ?? null) !== (checkpoint.originCloseTs ?? null)
+    || !Number.isFinite(meta.spot) || meta.spot <= 0
+    || !Number.isFinite(meta.clusterTol) || meta.clusterTol <= 0
+    || !Number.isFinite(meta.enterSpacing) || meta.enterSpacing <= 0
+    || !Number.isFinite(meta.retainSpacing) || meta.retainSpacing <= 0
+    || meta.maxFormal !== 6
+    || meta.maxFarNonExtreme !== 2
+    || meta.maxB !== 4
+  ) {
+    return { ok: false, reason: 'invalid_meta' };
+  }
+  if (!Array.isArray(checkpoint.formalLevels) || checkpoint.formalLevels.length > 6) {
+    return { ok: false, reason: 'invalid_formal_levels' };
+  }
+  const validRoles = new Set(['RES', 'SUP', 'FLIP']);
+  const validSources = new Set(['range_extreme', 'range_extreme_single', 'multi_cluster', 'single_pivot']);
+  const validFlip = new Set(['confirmed_flip', 'breakout_pending', 'none']);
+  const validStability = new Set(['new', 'retained', 'replaced', 'upgraded', 'seeded']);
+  const validDrop = new Set(['spacing', 'slot_limit', 'confirmation']);
+
+  for (const lv of checkpoint.formalLevels) {
+    if (
+      !lv
+      || typeof lv !== 'object'
+      || typeof lv.code !== 'string' || !lv.code
+      || !Number.isFinite(lv.price) || lv.price <= 0
+      || !Number.isFinite(lv.bandLow) || !Number.isFinite(lv.bandHigh) || lv.bandLow <= 0 || lv.bandLow > lv.bandHigh
+      || !validRoles.has(lv.role)
+      || typeof lv.kind !== 'string' || !lv.kind
+      || (lv.tier !== 'S' && lv.tier !== 'A')
+      || !validSources.has(lv.source)
+      || (lv.isSinglePivot !== undefined && typeof lv.isSinglePivot !== 'boolean')
+      || (lv.isRangeExtreme !== undefined && typeof lv.isRangeExtreme !== 'boolean')
+      || (lv.source === 'single_pivot' && lv.isSinglePivot !== true)
+      || !validFlip.has(lv.flipStatus)
+      || lv.observationOnly !== false
+      || lv.canEnterFormal !== true
+      || !Number.isFinite(lv.windowCandidateTime) || lv.windowCandidateTime > checkpoint.asOfCloseTs
+      || !lv.stability || typeof lv.stability !== 'object'
+      || !validStability.has(lv.stability.status)
+      || typeof lv.stability.seededAtOrigin !== 'boolean'
+    ) {
+      return { ok: false, reason: 'invalid_formal_level' };
+    }
+    if (lv.formalTimeStatus === 'window_truncated') {
+      if (
+        lv.firstFormalTime !== null
+        || lv.firstCandidateTime !== null
+        || lv.firstVisibleTime !== null
+        || lv.stability.retainedBars !== null
+        || lv.stability.seededAtOrigin !== true
+      ) {
+        return { ok: false, reason: 'invalid_truncated_timestamps' };
+      }
+    } else if (lv.formalTimeStatus === 'exact') {
+      if (
+        !Number.isFinite(lv.firstFormalTime) || lv.firstFormalTime > checkpoint.asOfCloseTs
+        || !Number.isFinite(lv.firstCandidateTime) || lv.firstCandidateTime > lv.firstFormalTime
+        || lv.firstVisibleTime !== lv.firstFormalTime
+        || !Number.isInteger(lv.stability.retainedBars) || lv.stability.retainedBars < 0
+        || lv.stability.seededAtOrigin !== false
+      ) {
+        return { ok: false, reason: 'invalid_exact_timestamps' };
+      }
+    } else {
+      return { ok: false, reason: 'invalid_formal_time_status' };
+    }
+  }
+
+  if (!Array.isArray(checkpoint.bLevels) || checkpoint.bLevels.length > 4) {
+    return { ok: false, reason: 'invalid_b_levels' };
+  }
+  for (const bl of checkpoint.bLevels) {
+    if (
+      !bl
+      || typeof bl !== 'object'
+      || typeof bl.code !== 'string' || !bl.code
+      || !Number.isFinite(bl.price) || bl.price <= 0
+      || !Number.isFinite(bl.bandLow) || !Number.isFinite(bl.bandHigh) || bl.bandLow <= 0 || bl.bandLow > bl.bandHigh
+      || !validRoles.has(bl.role)
+      || typeof bl.kind !== 'string' || !bl.kind
+      || bl.tier !== 'B'
+      || bl.observationOnly !== true
+      || bl.canEnterFormal !== false
+      || bl.firstFormalTime !== null
+      || bl.formalTimeStatus !== 'observation_only'
+      || !Number.isFinite(bl.firstCandidateTime) || bl.firstCandidateTime > checkpoint.asOfCloseTs
+      || bl.firstVisibleTime !== bl.firstCandidateTime
+      || !validDrop.has(bl.dropReason)
+    ) {
+      return { ok: false, reason: 'invalid_b_level' };
+    }
+  }
+
+  return { ok: true, reason: null };
+}
+
+function restoreTieredSnapshotFromCheckpoint(checkpoint) {
+  const formalLevels = cloneTieredValue(checkpoint.formalLevels);
+  const bLevels = cloneTieredValue(checkpoint.bLevels);
+  const sLevels = formalLevels.filter((lv) => lv.tier === 'S');
+  const aLevels = formalLevels.filter((lv) => lv.tier === 'A');
   return {
-    version: 1,
-    symbol: symbol || '',
-    asOfCloseTs: state.meta.asOfCloseTs,
-    originCloseTs: Number.isFinite(state.meta.originCloseTs) ? state.meta.originCloseTs : null,
-    formalLevels: state.formalLevels.map((lv) => ({
-      code: lv.code,
-      price: lv.price,
-      role: lv.role,
-      kind: lv.kind,
-      tier: lv.tier,
-      source: lv.source,
-      isSinglePivot: Boolean(lv.isSinglePivot),
-      isRangeExtreme: Boolean(lv.isRangeExtreme),
-      flipStatus: lv.flipStatus || 'none',
-      formalTimeStatus: lv.formalTimeStatus === 'window_truncated' ? 'window_truncated' : 'exact',
-      firstFormalTime: Number.isFinite(lv.firstFormalTime) ? lv.firstFormalTime : null,
-      firstCandidateTime: Number.isFinite(lv.firstCandidateTime) ? lv.firstCandidateTime : null,
-      firstVisibleTime: Number.isFinite(lv.firstVisibleTime) ? lv.firstVisibleTime : null,
-      windowCandidateTime: Number.isFinite(lv.windowCandidateTime) ? lv.windowCandidateTime : null,
-      observationOnly: false,
-      canEnterFormal: true,
-      stability: lv.stability ? { ...lv.stability } : null,
-    })),
+    formalLevels,
+    sLevels,
+    aLevels,
+    bLevels,
+    allLevels: [...formalLevels, ...bLevels],
+    meta: cloneTieredValue(checkpoint.meta),
   };
 }
 
 /**
+ * 序列化 QUANT-03 三级关键位因果检查点（无损保存正式 S/A、B 级观察位与 meta，供持久层/跨窗口精确续算与零新增无损还原）。
+ */
+export function serializeTiered4hCheckpoint(state, symbol = '') {
+  if (
+    !state
+    || !Array.isArray(state.formalLevels)
+    || !Array.isArray(state.bLevels)
+    || !state.meta
+    || !Number.isFinite(state.meta.asOfCloseTs)
+  ) {
+    return null;
+  }
+  const cp = {
+    version: 1,
+    symbol: String(symbol || '').trim().toUpperCase(),
+    asOfCloseTs: state.meta.asOfCloseTs,
+    originCloseTs: Number.isFinite(state.meta.originCloseTs) ? state.meta.originCloseTs : null,
+    formalLevels: cloneTieredValue(state.formalLevels),
+    bLevels: cloneTieredValue(state.bLevels),
+    meta: cloneTieredValue(state.meta),
+  };
+  return validateTiered4hCheckpoint(cp, symbol).ok ? cp : null;
+}
+
+/**
  * 从持久化检查点续算 QUANT-03 三级历史：
- * - 检查点有效且 candles4h 完整覆盖检查点位置（前含 ≥40 根已收盘 4H）时，从检查点之后增量步进（mode: 'resumed_checkpoint'），
- *   与从原始起点连续跑完保持位级一致；
- * - 检查点缺失、损坏、版本不匹配或无法对齐当前 K 线时，确定性回退至冷启动 buildTiered4hHistory（mode: 'cold_fallback'）。
+ * - 严格校验检查点版本、标的匹配、完整正式/B 级与 meta 字段、检查点前至少 220 根（完整候选回看窗）连续已收盘 4H K 线、
+ *   以及检查点收盘价与对应 4H K 线对齐；全部通过方进入 mode: 'resumed_checkpoint'。
+ * - 若无新增已收盘 K 线（cpIdx === closed.length - 1），直接无损还原原快照（barsProcessed: 0），严禁二次推进改写 stability 状态。
+ * - 任一校验失败（短窗口 <220 根、K 线断档、跨标的、字段缺失或损坏、检查点过时/超前）均确定性降级至冷启动 buildTiered4hHistory（mode: 'cold_fallback'）。
  */
 export function resumeTiered4hHistory(candles4h = [], checkpoint = null, closeTs = Infinity, symbol = '', options = {}) {
   const closed = Number.isFinite(closeTs)
     ? (candles4h || []).filter((b) => b.time + 14400 <= closeTs)
     : (candles4h || []);
-  const cpValid = Boolean(
-    checkpoint
-    && checkpoint.version === 1
-    && Number.isFinite(checkpoint.asOfCloseTs)
-    && Array.isArray(checkpoint.formalLevels)
-    && checkpoint.formalLevels.every((lv) => Number.isFinite(lv?.price) && lv.price > 0)
-  );
-  if (!cpValid || closed.length < 40) {
-    const fallback = buildTiered4hHistory(closed, Infinity, symbol, options);
-    return { ...fallback, resumedFromCheckpoint: false, mode: 'cold_fallback' };
+  const fallback = (reason) => ({
+    ...buildTiered4hHistory(closed, Infinity, symbol, options),
+    resumedFromCheckpoint: false,
+    mode: 'cold_fallback',
+    fallbackReason: reason,
+  });
+
+  const check = validateTiered4hCheckpoint(checkpoint, symbol);
+  if (!check.ok) return fallback(check.reason);
+
+  if (closed.length < TIERED_CHECKPOINT_MIN_HISTORY) {
+    return fallback('insufficient_history_window');
   }
   const cpIdx = closed.findIndex((b) => b.time + 14400 === checkpoint.asOfCloseTs);
-  if (cpIdx < 39) {
-    const fallback = buildTiered4hHistory(closed, Infinity, symbol, options);
-    return { ...fallback, resumedFromCheckpoint: false, mode: 'cold_fallback' };
+  if (cpIdx < 0) {
+    return fallback('checkpoint_timestamp_not_found');
   }
+  if (cpIdx < TIERED_CHECKPOINT_MIN_HISTORY - 1) {
+    return fallback('insufficient_pre_checkpoint_history');
+  }
+
+  // 校验覆盖检查点 220 根回看窗至末尾全部已收盘 K 线的数值有效性与严格 4H 连续性（无断档/乱序）
+  const windowStartIdx = cpIdx - (TIERED_CHECKPOINT_MIN_HISTORY - 1);
+  for (let i = windowStartIdx; i < closed.length; i += 1) {
+    const b = closed[i];
+    if (
+      !b
+      || !Number.isFinite(b.time)
+      || ![b.open, b.high, b.low, b.close].every((v) => Number.isFinite(v) && v > 0)
+    ) {
+      return fallback('invalid_candle_ohlc');
+    }
+    if (i > windowStartIdx && b.time !== closed[i - 1].time + 14400) {
+      return fallback('non_contiguous_4h_history');
+    }
+  }
+
+  // 校验检查点对应 K 线收盘价与 checkpoint.meta.spot 一致，防止跨标的/篡改 K 线误续算
+  const cpBar = closed[cpIdx];
+  if (Math.abs(cpBar.close - checkpoint.meta.spot) > Math.max(1e-9, Math.abs(checkpoint.meta.spot) * 1e-9)) {
+    return fallback('checkpoint_spot_mismatch');
+  }
+
   const originCloseTs = Number.isFinite(checkpoint.originCloseTs)
     ? checkpoint.originCloseTs
     : closed[39].time + 14400;
+  const restored = restoreTieredSnapshotFromCheckpoint(checkpoint);
   const byCloseTs = new Map();
-  let prevFormal = checkpoint.formalLevels;
-  let state = null;
+  byCloseTs.set(checkpoint.asOfCloseTs, restored);
+
   if (cpIdx === closed.length - 1) {
-    const rawCur = extractRaw4hLevelCandidates(closed.slice(0, cpIdx + 1), symbol);
-    state = stepTiered4hLevels(
-      prevFormal.map((lv) => ({
-        ...lv,
-        stability: lv.stability && Number.isFinite(lv.stability.retainedBars)
-          ? { ...lv.stability, retainedBars: lv.stability.retainedBars - 1 }
-          : lv.stability,
-      })),
-      rawCur,
-      symbol,
-      { isInitialSeed: false, originCloseTs }
-    );
-    byCloseTs.set(checkpoint.asOfCloseTs, state);
     return {
-      latest: state,
+      latest: restored,
       byCloseTs,
       originCloseTs,
       barsProcessed: 0,
@@ -1932,6 +2091,9 @@ export function resumeTiered4hHistory(candles4h = [], checkpoint = null, closeTs
       mode: 'resumed_checkpoint',
     };
   }
+
+  let prevFormal = restored.formalLevels;
+  let state = restored;
   for (let end = cpIdx + 2; end <= closed.length; end += 1) {
     const raw = extractRaw4hLevelCandidates(closed.slice(0, end), symbol);
     state = stepTiered4hLevels(prevFormal, raw, symbol, { isInitialSeed: false, originCloseTs });

@@ -627,28 +627,123 @@ function makeSynthetic4h(count = 280, seed = 303) {
   assert.deepEqual(rolling600.formalLevels, full1105.formalLevels, 'QUANT-03: 滚动 600 根窗口前进后必须与全量 1105 根 formalLevels 一致');
   assert.deepEqual(rolling600.bLevels, full1105.bLevels, 'QUANT-03: 滚动 600 根窗口前进后必须与全量 1105 根 bLevels 一致');
 
-  // 10c) 持久化检查点续算（serializeTiered4hCheckpoint + resumeTiered4hHistory）及损坏/缺失检查点确定性降级
-  const trendBars = makeSynthetic4h(420, 888);
+  // 10c) 持久化检查点严格校验、零新增无损还原、多步续算（1/2/10/31 根）与短窗/断档/跨标的/损坏字段降级
+  const trendBars = makeSynthetic4h(460, 888);
   const fullRun = buildTiered4hHistory(trendBars, Infinity, 'BTC');
-  const cpCloseTs = trendBars[299].time + H4;
+  const cpIdxFull = 340; // 检查点在 bar 340（前有 341 根历史，后有 119 根新 K 线）
+  const cpCloseTs = trendBars[cpIdxFull].time + H4;
   const cpState = fullRun.byCloseTs.get(cpCloseTs);
   const serialized = JSON.parse(JSON.stringify(serializeTiered4hCheckpoint(cpState, 'BTC')));
   assert.equal(serialized.version, 1, 'QUANT-03: 检查点版本号应为 1');
+  assert.equal(serialized.symbol, 'BTC');
   assert.equal(serialized.asOfCloseTs, cpCloseTs);
 
-  // 在裁剪后的较短窗口（末尾 360 根，只要检查点前覆盖 >= 220 根）续算，应与全量 420 根 100% 位级一致
-  const resumedShort = resumeTiered4hHistory(trendBars.slice(-360), serialized, Infinity, 'BTC');
-  assert.equal(resumedShort.mode, 'resumed_checkpoint', 'QUANT-03: 合法检查点应走增量续算路径');
-  assert.equal(resumedShort.resumedFromCheckpoint, true);
-  assert.deepEqual(resumedShort.latest, fullRun.latest, 'QUANT-03: 合法检查点续算结果必须与全量连续运行 100% 位级一致');
+  // 10c-1) 零新增 K 线无损还原 + 重复序列化/恢复往返（覆盖 replaced/upgraded/new/retained 与 B 级观察位）
+  {
+    const sliceToCp = trendBars.slice(cpIdxFull - 219, cpIdxFull + 1); // 恰好 220 根覆盖至检查点
+    const zeroOnce = resumeTiered4hHistory(sliceToCp, serialized, Infinity, 'BTC');
+    assert.equal(zeroOnce.mode, 'resumed_checkpoint', 'QUANT-03: 零新增且满 220 根覆盖应走 resumed_checkpoint');
+    assert.equal(zeroOnce.resumedFromCheckpoint, true);
+    assert.equal(zeroOnce.barsProcessed, 0, 'QUANT-03: 零新增时 barsProcessed 必须为 0');
+    assert.deepEqual(zeroOnce.latest, cpState, 'QUANT-03: 零新增恢复必须与原快照（含 formal/B/meta/stability）100% 深相等');
 
-  // 缺失 / 损坏 / 版本不匹配 / 过时检查点必须确定性回退至冷启动 buildTiered4hHistory
-  const coldExpected = buildTiered4hHistory(trendBars.slice(-360), Infinity, 'BTC');
-  for (const badCp of [null, { version: 99, asOfCloseTs: cpCloseTs, formalLevels: [] }, { version: 1, asOfCloseTs: cpCloseTs, formalLevels: [{ price: -1 }] }, { version: 1, asOfCloseTs: 123456, formalLevels: [] }]) {
-    const fb = resumeTiered4hHistory(trendBars.slice(-360), badCp, Infinity, 'BTC');
-    assert.equal(fb.mode, 'cold_fallback', 'QUANT-03: 无效检查点必须走冷启动回退');
-    assert.equal(fb.resumedFromCheckpoint, false);
-    assert.deepEqual(fb.latest, coldExpected.latest, 'QUANT-03: 检查点降级回退必须与冷启动 buildTiered4hHistory 完全一致');
+    // 重复往返恢复
+    const reSerialized = JSON.parse(JSON.stringify(serializeTiered4hCheckpoint(zeroOnce.latest, 'BTC')));
+    const zeroTwice = resumeTiered4hHistory(sliceToCp, reSerialized, Infinity, 'BTC');
+    assert.equal(zeroTwice.barsProcessed, 0);
+    assert.deepEqual(zeroTwice.latest, cpState, 'QUANT-03: 重复序列化并零新增恢复必须保持 100% 深相等');
+
+    // 对尾部连续 31 根逐根做零新增检查点恢复（包含新入选/升级/替换/保留各类 stability 状态）
+    for (let idx = trendBars.length - 31; idx < trendBars.length; idx += 1) {
+      const ts = trendBars[idx].time + H4;
+      const snap = fullRun.byCloseTs.get(ts);
+      const cp = JSON.parse(JSON.stringify(serializeTiered4hCheckpoint(snap, 'BTC')));
+      const res0 = resumeTiered4hHistory(trendBars.slice(idx - 219, idx + 1), cp, Infinity, 'BTC');
+      assert.equal(res0.mode, 'resumed_checkpoint');
+      assert.equal(res0.barsProcessed, 0);
+      assert.deepEqual(res0.latest, snap, `QUANT-03: 零新增恢复 idx=${idx} 不得改写原快照 stability/B 级/meta`);
+    }
+  }
+
+  // 10c-2) 正常多步续算：1 / 2 / 10 / 31 根新增 K 线，每一步的 S/A 与 B 快照均须与全量连续运行 100% 深相等
+  for (const stepCount of [1, 2, 10, 31]) {
+    const winSlice = trendBars.slice(cpIdxFull - 219, cpIdxFull + 1 + stepCount);
+    const resumed = resumeTiered4hHistory(winSlice, serialized, Infinity, 'BTC');
+    assert.equal(resumed.mode, 'resumed_checkpoint', `QUANT-03: 满 220 根前窗续算 ${stepCount} 根应成功`);
+    assert.equal(resumed.resumedFromCheckpoint, true);
+    assert.equal(resumed.barsProcessed, stepCount, `QUANT-03: 续算 ${stepCount} 根应报告 barsProcessed=${stepCount}`);
+    const endTs = trendBars[cpIdxFull + stepCount].time + H4;
+    assert.deepEqual(resumed.latest, fullRun.byCloseTs.get(endTs), `QUANT-03: 续算 ${stepCount} 根末步须与全量一致`);
+    for (let k = 0; k <= stepCount; k += 1) {
+      const stepTs = trendBars[cpIdxFull + k].time + H4;
+      assert.deepEqual(
+        resumed.byCloseTs.get(stepTs),
+        fullRun.byCloseTs.get(stepTs),
+        `QUANT-03: 续算 ${stepCount} 根的第 ${k} 步（含 S/A 与 B 快照）必须与全量 100% 一致`
+      );
+    }
+  }
+
+  // 10c-3) 短窗口（检查点前仅 40 / 100 / 219 根 + 1 根新增）：必须拒绝续算并降级 cold_fallback
+  for (const preBars of [40, 100, 219]) {
+    const shortSlice = trendBars.slice(cpIdxFull - preBars + 1, cpIdxFull + 2);
+    const resShort = resumeTiered4hHistory(shortSlice, serialized, Infinity, 'BTC');
+    assert.equal(resShort.mode, 'cold_fallback', `QUANT-03: 检查点前仅 ${preBars} 根（<220）必须降级 cold_fallback`);
+    assert.equal(resShort.resumedFromCheckpoint, false);
+    assert.equal(
+      resShort.fallbackReason,
+      shortSlice.length < 220 ? 'insufficient_history_window' : 'insufficient_pre_checkpoint_history'
+    );
+    assert.deepEqual(resShort.latest, buildTiered4hHistory(shortSlice, Infinity, 'BTC').latest);
+  }
+
+  // 10c-4) 历史断档（220 根前窗内缺 1 根，或检查点后新增段缺 1 根）：必须拒绝续算并降级 cold_fallback
+  {
+    const baseSlice = trendBars.slice(cpIdxFull - 225, cpIdxFull + 6);
+    const gapBeforeCp = baseSlice.filter((_, idx) => idx !== 100);
+    const rGapBefore = resumeTiered4hHistory(gapBeforeCp, serialized, Infinity, 'BTC');
+    assert.equal(rGapBefore.mode, 'cold_fallback', 'QUANT-03: 检查点前 220 根窗口存在断档必须降级 cold_fallback');
+    assert.equal(rGapBefore.fallbackReason, 'non_contiguous_4h_history');
+
+    const gapAfterCp = baseSlice.filter((_, idx) => idx !== baseSlice.length - 3);
+    const rGapAfter = resumeTiered4hHistory(gapAfterCp, serialized, Infinity, 'BTC');
+    assert.equal(rGapAfter.mode, 'cold_fallback', 'QUANT-03: 检查点后新增段存在断档必须降级 cold_fallback');
+    assert.equal(rGapAfter.fallbackReason, 'non_contiguous_4h_history');
+  }
+
+  // 10c-5) 跨标的 / 篡改 K 线校验：BTC 检查点改 symbol='ETH'、传给 'ETH'、或喂入异标的价格 K 线均必须降级 cold_fallback
+  {
+    const okSlice = trendBars.slice(cpIdxFull - 219, cpIdxFull + 3);
+    const cpWrongSym = { ...serialized, symbol: 'ETH' };
+    const rWrongSym1 = resumeTiered4hHistory(okSlice, cpWrongSym, Infinity, 'BTC');
+    assert.equal(rWrongSym1.mode, 'cold_fallback', 'QUANT-03: 检查点 symbol 被改为 ETH 时必须拒绝');
+    assert.equal(rWrongSym1.fallbackReason, 'symbol_mismatch');
+
+    const rWrongSym2 = resumeTiered4hHistory(okSlice, serialized, Infinity, 'ETH');
+    assert.equal(rWrongSym2.mode, 'cold_fallback', 'QUANT-03: BTC 检查点用于 ETH 时必须拒绝');
+    assert.equal(rWrongSym2.fallbackReason, 'symbol_mismatch');
+
+    const ethScaledBars = okSlice.map((b) => ({ ...b, open: b.open * 0.06, high: b.high * 0.06, low: b.low * 0.06, close: b.close * 0.06 }));
+    const rSpotMismatch = resumeTiered4hHistory(ethScaledBars, serialized, Infinity, 'BTC');
+    assert.equal(rSpotMismatch.mode, 'cold_fallback', 'QUANT-03: 检查点收盘价与对应 4H K 线不匹配时必须拒绝');
+    assert.equal(rSpotMismatch.fallbackReason, 'checkpoint_spot_mismatch');
+  }
+
+  // 10c-6) 缺失 / 损坏 / 裁剪字段检查点必须确定性降级至冷启动 buildTiered4hHistory
+  {
+    const okSlice = trendBars.slice(cpIdxFull - 219, cpIdxFull + 5);
+    const coldExpected = buildTiered4hHistory(okSlice, Infinity, 'BTC');
+    const strippedFormal = { ...serialized, formalLevels: serialized.formalLevels.map((l) => ({ price: l.price })) };
+    const badBLevels = { ...serialized, bLevels: [{ code: 'B1', price: 50000, tier: 'A', canEnterFormal: true }] };
+    const badMeta = { ...serialized, meta: { asOfCloseTs: cpCloseTs } };
+    const badVersion = { ...serialized, version: 99 };
+    const badTs = { ...serialized, asOfCloseTs: 123456, meta: { ...serialized.meta, asOfCloseTs: 123456 } };
+    for (const badCp of [null, strippedFormal, badBLevels, badMeta, badVersion, badTs]) {
+      const fb = resumeTiered4hHistory(okSlice, badCp, Infinity, 'BTC');
+      assert.equal(fb.mode, 'cold_fallback', 'QUANT-03: 无效/裁剪/损坏检查点必须走冷启动回退');
+      assert.equal(fb.resumedFromCheckpoint, false);
+      assert.deepEqual(fb.latest, coldExpected.latest, 'QUANT-03: 检查点降级回退必须与冷启动 buildTiered4hHistory 完全一致');
+    }
   }
 }
 
