@@ -745,6 +745,90 @@ function makeSynthetic4h(count = 280, seed = 303) {
       assert.deepEqual(fb.latest, coldExpected.latest, 'QUANT-03: 检查点降级回退必须与冷启动 buildTiered4hHistory 完全一致');
     }
   }
+
+  // 10c-7) 检查点内部一致性损坏反例（中心价越界 / 重复正式位与编号 / 缺失 touches / 触点时间逆序 / confirmTime 晚于快照）
+  //        每例均在「零新增」与「续算 1 根」两种模式下断言 cold_fallback + resumedFromCheckpoint=false + 明确 fallbackReason + 冷启动等价
+  {
+    const slice0 = trendBars.slice(cpIdxFull - 219, cpIdxFull + 1);
+    const slice1 = trendBars.slice(cpIdxFull - 219, cpIdxFull + 2);
+    const cold0 = buildTiered4hHistory(slice0, Infinity, 'BTC').latest;
+    const cold1 = buildTiered4hHistory(slice1, Infinity, 'BTC').latest;
+    const cloneCp = () => JSON.parse(JSON.stringify(serialized));
+
+    const badCases = [];
+
+    // 1) 正式位中心价落在 [bandLow, bandHigh] 之外（复现 BTC 48697.17 -> 4869.72）
+    {
+      const cp = cloneCp();
+      cp.formalLevels[0].price = Number((cp.formalLevels[0].price * 0.1).toFixed(2));
+      badCases.push({ name: 'formal price outside band', cp, reason: 'price_outside_band' });
+    }
+
+    // 2) B 级观察位中心价落在 [bandLow, bandHigh] 之外
+    if (serialized.bLevels.length > 0) {
+      const cp = cloneCp();
+      cp.bLevels[0].price = Number((cp.bLevels[0].bandHigh * 1.2).toFixed(2));
+      badCases.push({ name: 'B-tier price outside band', cp, reason: 'price_outside_band' });
+    }
+
+    // 3) 重复正式位（同编号同条目重复）
+    {
+      const cp = cloneCp();
+      cp.formalLevels = [cp.formalLevels[0], { ...cp.formalLevels[0] }, ...cp.formalLevels.slice(1, 5)];
+      badCases.push({ name: 'duplicate formal level code', cp, reason: 'duplicate_level_code' });
+    }
+
+    // 4) 重复正式位（改编号但同价重复）
+    {
+      const cp = cloneCp();
+      cp.formalLevels = [cp.formalLevels[0], { ...cp.formalLevels[0], code: '压9' }, ...cp.formalLevels.slice(1, 5)];
+      badCases.push({ name: 'duplicate formal level price', cp, reason: 'duplicate_formal_level' });
+    }
+
+    // 5) 缺失 touches（正式位）
+    {
+      const cp = cloneCp();
+      delete cp.formalLevels[0].touches;
+      badCases.push({ name: 'formal missing touches', cp, reason: 'missing_touches' });
+    }
+
+    // 6) 缺失 touches（B 级观察位）
+    if (serialized.bLevels.length > 0) {
+      const cp = cloneCp();
+      cp.bLevels[0].touches = [];
+      badCases.push({ name: 'B-tier missing touches', cp, reason: 'missing_touches' });
+    }
+
+    // 7) 触点 confirmTime 晚于快照 asOfCloseTs（正式位）
+    {
+      const cp = cloneCp();
+      cp.formalLevels[0].touches[0].confirmTime = cpCloseTs + H4;
+      badCases.push({ name: 'formal touch confirmTime > asOfCloseTs', cp, reason: 'touch_confirm_after_snapshot' });
+    }
+
+    // 8) 触点时间逆序（对拥有 ≥2 触点的正式位反序）
+    const multiTouchIdx = serialized.formalLevels.findIndex((lv) => Array.isArray(lv.touches) && lv.touches.length >= 2);
+    assert.ok(multiTouchIdx >= 0, 'QUANT-03: 测试快照应包含至少一个多触点正式位以校验触点逆序');
+    {
+      const cp = cloneCp();
+      cp.formalLevels[multiTouchIdx].touches = [...cp.formalLevels[multiTouchIdx].touches].reverse();
+      badCases.push({ name: 'formal touches out of order', cp, reason: 'touches_out_of_order' });
+    }
+
+    for (const tc of badCases) {
+      const r0 = resumeTiered4hHistory(slice0, tc.cp, Infinity, 'BTC');
+      assert.equal(r0.mode, 'cold_fallback', `QUANT-03 [${tc.name} @ 0-bar]: 必须降级 cold_fallback`);
+      assert.equal(r0.resumedFromCheckpoint, false, `QUANT-03 [${tc.name} @ 0-bar]: resumedFromCheckpoint 必须为 false`);
+      assert.equal(r0.fallbackReason, tc.reason, `QUANT-03 [${tc.name} @ 0-bar]: fallbackReason 应为 ${tc.reason}`);
+      assert.deepEqual(r0.latest, cold0, `QUANT-03 [${tc.name} @ 0-bar]: 降级结果必须与同窗口冷启动一致`);
+
+      const r1 = resumeTiered4hHistory(slice1, tc.cp, Infinity, 'BTC');
+      assert.equal(r1.mode, 'cold_fallback', `QUANT-03 [${tc.name} @ +1-bar]: 必须降级 cold_fallback`);
+      assert.equal(r1.resumedFromCheckpoint, false, `QUANT-03 [${tc.name} @ +1-bar]: resumedFromCheckpoint 必须为 false`);
+      assert.equal(r1.fallbackReason, tc.reason, `QUANT-03 [${tc.name} @ +1-bar]: fallbackReason 应为 ${tc.reason}`);
+      assert.deepEqual(r1.latest, cold1, `QUANT-03 [${tc.name} @ +1-bar]: 降级结果必须与同窗口冷启动一致`);
+    }
+  }
 }
 
 // ── 11. 三级历史观察共振口径隔离（resolveWatchView + 禁止沿用 v10 编号 + B 级严禁触发共振）──

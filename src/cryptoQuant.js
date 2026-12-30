@@ -1902,8 +1902,41 @@ function validateTiered4hCheckpoint(checkpoint, symbol = '') {
   const validFlip = new Set(['confirmed_flip', 'breakout_pending', 'none']);
   const validStability = new Set(['new', 'retained', 'replaced', 'upgraded', 'seeded']);
   const validDrop = new Set(['spacing', 'slot_limit', 'confirmation']);
+  const seenCodes = new Set();
 
-  for (const lv of checkpoint.formalLevels) {
+  const validateTouches = (lv) => {
+    if (!Array.isArray(lv.touches) || lv.touches.length === 0) {
+      return { ok: false, reason: 'missing_touches' };
+    }
+    if (Number.isInteger(lv.touchCount) && lv.touchCount !== lv.touches.length) {
+      return { ok: false, reason: 'touch_count_mismatch' };
+    }
+    for (let t = 0; t < lv.touches.length; t += 1) {
+      const pt = lv.touches[t];
+      if (
+        !pt
+        || typeof pt !== 'object'
+        || !Number.isFinite(pt.time) || pt.time <= 0
+        || !Number.isFinite(pt.price) || pt.price <= 0
+        || (pt.kind !== 'H' && pt.kind !== 'L')
+      ) {
+        return { ok: false, reason: 'invalid_touch_point' };
+      }
+      if (t > 0 && pt.time < lv.touches[t - 1].time) {
+        return { ok: false, reason: 'touches_out_of_order' };
+      }
+      if (!Number.isFinite(pt.confirmTime) || pt.confirmTime < pt.time) {
+        return { ok: false, reason: 'invalid_touch_confirm_time' };
+      }
+      if (pt.confirmTime > checkpoint.asOfCloseTs) {
+        return { ok: false, reason: 'touch_confirm_after_snapshot' };
+      }
+    }
+    return { ok: true, reason: null };
+  };
+
+  for (let i = 0; i < checkpoint.formalLevels.length; i += 1) {
+    const lv = checkpoint.formalLevels[i];
     if (
       !lv
       || typeof lv !== 'object'
@@ -1927,6 +1960,25 @@ function validateTiered4hCheckpoint(checkpoint, symbol = '') {
     ) {
       return { ok: false, reason: 'invalid_formal_level' };
     }
+    const bandEps = Math.max(1e-9, Math.abs(lv.price) * 1e-9);
+    if (lv.price < lv.bandLow - bandEps || lv.price > lv.bandHigh + bandEps) {
+      return { ok: false, reason: 'price_outside_band' };
+    }
+    if (seenCodes.has(lv.code)) {
+      return { ok: false, reason: 'duplicate_level_code' };
+    }
+    seenCodes.add(lv.code);
+    if (i > 0) {
+      const prevLv = checkpoint.formalLevels[i - 1];
+      if (lv.price > prevLv.price + bandEps) {
+        return { ok: false, reason: 'levels_out_of_order' };
+      }
+      if (Math.abs(prevLv.price - lv.price) / Math.min(prevLv.price, lv.price) < 1e-6) {
+        return { ok: false, reason: 'duplicate_formal_level' };
+      }
+    }
+    const touchCheck = validateTouches(lv);
+    if (!touchCheck.ok) return touchCheck;
     if (lv.formalTimeStatus === 'window_truncated') {
       if (
         lv.firstFormalTime !== null
@@ -1955,7 +2007,8 @@ function validateTiered4hCheckpoint(checkpoint, symbol = '') {
   if (!Array.isArray(checkpoint.bLevels) || checkpoint.bLevels.length > 4) {
     return { ok: false, reason: 'invalid_b_levels' };
   }
-  for (const bl of checkpoint.bLevels) {
+  for (let i = 0; i < checkpoint.bLevels.length; i += 1) {
+    const bl = checkpoint.bLevels[i];
     if (
       !bl
       || typeof bl !== 'object'
@@ -1975,6 +2028,25 @@ function validateTiered4hCheckpoint(checkpoint, symbol = '') {
     ) {
       return { ok: false, reason: 'invalid_b_level' };
     }
+    const bandEps = Math.max(1e-9, Math.abs(bl.price) * 1e-9);
+    if (bl.price < bl.bandLow - bandEps || bl.price > bl.bandHigh + bandEps) {
+      return { ok: false, reason: 'price_outside_band' };
+    }
+    if (seenCodes.has(bl.code)) {
+      return { ok: false, reason: 'duplicate_level_code' };
+    }
+    seenCodes.add(bl.code);
+    if (i > 0) {
+      const prevBl = checkpoint.bLevels[i - 1];
+      if (bl.price > prevBl.price + bandEps) {
+        return { ok: false, reason: 'levels_out_of_order' };
+      }
+      if (Math.abs(prevBl.price - bl.price) / Math.min(prevBl.price, bl.price) < 1e-6) {
+        return { ok: false, reason: 'duplicate_b_level' };
+      }
+    }
+    const touchCheck = validateTouches(bl);
+    if (!touchCheck.ok) return touchCheck;
   }
 
   return { ok: true, reason: null };
