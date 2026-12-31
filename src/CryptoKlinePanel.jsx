@@ -519,8 +519,8 @@ export default function CryptoKlinePanel({
   const [signalsByTf, setSignalsByTf] = useState({});
   const showSignals = signalsByTf[timeframe] ?? true;
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
-  const showWave0822 = true; // 副图直接由波段过滤器 0822 替换展示，无需开关
-  const showOsc = false;
+  const showWave0822 = symbol === 'BTC'; // 仅 BTC 直接替换为波段过滤器 0822 副图；其余标的沿用原内置超买超卖副图
+  const showOsc = !showWave0822;
   const [showOverview, setShowOverview] = useState(true); // 副图：近 135 根 K 线走势缩略概览
   const [visibleTimeRange, setVisibleTimeRange] = useState(null);
   const [showTrades, setShowTrades] = useState(true);

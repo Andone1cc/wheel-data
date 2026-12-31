@@ -1474,8 +1474,9 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
     } else if (r.kind === 'extreme') {
       slot.extremeEvents.push(r);
       if (r.value != null) {
-        if (r.value > 0 && slot.plot1 == null) slot.plot1 = r.value;
-        else if (r.value < 0 && slot.plot2 == null) slot.plot2 = r.value;
+        const isLiveApi = r.origin === 'api_tv_events';
+        if (r.value > 0 && (slot.plot1 == null || isLiveApi)) slot.plot1 = r.value;
+        else if (r.value < 0 && (slot.plot2 == null || isLiveApi)) slot.plot2 = r.value;
       }
     } else if (r.kind === 'volatility') {
       slot.volatilityEvents.push(r);

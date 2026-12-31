@@ -2,11 +2,11 @@
 
 最后更新：2026-12-31 · Gemini
 
-## 已上线：QUANT-04 第一阶段（波段过滤器 0822 直接替换主图副图 + 私有历史与 Webhook 全自动同步）
+## 已上线：QUANT-04 第一阶段（BTC 波段过滤器 0822 直接替换主图副图 + 1H/4H 私有历史与 Webhook 全自动同步）
 - **最新改进（`main`）**：
-  - **直接替换主图副图、零开关零配置**：按用户要求在 `src/CryptoKlinePanel.jsx` 中永久由 `WaveFilter0822Subchart` 直接替换内置超买超卖副图，移除 `图层` 中的副图开关；`src/WaveFilter0822Subchart.jsx` 零配置直连 `BINANCE BTCUSDT.P`（开启永续跨所时间轴对照 + 自动拉取历史与实时 Webhook），刷新、切周期或切回前台立即自动更新，每 30 秒自动轮询；移动端未登录时提供单行内联密码解锁并自动记住 `whl-cloud-pwd`。
-  - **私有历史云端存储接口 `GET/POST/DELETE /api/tv-history`（`api/data.js` + `vercel.json`）**：严格受 `ACCESS_PASSWORD` Bearer 鉴权保护（无凭证返回 `401`、`Cache-Control: private, no-store`），独立存储于 Upstash Redis 键 `wheel_tv_display_history_v1:0822:<exchange>:<symbol>`，与交易存档、开单评分、通知系统及 `server/tvEvents.cjs` 彻底隔离，**原始私有数据绝不进 Git 或公开客户端包**。
-  - **第一阶段基线能力保持不变**：多周期 `/api/crypto-klines` 逐周期 `sourceByTf`、`mergeKlines` 跨源丢弃旧前缀、稀疏历史 Plot + Webhook 无缝衔接、复盘因果锁、以及现货/永续硬隔离均保持完整；`server/tvEvents.cjs`、`src/cryptoQuant.js` 与冻结归档零改动。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 14 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
+  - **仅 BTC 直接替换主图副图，其余标的保留原内置超买超卖副图**：`src/CryptoKlinePanel.jsx` 设为 `showWave0822 = symbol === 'BTC'`、`showOsc = !showWave0822`，零开关、零配置；`src/WaveFilter0822Subchart.jsx` 自动同步私有云历史 `/api/tv-history`（同步成功自动覆盖旧 `private_cloud_history` 本地缓存）与实时 Webhook `/api/tv-events`（每 30 秒自动轮询、切周期/切回前台即刻同步；实时 Webhook 带数值时优先于静态 `±40` 状态标记）；BTC 15m 仅读实时 Webhook，1H/4H 自动叠加私有云历史补充（`1H 39 条` + `4H 6 条`，含来源标记，原始私有数据绝不进 Git 或客户端包）。
+  - **私有历史云端存储接口 `GET/POST/DELETE /api/tv-history`（`api/data.js` + `vercel.json`）**：严格受 `ACCESS_PASSWORD` Bearer 鉴权保护（无凭证返回 `401`、`Cache-Control: private, no-store`），独立存储于 Upstash Redis 键 `wheel_tv_display_history_v1:0822:<exchange>:<symbol>`，与交易存档、开单评分、通知系统及 `server/tvEvents.cjs` 彻底隔离。
+  - **第一阶段基线能力保持不变**：多周期 `/api/crypto-klines` 逐周期 `sourceByTf`、`mergeKlines` 跨源丢弃旧前缀、稀疏历史 + Webhook 无缝衔接、复盘因果锁、以及现货/永续硬隔离均保持完整；`server/tvEvents.cjs`、`src/cryptoQuant.js` 与冻结归档零改动。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 14 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
 - **第二阶段（保留在独立分支 `wip/gemini-quant-04-stage2`）**：#7 原多周期叠 Buff 离线实验留档，未纳入本次上线。
 
 ## 最新改动（`main`，继 PR #6 `4e51259` 合入后）

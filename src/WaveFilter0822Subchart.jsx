@@ -272,9 +272,14 @@ export default function WaveFilter0822Subchart({
         return res;
       }
       setAuthNeedsUnlock(false);
-      if (res.records.length > 0) {
-        setRecords((prev) => mergeWave0822Records(prev, res.records, { nowSec }).records);
-      }
+      setRecords((prev) => {
+        const kept = prev.filter((r) => !(
+          r.origin === 'private_cloud_history'
+          && r.exchange === context.exchange
+          && r.symbol === context.symbol
+        ));
+        return mergeWave0822Records(kept, res.records, { nowSec }).records;
+      });
       setHistorySyncNote(`私有历史 ${res.records.length} 条`);
       return res;
     } finally {
@@ -465,10 +470,15 @@ export default function WaveFilter0822Subchart({
       setAuthToken(pwd);
       setAuthNeedsUnlock(false);
       setUnlockInput('');
-      if (res.records.length > 0) {
-        const nowSec = Math.floor(Date.now() / 1000);
-        setRecords((prev) => mergeWave0822Records(prev, res.records, { nowSec }).records);
-      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      setRecords((prev) => {
+        const kept = prev.filter((r) => !(
+          r.origin === 'private_cloud_history'
+          && r.exchange === context.exchange
+          && r.symbol === context.symbol
+        ));
+        return mergeWave0822Records(kept, res.records, { nowSec }).records;
+      });
       setHistorySyncNote(`私有历史 ${res.records.length} 条`);
       pullTvEventsOnce(undefined, { prewarmAllTfs: true, overrideToken: pwd });
     } finally {
@@ -669,6 +679,8 @@ export default function WaveFilter0822Subchart({
         emptyMsg = `输入访问密码后自动加载 0822 历史与实时 Webhook`;
       } else if (!isSupportedLiveWebhookFeed) {
         emptyMsg = `当前仅接入 BTC 0822 历史与实时 Webhook`;
+      } else if (context.interval === 15 || context.interval === 5) {
+        emptyMsg = `${timeframe} 仅展示最新实时 Webhook（每 30 秒自动同步）`;
       } else {
         emptyMsg = `暂无 0822 记录（Webhook 每 30 秒自动同步）`;
       }
