@@ -3,7 +3,9 @@ const seconds = { '4h': 14400, '1h': 3600, '15m': 900, '5m': 300 };
 export function mergeKlines(previous = {}, incoming, deep = false) {
   const timeframes = { ...previous.timeframes };
   const fetchedAtByTf = { ...previous.fetchedAtByTf };
+  const sourceByTf = { ...(previous.sourceByTf || {}) };
   const errors = { ...previous.errors, ...incoming.errors };
+  const incomingKeys = Object.keys(incoming.timeframes || {}).filter((k) => Array.isArray(incoming.timeframes[k]) && incoming.timeframes[k].length > 0);
   let updated = false;
   for (const [iv, rows] of Object.entries(incoming.timeframes || {})) {
     if (!rows?.length || !seconds[iv]) continue;
@@ -17,10 +19,19 @@ export function mergeKlines(previous = {}, incoming, deep = false) {
     timeframes[iv] = prefix.at(-1)?.time + seconds[iv] === rows[0].time
       ? prefix.concat(rows).slice(-Math.max(old.length, rows.length)) : rows;
     fetchedAtByTf[iv] = stamp;
+    if (incoming.sourceByTf?.[iv]) {
+      sourceByTf[iv] = incoming.sourceByTf[iv];
+    } else if (incomingKeys.length === 1 && incomingKeys[0] === iv && incoming.source) {
+      sourceByTf[iv] = incoming.source;
+    } else {
+      delete sourceByTf[iv];
+    }
     if (!incoming.errors?.[iv]) delete errors[iv];
     updated = true;
   }
-  return { ...previous, ...(updated ? incoming : {}), timeframes, fetchedAtByTf, errors,
+  const hasSourceByTf = Object.keys(sourceByTf).length > 0;
+  return { ...previous, ...(updated ? incoming : {}), timeframes, fetchedAtByTf,
+    sourceByTf: hasSourceByTf ? sourceByTf : undefined, errors,
     change24hPct: (updated ? incoming.change24hPct : null) ?? previous.change24hPct ?? null,
     _deepLoaded: Boolean(previous._deepLoaded || deep) };
 }

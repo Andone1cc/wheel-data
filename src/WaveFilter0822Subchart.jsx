@@ -3,6 +3,7 @@ import './waveFilter0822.css';
 import {
   TF_TO_INTERVAL_MIN,
   WAVE_0822_VERSION,
+  buildContiguousThresholdSegments,
   buildSynthetic0822CsvForCandles,
   buildTvEventsApiUrl,
   buildWave0822SubchartModel,
@@ -12,12 +13,13 @@ import {
   fetchTvEventsReadOnly,
   formatDelaySec,
   formatUtc8DateTime,
-  inferExchangeFromChartSource,
   mergeWave0822Records,
   normalizeWave0822Record,
   parseWave0822Csv,
   parseWave0822JsonEvents,
   readExistingPageBearerToken,
+  resolveActiveChartProvenance,
+  sliceCandlesForVisibleRange,
 } from './waveFilter0822.js';
 
 const KIND_LABELS = {
@@ -31,41 +33,85 @@ const EXCHANGE_OPTIONS = ['BINANCE', 'OKX', 'HYPERLIQUID'];
 
 /**
  * 波段过滤器 0822 只读副图（QUANT-04 第一阶段）
- * - 默认关闭，用户显式开启后挂载于 K 线下方，不替换既有副图
+ * - 默认关闭，用户显式开启后挂载于 K 线下方，保留既有副图
  * - 严格本机私有只读：绝不接入开单、自动决策、评分、回测或生产写入
- * - 历史导入、本地测试追加、手动启用后的同源 GET /api/tv-events 共用同一数据模型与去重
+ * - 严格核验当前周期实际交易所、完整合约、市场类型与周期，无法确认或不一致时停止叠加
+ * - 主图复盘期间强制按复盘时点因果锁定图形、计数、悬浮读数和明细；回实时自动恢复
+ * - 与主图共用横坐标（缩放、平移、十字线、触屏逐根对齐，无交集留空，阈值线遇缺口断开）
  */
 export default function WaveFilter0822Subchart({
   candles = [],
   timeframe = '15m',
   symbol = 'BTC',
-  chartSource = '',
+  activePayload = null,
   theme = 'dark',
   mobileMode = false,
   visibleTimeRange = null,
-  asOfReplayTs = null,
+  mainChartApiRef = null,
+  crosshairBarTime = null,
+  replayCutoffTs = null,
 }) {
   const intervalMin = TF_TO_INTERVAL_MIN[timeframe] || 15;
+  const tfSec = intervalMin * 60;
   const chartBase = extractBaseSymbol(symbol) || 'BTC';
-  const inferredChartExchange = inferExchangeFromChartSource(chartSource);
 
-  const [exchange, setExchange] = useState(() => inferredChartExchange || 'BINANCE');
-  const [tvSymbol, setTvSymbol] = useState(() => defaultTvSymbolForChart(chartBase, inferredChartExchange || 'BINANCE'));
-  const [viewMode, setViewMode] = useState('static_history'); // static_history | causal_only
+  // 逐周期核验当前主图真实来源（交易所 + 完整合约 + 市场类型 + 周期）
+  const chartProvenance = useMemo(
+    () => resolveActiveChartProvenance(activePayload, timeframe, chartBase),
+    [activePayload, timeframe, chartBase]
+  );
+
+  const [exchange, setExchange] = useState(() => (chartProvenance.verified ? chartProvenance.exchange : 'BINANCE'));
+  const [tvSymbol, setTvSymbol] = useState(() => defaultTvSymbolForChart(chartBase, chartProvenance.verified ? chartProvenance.marketType : 'perp'));
+  const userCustomizedContextRef = useRef(false);
+  const [viewMode, setViewMode] = useState('static_history'); // static_history | causal_only（复盘期间强制因果锁定）
   const [records, setRecords] = useState([]);
-  const [activeToolTab, setActiveToolTab] = useState('import'); // none | import | append | webhook
+  const [activeToolTab, setActiveToolTab] = useState('import');
   const [toolsExpanded, setToolsExpanded] = useState(false);
+
+  // 独立实时可见时钟（Unix 秒，与复盘截止时间彻底分离）
+  const [liveNowTs, setLiveNowTs] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const tick = setInterval(() => {
+      setLiveNowTs(Math.floor(Date.now() / 1000));
+    }, 5000);
+    return () => clearInterval(tick);
+  }, []);
+
+  // 当主图来源首次核验通过且用户未手动改选时，自动对齐当前主图交易所与市场类型
+  useEffect(() => {
+    if (!chartProvenance.verified || userCustomizedContextRef.current) return;
+    setExchange(chartProvenance.exchange);
+    setTvSymbol(defaultTvSymbolForChart(chartBase, chartProvenance.marketType));
+  }, [chartProvenance.verified, chartProvenance.exchange, chartProvenance.marketType, chartBase]);
+
+  // 切换主图币种时，自动刷新合约名（保持标的同步）
+  useEffect(() => {
+    setTvSymbol((prev) => {
+      if (extractBaseSymbol(prev) === chartBase) return prev;
+      return defaultTvSymbolForChart(chartBase, chartProvenance.verified ? chartProvenance.marketType : 'perp');
+    });
+  }, [chartBase, chartProvenance.verified, chartProvenance.marketType]);
 
   // 本地导入状态
   const [importText, setImportText] = useState('');
   const [importNotice, setImportNotice] = useState(null);
   const [lastHeaderMap, setLastHeaderMap] = useState(null);
 
+  // 计算最新已收盘 K 线（独立于实时可见时钟 liveNowTs）
+  const { latestClosedBar, lastClosedBarCloseTs } = useMemo(() => {
+    if (!candles?.length) return { latestClosedBar: null, lastClosedBarCloseTs: null };
+    for (let i = candles.length - 1; i >= 0; i -= 1) {
+      const c = candles[i];
+      if (Number.isFinite(c?.time) && c.time + tfSec <= liveNowTs) {
+        return { latestClosedBar: c, lastClosedBarCloseTs: c.time + tfSec };
+      }
+    }
+    const fallback = candles[candles.length - 1];
+    return { latestClosedBar: fallback, lastClosedBarCloseTs: Number.isFinite(fallback?.time) ? fallback.time + tfSec : null };
+  }, [candles, tfSec, liveNowTs]);
+
   // 可测试本地增量追加表单状态
-  const latestClosedBar = useMemo(() => {
-    if (!candles?.length) return null;
-    return candles.length >= 2 ? candles[candles.length - 2] : candles[candles.length - 1];
-  }, [candles]);
   const [appendKind, setAppendKind] = useState('divergence');
   const [appendDirection, setAppendDirection] = useState('unknown');
   const [appendBarTime, setAppendBarTime] = useState('');
@@ -73,6 +119,13 @@ export default function WaveFilter0822Subchart({
   const [appendValue, setAppendValue] = useState('');
   const [appendJsonText, setAppendJsonText] = useState('');
   const [appendNotice, setAppendNotice] = useState(null);
+
+  useEffect(() => {
+    if (!latestClosedBar) return;
+    const aligned = Math.floor(Number(latestClosedBar.time) / tfSec) * tfSec;
+    setAppendBarTime(String(aligned));
+    setAppendFirstSeenAt(String(aligned + tfSec + 5));
+  }, [latestClosedBar?.time, tfSec, chartBase]);
 
   // 同源只读 GET /api/tv-events（默认关闭，仅用户手动启用后发起）
   const [apiEnabled, setApiEnabled] = useState(false);
@@ -84,34 +137,17 @@ export default function WaveFilter0822Subchart({
     httpStatus: null,
     added: 0,
     duplicates: 0,
+    revisions: 0,
     rejected: 0,
   });
   const [apiFetching, setApiFetching] = useState(false);
 
-  // 鼠标/触控十字线检查状态
-  const [hoverPoint, setHoverPoint] = useState(null);
+  // 本地指针悬浮（可与主图 crosshairBarTime 双向联动）
+  const [localHoverBarTime, setLocalHoverBarTime] = useState(null);
   const canvasRef = useRef(null);
   const wrapRef = useRef(null);
   const [canvasW, setCanvasW] = useState(720);
 
-  // 切换主图币种时，同步默认合约名（保持标的严格一致）
-  useEffect(() => {
-    setTvSymbol((prev) => {
-      if (extractBaseSymbol(prev) === chartBase) return prev;
-      return defaultTvSymbolForChart(chartBase, exchange);
-    });
-  }, [chartBase, exchange]);
-
-  // 当标的/周期或最新 K 线变化时，同步默认对齐的 barTime / firstSeenAt 方便测试追加
-  useEffect(() => {
-    if (!latestClosedBar) return;
-    const tfSec = intervalMin * 60;
-    const aligned = Math.floor(Number(latestClosedBar.time) / tfSec) * tfSec;
-    setAppendBarTime(String(aligned));
-    setAppendFirstSeenAt(String(aligned + tfSec + 5));
-  }, [latestClosedBar?.time, intervalMin, chartBase]);
-
-  // 响应式宽度监听
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
@@ -132,16 +168,17 @@ export default function WaveFilter0822Subchart({
     interval: intervalMin,
   }), [chartBase, exchange, tvSymbol, intervalMin]);
 
-  const effectiveAsOf = useMemo(() => {
-    if (Number.isFinite(asOfReplayTs)) return asOfReplayTs;
-    const last = candles?.[candles.length - 1];
-    if (!last) return Infinity;
-    return last.time + intervalMin * 60;
-  }, [asOfReplayTs, candles, intervalMin]);
+  const isReplayLocked = Number.isFinite(replayCutoffTs);
 
   const subchartModel = useMemo(
-    () => buildWave0822SubchartModel(records, context, { mode: viewMode, asOf: effectiveAsOf }),
-    [records, context, viewMode, effectiveAsOf]
+    () => buildWave0822SubchartModel(records, context, {
+      mode: viewMode,
+      replayCutoffTs: isReplayLocked ? replayCutoffTs : null,
+      liveNowTs,
+      lastClosedBarCloseTs,
+      chartProvenance,
+    }),
+    [records, context, viewMode, isReplayLocked, replayCutoffTs, liveNowTs, lastClosedBarCloseTs, chartProvenance]
   );
 
   const apiUrlPreview = useMemo(
@@ -150,21 +187,18 @@ export default function WaveFilter0822Subchart({
   );
 
   const hasBearerToken = Boolean(readExistingPageBearerToken());
-  const crossSourceWarning = Boolean(
-    inferredChartExchange && context.exchange && inferredChartExchange !== context.exchange
-  );
-  const symbolBaseMismatch = Boolean(context.symbol && extractBaseSymbol(context.symbol) !== chartBase);
 
   const pullTvEventsOnce = useCallback(async (abortSignal) => {
-    if (symbolBaseMismatch) {
+    if (subchartModel.overlayBlocked) {
       setApiStatus({
         connected: false,
         statusLabel: '未连接',
-        reason: `合约标的 ${context.symbol} 与当前主图 ${chartBase} 不一致，已阻止跨标的拉取`,
+        reason: subchartModel.blockReason || '当前来源或合约不一致，已停止叠加与拉取',
         lastSyncAt: Math.floor(Date.now() / 1000),
         httpStatus: null,
         added: 0,
         duplicates: 0,
+        revisions: 0,
         rejected: 0,
       });
       return;
@@ -172,6 +206,8 @@ export default function WaveFilter0822Subchart({
     const token = readExistingPageBearerToken();
     setApiFetching(true);
     try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      setLiveNowTs(nowSec);
       const res = await fetchTvEventsReadOnly({
         symbol: context.symbol,
         interval: context.interval,
@@ -184,38 +220,42 @@ export default function WaveFilter0822Subchart({
           connected: false,
           statusLabel: res.statusLabel || '未连接',
           reason: res.reason || '接口未连接',
-          lastSyncAt: Math.floor(Date.now() / 1000),
+          lastSyncAt: nowSec,
           httpStatus: res.httpStatus,
           added: 0,
           duplicates: 0,
+          revisions: 0,
           rejected: 0,
         });
         return;
       }
       let addedCount = 0;
       let dupCount = res.duplicates || 0;
+      let revCount = res.revisions || 0;
       setRecords((prev) => {
-        const merged = mergeWave0822Records(prev, res.records);
+        const merged = mergeWave0822Records(prev, res.records, { nowSec });
         addedCount = merged.added;
         dupCount += merged.duplicates;
+        revCount += merged.revisions;
         return merged.records;
       });
       setApiStatus({
         connected: true,
         statusLabel: res.statusLabel,
         reason: null,
-        lastSyncAt: Math.floor(Date.now() / 1000),
+        lastSyncAt: nowSec,
         httpStatus: res.httpStatus,
         added: addedCount,
         duplicates: dupCount,
+        revisions: revCount,
         rejected: res.rejected?.length || 0,
       });
     } finally {
       setApiFetching(false);
     }
-  }, [context.symbol, context.interval, context.exchange, symbolBaseMismatch, chartBase]);
+  }, [context.symbol, context.interval, context.exchange, subchartModel.overlayBlocked, subchartModel.blockReason]);
 
-  // 仅在用户手动开启 apiEnabled 时才发起同源只读 GET /api/tv-events（带防抖，避免输入合约名时抖动请求）
+  // 仅在用户手动开启 apiEnabled 时才发起同源只读 GET /api/tv-events
   useEffect(() => {
     if (!apiEnabled) {
       setApiStatus((prev) => (prev.statusLabel === '未启用' ? prev : {
@@ -226,6 +266,7 @@ export default function WaveFilter0822Subchart({
         httpStatus: null,
         added: 0,
         duplicates: 0,
+        revisions: 0,
         rejected: 0,
       }));
       return undefined;
@@ -245,26 +286,122 @@ export default function WaveFilter0822Subchart({
     };
   }, [apiEnabled, pullTvEventsOnce]);
 
-  // 可见时间窗过滤（对齐主图当前视口，若主图范围为空则取近 120 根 K 线范围）
-  const renderBars = useMemo(() => {
-    const srcCandles = Array.isArray(candles) ? candles : [];
+  // 严格按主图可见时间窗切片（读取 fromTime/toTime，无交集时留空，绝不回退到最后 120 根）
+  const { renderBars, visibleStartIdx, visibleFromTs, visibleToTs, hasVisibleData } = useMemo(() => {
     const pointByTime = new Map(subchartModel.points.map((p) => [p.barTime, p]));
-    if (srcCandles.length) {
-      let fromTs = visibleTimeRange?.from;
-      let toTs = visibleTimeRange?.to;
-      if (!Number.isFinite(fromTs) || !Number.isFinite(toTs)) {
-        const tail = srcCandles.slice(-120);
-        fromTs = tail[0].time;
-        toTs = tail[tail.length - 1].time;
-      }
-      const inRange = srcCandles.filter((c) => c.time >= fromTs && c.time <= toTs);
-      const list = inRange.length ? inRange : srcCandles.slice(-120);
-      return list.map((c) => pointByTime.get(c.time) || { barTime: c.time, empty: true });
-    }
-    return subchartModel.points.slice(-120);
+    const { visibleCandles, startIdx } = sliceCandlesForVisibleRange(candles, visibleTimeRange);
+    const bars = visibleCandles.map((c, localIdx) => {
+      const pt = pointByTime.get(c.time);
+      return pt
+        ? { ...pt, globalIdx: startIdx + localIdx }
+        : { barTime: c.time, globalIdx: startIdx + localIdx, empty: true };
+    });
+    const fromTs = visibleTimeRange?.fromTime ?? visibleTimeRange?.from ?? visibleCandles[0]?.time ?? null;
+    const toTs = visibleTimeRange?.toTime ?? visibleTimeRange?.to ?? visibleCandles[visibleCandles.length - 1]?.time ?? null;
+    return {
+      renderBars: bars,
+      visibleStartIdx: startIdx,
+      visibleFromTs: fromTs,
+      visibleToTs: toTs,
+      hasVisibleData: bars.some((b) => !b.empty),
+    };
   }, [candles, visibleTimeRange, subchartModel.points]);
 
-  // 绘制 Canvas（对齐 TradingView 视觉：上下灰实线阈值 + 浅灰阶梯线 + 从阈值向外生长的红/绿极值色柱 + 波动预警灰影 + 深灰尖角气泡背离标）
+  // 共享主图横坐标映射器（优先用 Lightweight Charts timeScale.timeToCoordinate(barTime)，杜绝预热段裁剪下标偏移）
+  const computePlotGeometry = useCallback((w) => {
+    const rightAxisFromMain = Number.isFinite(visibleTimeRange?.rightAxisWidth) && visibleTimeRange.rightAxisWidth > 0
+      ? visibleTimeRange.rightAxisWidth
+      : (mobileMode ? 44 : 52);
+    const padLeft = 0;
+    const padRight = Math.max(mobileMode ? 40 : 48, rightAxisFromMain);
+    const plotW = Math.max(80, w - padLeft - padRight);
+    const mainHostW = Number.isFinite(visibleTimeRange?.hostWidth) && visibleTimeRange.hostWidth > 0
+      ? visibleTimeRange.hostWidth
+      : w;
+    const mainPlotW = Math.max(80, mainHostW - rightAxisFromMain);
+    const scaleX = plotW / mainPlotW;
+
+    const ts = mainChartApiRef?.current?.timeScale?.() || null;
+    const fromLog = visibleTimeRange?.fromLogical;
+    const toLog = visibleTimeRange?.toLogical;
+    const hasLogical = Number.isFinite(fromLog) && Number.isFinite(toLog) && toLog > fromLog;
+    const displayTotal = Number.isFinite(visibleTimeRange?.displayTotal) && visibleTimeRange.displayTotal > 0
+      ? visibleTimeRange.displayTotal
+      : candles.length;
+    const trimOffset = Math.max(0, candles.length - displayTotal);
+    const fallbackCount = Math.max(1, renderBars.length);
+    const fallbackStep = plotW / fallbackCount;
+
+    const xOfBar = (bar, localIdx) => {
+      if (ts && Number.isFinite(bar?.barTime)) {
+        try {
+          const coord = ts.timeToCoordinate(bar.barTime);
+          if (Number.isFinite(coord)) return padLeft + coord * scaleX;
+        } catch {
+          // chart disposed
+        }
+      }
+      const dispIdx = Number.isFinite(bar?.globalIdx) ? bar.globalIdx - trimOffset : null;
+      if (ts && Number.isFinite(dispIdx) && dispIdx >= 0) {
+        try {
+          const coord = ts.logicalToCoordinate(dispIdx);
+          if (Number.isFinite(coord)) return padLeft + coord * scaleX;
+        } catch {
+          // chart disposed
+        }
+      }
+      if (hasLogical && Number.isFinite(dispIdx)) {
+        return padLeft + ((dispIdx - fromLog + 0.5) / (toLog - fromLog)) * plotW;
+      }
+      return padLeft + (localIdx + 0.5) * fallbackStep;
+    };
+
+    let barSpacing = fallbackStep;
+    if (ts) {
+      try {
+        const sp = ts.options()?.barSpacing;
+        if (Number.isFinite(sp) && sp > 0) barSpacing = sp * scaleX;
+      } catch {
+        // ignore
+      }
+    } else if (hasLogical) {
+      barSpacing = plotW / (toLog - fromLog);
+    }
+
+    const barIdxFromX = (rx) => {
+      if (!renderBars.length) return -1;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < renderBars.length; i += 1) {
+        const x = xOfBar(renderBars[i], i);
+        const d = Math.abs(x - rx);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      return bestDist <= Math.max(14, barSpacing * 1.1) ? bestIdx : -1;
+    };
+
+    return { padLeft, padRight, plotW, barSpacing, xOfBar, barIdxFromX };
+  }, [visibleTimeRange, mobileMode, mainChartApiRef, renderBars, candles.length]);
+
+  // 合并主图十字线与本地悬浮时间（复盘/阻断态严格过滤，绝不露出被屏蔽记录）
+  const activeHoverBarTime = localHoverBarTime ?? crosshairBarTime;
+  const activeHoverIdx = useMemo(() => {
+    if (!Number.isFinite(activeHoverBarTime) || !renderBars.length) return -1;
+    return renderBars.findIndex((b) => b.barTime === activeHoverBarTime);
+  }, [activeHoverBarTime, renderBars]);
+
+  const inspectData = useMemo(() => {
+    if (subchartModel.overlayBlocked) return null;
+    if (activeHoverIdx >= 0 && renderBars[activeHoverIdx] && !renderBars[activeHoverIdx].empty) {
+      return renderBars[activeHoverIdx];
+    }
+    return null;
+  }, [subchartModel.overlayBlocked, activeHoverIdx, renderBars]);
+
+  // 绘制 Canvas（TradingView 风格 + 共享主图横坐标 + 阈值线缺口断开）
   const canvasH = mobileMode ? 136 : 152;
 
   useEffect(() => {
@@ -299,29 +436,43 @@ export default function WaveFilter0822Subchart({
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    const padLeft = 8;
-    const padRight = mobileMode ? 40 : 48;
+    const { padLeft, plotW, barSpacing, xOfBar } = computePlotGeometry(w);
     const padTop = 24;
     const padBot = 24;
-    const plotW = Math.max(80, w - padLeft - padRight);
     const plotH = Math.max(44, h - padTop - padBot);
 
-    const activeData = renderBars.filter((p) => !p.empty);
-    if (!activeData.length) {
+    const drawCenteredMessage = (msg, isWarn = false) => {
       ctx.strokeStyle = gridCol;
       ctx.strokeRect(padLeft + 0.5, padTop + 0.5, plotW - 1, plotH - 1);
-      ctx.fillStyle = axisText;
+      ctx.fillStyle = isWarn ? (isLight ? '#b45309' : '#fbbf24') : axisText;
       ctx.font = '500 11px "Noto Sans SC", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const emptyMsg = viewMode === 'causal_only' && subchartModel.excludedUnknownFirstSeen.length > 0
-        ? `因果视图已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条未知首次可见时间记录（仅历史静态图可看）`
-        : `暂无匹配 ${context.exchange} · ${context.symbol} · ${context.interval}m 的 0822 本机只读数据`;
-      ctx.fillText(emptyMsg, padLeft + plotW / 2, padTop + plotH / 2);
+      ctx.fillText(msg, padLeft + plotW / 2, padTop + plotH / 2, Math.max(120, plotW - 16));
+    };
+
+    if (subchartModel.overlayBlocked) {
+      drawCenteredMessage(`已停止叠加：${subchartModel.blockReason}`, true);
       return;
     }
 
-    // 计算纵轴范围及上下参考阈值（兼容对称 [-50,+50] 与正值区间 [0,50/100]）
+    const activeData = renderBars.filter((p) => !p.empty);
+    if (!activeData.length) {
+      let emptyMsg;
+      if (isReplayLocked && subchartModel.stats.visibleCount === 0 && (subchartModel.excludedUnknownFirstSeen.length > 0 || subchartModel.excludedAfterAsOf.length > 0)) {
+        emptyMsg = `复盘截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)} 前无因果可见记录（已屏蔽未知首次可见/未来记录）`;
+      } else if (subchartModel.mode === 'causal_only' && subchartModel.excludedUnknownFirstSeen.length > 0 && subchartModel.stats.visibleCount === 0) {
+        emptyMsg = `因果视图已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条未知首次可见时间记录（仅历史静态图可看）`;
+      } else if (subchartModel.stats.visibleCount > 0 && Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs)) {
+        emptyMsg = `当前主图视野（${formatUtc8DateTime(visibleFromTs).slice(5, 16)} – ${formatUtc8DateTime(visibleToTs).slice(5, 16)}）内无 0822 数据`;
+      } else {
+        emptyMsg = `暂无匹配 ${context.exchange} · ${context.symbol} · ${context.interval}m 的 0822 本机只读数据`;
+      }
+      drawCenteredMessage(emptyMsg, false);
+      return;
+    }
+
+    // 纵轴范围（仅覆盖当前视野内有数据的柱）
     let minV = Infinity;
     let maxV = -Infinity;
     let fallbackOB = null;
@@ -347,53 +498,57 @@ export default function WaveFilter0822Subchart({
 
     const yOf = (v) => padTop + ((maxV - v) / (maxV - minV)) * plotH;
     const n = renderBars.length;
-    const stepX = plotW / Math.max(1, n);
-    const xOf = (idx) => padLeft + (idx + 0.5) * stepX;
+    const halfStep = Math.max(1, barSpacing / 2);
 
-    // 1) 波动预警灰色阴影（严格来自独立原始 volatilityEvents，绝不猜）
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padLeft, 0, plotW, h);
+    ctx.clip();
+
+    // 1) 波动预警灰色阴影（独立原始 volatilityEvents）
     for (let i = 0; i < n; i += 1) {
       const p = renderBars[i];
       if (!p.volatilityEvents?.length) continue;
-      const x0 = padLeft + i * stepX;
+      const cx = xOfBar(p, i);
       ctx.fillStyle = volShadeCol;
-      ctx.fillRect(x0, padTop - 4, Math.max(2, stepX), plotH + 8);
-      if (stepX >= 7) {
+      ctx.fillRect(cx - halfStep, padTop - 4, Math.max(2, barSpacing), plotH + 8);
+      if (barSpacing >= 7) {
         ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
         ctx.font = '600 8px "Noto Sans SC", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText('波', xOf(i), 3);
+        ctx.fillText('波', cx, 3);
       }
     }
 
-    // 2) 上下阈值线（TV 风格：超买/超卖为干净灰实线，二级超买/超卖为极淡虚线，无多余中轴干扰）
+    // 2) 上下阈值线（P2 #7：严格按连续有效分段绘制，遇空值/缺根断开，绝不补齐首尾无数据区间）
     const drawThresholdSeries = (key, color, dash, lineWidth = 1) => {
-      let started = false;
-      let prevY = null;
-      let firstX = null;
+      const segments = buildContiguousThresholdSegments(renderBars, key);
+      if (!segments.length) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;
       ctx.setLineDash(dash);
-      ctx.beginPath();
-      for (let i = 0; i < n; i += 1) {
-        const v = renderBars[i][key];
-        if (!Number.isFinite(v)) continue;
-        const x = xOf(i);
-        const y = Math.round(yOf(v)) + 0.5;
-        if (!started) {
-          firstX = padLeft;
-          ctx.moveTo(firstX, y);
-          ctx.lineTo(x, y);
-          started = true;
-        } else {
-          ctx.lineTo(x, prevY);
-          ctx.lineTo(x, y);
+      for (const seg of segments) {
+        ctx.beginPath();
+        let prevY = null;
+        for (let k = 0; k < seg.points.length; k += 1) {
+          const pt = seg.points[k];
+          const bar = renderBars[pt.idx];
+          const cx = xOfBar(bar, pt.idx);
+          const xL = cx - halfStep;
+          const xR = cx + halfStep;
+          const y = Math.round(yOf(pt.value)) + 0.5;
+          if (k === 0) {
+            ctx.moveTo(xL, y);
+            ctx.lineTo(xR, y);
+          } else {
+            ctx.lineTo(xL, prevY);
+            ctx.lineTo(xL, y);
+            ctx.lineTo(xR, y);
+          }
+          prevY = y;
         }
-        prevY = y;
-      }
-      if (started && prevY != null) {
-        ctx.lineTo(padLeft + plotW, prevY);
         ctx.stroke();
       }
       ctx.restore();
@@ -404,8 +559,8 @@ export default function WaveFilter0822Subchart({
     drawThresholdSeries('overbought', threshCol, [], 1.1);
     drawThresholdSeries('oversold', threshCol, [], 1.1);
 
-    // 3) 两个同名 Plot 极值色柱（TV 风格：红柱从超买线上沿向上生长、绿柱从超卖线下沿向下生长，相邻柱留微缝）
-    const barW1 = Math.max(1.8, Math.min(12, stepX - (stepX >= 4 ? 1.2 : 0.4)));
+    // 3) 双同名 Plot 极值色柱（从上下阈值线向外生长）
+    const barW1 = Math.max(1.8, Math.min(14, barSpacing - (barSpacing >= 4 ? 1.2 : 0.4)));
     const barW2 = Math.max(1.5, barW1 * 0.68);
 
     const drawExtremeCapBar = (cx, val, obRef, osRef, isSecondary) => {
@@ -434,16 +589,14 @@ export default function WaveFilter0822Subchart({
 
     for (let i = 0; i < n; i += 1) {
       const p = renderBars[i];
-      const cx = xOf(i);
+      if (p.empty) continue;
+      const cx = xOfBar(p, i);
       const obRef = Number.isFinite(p.overbought) ? p.overbought : fallbackOB;
       const osRef = Number.isFinite(p.oversold) ? p.oversold : fallbackOS;
       const hasP1 = Number.isFinite(p.plot1);
       const hasP2 = Number.isFinite(p.plot2);
-      if (hasP1) {
-        drawExtremeCapBar(cx, p.plot1, obRef, osRef, false);
-      }
+      if (hasP1) drawExtremeCapBar(cx, p.plot1, obRef, osRef, false);
       if (hasP2) {
-        // 若 plot1 与 plot2 同侧共现，则 plot2 以略窄深色叠加以便双列均可见；否则独立满宽渲染
         const sameSide = hasP1 && ((p.plot1 >= midFallback) === (p.plot2 >= midFallback));
         drawExtremeCapBar(cx, p.plot2, obRef, osRef, sameSide);
       }
@@ -456,7 +609,7 @@ export default function WaveFilter0822Subchart({
       }
     }
 
-    // 4) 背离线阶梯线（TV 风格：浅灰细阶梯线）
+    // 4) 背离线阶梯线（遇空值/缺根严格断开）
     ctx.save();
     ctx.strokeStyle = stepCol;
     ctx.lineWidth = 1.25;
@@ -464,14 +617,16 @@ export default function WaveFilter0822Subchart({
     let stepStarted = false;
     let prevStepY = null;
     for (let i = 0; i < n; i += 1) {
-      const v = renderBars[i].divergenceLine;
+      const p = renderBars[i];
+      const v = p.empty ? null : p.divergenceLine;
       if (!Number.isFinite(v)) {
         stepStarted = false;
         prevStepY = null;
         continue;
       }
-      const xLeft = padLeft + i * stepX;
-      const xRight = padLeft + (i + 1) * stepX;
+      const cx = xOfBar(p, i);
+      const xLeft = cx - halfStep;
+      const xRight = cx + halfStep;
       const y = Math.round(yOf(v)) + 0.5;
       if (!stepStarted) {
         ctx.moveTo(xLeft, y);
@@ -487,7 +642,7 @@ export default function WaveFilter0822Subchart({
     ctx.stroke();
     ctx.restore();
 
-    // 5) TV 风格深灰圆角尖角气泡：顶底背离原始事件（方向未知一律显示「中性」，绝不从超买/超卖猜测）
+    // 5) TV 风格深灰圆角尖角气泡（独立原始顶底背离事件，方向未知一律中性）
     const drawTvCallout = (cx, tipY, label, pointDir, isNeutral) => {
       ctx.save();
       ctx.font = '600 10px "Noto Sans SC", system-ui, sans-serif';
@@ -547,7 +702,8 @@ export default function WaveFilter0822Subchart({
     for (let i = 0; i < n; i += 1) {
       const p = renderBars[i];
       if (!p.divergenceEvents?.length) continue;
-      const cx = xOf(i);
+      const cx = xOfBar(p, i);
+      if (cx < padLeft - barSpacing || cx > padLeft + plotW + barSpacing) continue;
       p.divergenceEvents.forEach((ev, eIdx) => {
         const rawTxt = String(ev.rawLabel || '').trim();
         const useRaw = rawTxt && !GENERIC_RAW_TOKENS.has(rawTxt.toLowerCase()) && rawTxt.length <= 6;
@@ -573,15 +729,31 @@ export default function WaveFilter0822Subchart({
             : (Number.isFinite(p.divergenceLine) ? p.divergenceLine : midFallback);
 
         const tipY = yOf(anchorVal) + (isBot ? eIdx * 22 : -eIdx * 22);
-        const pointDir = isBot ? 'up' : 'down';
-        drawTvCallout(cx, tipY, label, pointDir, isNeutral);
+        drawTvCallout(cx, tipY, label, isBot ? 'up' : 'down', isNeutral);
       });
     }
 
-    // 6) 右侧最新数值读数（TV 风格：在最新柱右侧显示亮绿数值）
+    // 6) 悬浮/主图同步十字线
+    if (activeHoverIdx >= 0 && activeHoverIdx < n) {
+      const hb = renderBars[activeHoverIdx];
+      const hx = Math.round(xOfBar(hb, activeHoverIdx)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.48)' : 'rgba(148, 163, 184, 0.48)';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, 4);
+      ctx.lineTo(hx, h - 4);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore(); // 结束 plotW 裁剪
+
+    // 7) 右侧当前视野末柱数值
     let latestPoint = null;
     for (let i = n - 1; i >= 0; i -= 1) {
       const p = renderBars[i];
+      if (p.empty) continue;
       const v = Number.isFinite(p.divergenceLine) ? p.divergenceLine : (Number.isFinite(p.plot1) ? p.plot1 : p.plot2);
       if (Number.isFinite(v)) {
         latestPoint = { val: v, y: yOf(v) };
@@ -599,35 +771,20 @@ export default function WaveFilter0822Subchart({
       ctx.fillText(valTxt, padLeft + plotW + 6, ly);
       ctx.restore();
     }
+  }, [renderBars, canvasW, canvasH, theme, mobileMode, subchartModel, context, isReplayLocked, replayCutoffTs, visibleFromTs, visibleToTs, activeHoverIdx, computePlotGeometry]);
 
-    // 7) 悬浮竖线
-    if (hoverPoint && Number.isInteger(hoverPoint.idx) && hoverPoint.idx >= 0 && hoverPoint.idx < n) {
-      const hx = Math.round(xOf(hoverPoint.idx)) + 0.5;
-      ctx.save();
-      ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.45)' : 'rgba(148, 163, 184, 0.45)';
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(hx, 4);
-      ctx.lineTo(hx, h - 4);
-      ctx.stroke();
-      ctx.restore();
-    }
-  }, [renderBars, canvasW, canvasH, theme, mobileMode, viewMode, subchartModel.excludedUnknownFirstSeen.length, context, hoverPoint]);
-
-  const handlePointerMove = (e) => {
+  const handlePointerAtClientX = (clientX) => {
     const canvas = canvasRef.current;
     if (!canvas || !renderBars.length) return;
     const rect = canvas.getBoundingClientRect();
-    const padLeft = 8;
-    const padRight = mobileMode ? 40 : 48;
-    const plotW = Math.max(80, rect.width - padLeft - padRight);
-    const rx = e.clientX - rect.left - padLeft;
-    if (rx < 0 || rx > plotW) {
-      setHoverPoint(null);
+    const rx = clientX - rect.left;
+    const { padLeft, plotW, barIdxFromX } = computePlotGeometry(rect.width);
+    if (rx < padLeft || rx > padLeft + plotW) {
+      setLocalHoverBarTime(null);
       return;
     }
-    const idx = Math.min(renderBars.length - 1, Math.max(0, Math.floor((rx / plotW) * renderBars.length)));
-    setHoverPoint({ idx, data: renderBars[idx] });
+    const idx = barIdxFromX(rx);
+    setLocalHoverBarTime(idx >= 0 ? renderBars[idx].barTime : null);
   };
 
   // 执行本地 CSV / JSON 历史导入
@@ -637,6 +794,9 @@ export default function WaveFilter0822Subchart({
       setImportNotice({ ok: false, text: '请先选择本地文件或粘贴 CSV / JSON 数据。' });
       return;
     }
+    const nowSec = Math.floor(Date.now() / 1000);
+    setLiveNowTs(nowSec);
+
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       const res = parseWave0822JsonEvents(trimmed, {
         exchange: context.exchange,
@@ -644,6 +804,7 @@ export default function WaveFilter0822Subchart({
         interval: context.interval,
         origin: 'local_csv',
         sourceLabel,
+        receivedAt: nowSec,
       });
       if (!res.ok) {
         setImportNotice({ ok: false, text: res.error });
@@ -651,10 +812,16 @@ export default function WaveFilter0822Subchart({
       }
       setLastHeaderMap(null);
       setRecords((prev) => {
-        const merged = mergeWave0822Records(prev, res.records);
+        const merged = mergeWave0822Records(prev, res.records, { nowSec });
+        const revTxt = (merged.revisions + res.revisions) > 0
+          ? `，修正冲突 ${merged.revisions + res.revisions} 条（已保留旧值与修正可见时间）`
+          : '';
+        const rejTxt = res.rejected.length
+          ? `，拒收 ${res.rejected.length} 条（${res.rejected.slice(0, 3).map((x) => `#${x.rowNo}:${x.missingFields?.join('/') || x.reason}`).join('；')}）`
+          : '';
         setImportNotice({
-          ok: true,
-          text: `JSON 导入完成：新增 ${merged.added} 条，去重 ${merged.duplicates + res.duplicates} 条，拒收 ${res.rejected.length} 条。`,
+          ok: res.records.length > 0 || res.rejected.length === 0,
+          text: `JSON 导入完成：新增 ${merged.added} 条，重复 ${merged.duplicates + res.duplicates} 条${revTxt}${rejTxt}。`,
         });
         return merged.records;
       });
@@ -666,6 +833,7 @@ export default function WaveFilter0822Subchart({
       symbol: context.symbol,
       interval: context.interval,
       sourceLabel,
+      receivedAt: nowSec,
     });
     if (!res.ok) {
       setImportNotice({ ok: false, text: res.error });
@@ -673,13 +841,20 @@ export default function WaveFilter0822Subchart({
     }
     setLastHeaderMap(res.headerMap);
     setRecords((prev) => {
-      const merged = mergeWave0822Records(prev, res.records);
+      const merged = mergeWave0822Records(prev, res.records, { nowSec });
+      const totalRevs = merged.revisions + res.revisions;
       const staticNote = res.unknownFirstSeenCount > 0
         ? `（其中 ${res.unknownFirstSeenCount} 条首次可见时间未知，仅限历史静态展示、不进因果回放）`
         : '';
+      const revNote = totalRevs > 0
+        ? `；修正冲突 ${totalRevs} 条（已保留旧值与修正可见时间，修正前复盘不变）`
+        : '';
+      const rejNote = res.rejected.length > 0
+        ? `；拒收 ${res.rejected.length} 行（${res.rejected.slice(0, 3).map((x) => x.detail || `第 ${x.rowNo} 行:${x.reason}`).join('；')}）`
+        : '';
       setImportNotice({
-        ok: true,
-        text: `CSV 导入完成：新增 ${merged.added} 条，去重 ${merged.duplicates + res.duplicates} 条，拒收 ${res.rejected.length} 条${staticNote}。`,
+        ok: res.records.length > 0 || res.rejected.length === 0,
+        text: `CSV 导入完成：新增 ${merged.added} 条，重复 ${merged.duplicates + res.duplicates} 条${revNote}${rejNote}${staticNote}。`,
       });
       return merged.records;
     });
@@ -699,11 +874,7 @@ export default function WaveFilter0822Subchart({
   };
 
   const handleLoadSyntheticSample = () => {
-    const csv = buildSynthetic0822CsvForCandles(candles, {
-      exchange: context.exchange,
-      symbol: context.symbol,
-      interval: context.interval,
-    });
+    const csv = buildSynthetic0822CsvForCandles(candles, { interval: context.interval });
     if (!csv) {
       setImportNotice({ ok: false, text: '当前 K 线尚未加载完成，无法对齐合成测试样例。' });
       return;
@@ -711,9 +882,9 @@ export default function WaveFilter0822Subchart({
     runLocalImport(csv, '合成测试样例（非真实/非私有数据）');
   };
 
-  // 执行可测试本地增量追加（单条表单）
   const handleAppendSingle = () => {
     const nowSec = Math.floor(Date.now() / 1000);
+    setLiveNowTs(nowSec);
     const norm = normalizeWave0822Record({
       exchange: context.exchange,
       symbol: context.symbol,
@@ -733,43 +904,64 @@ export default function WaveFilter0822Subchart({
       return;
     }
     setRecords((prev) => {
-      const merged = mergeWave0822Records(prev, [norm.record]);
-      setAppendNotice({
-        ok: true,
-        text: merged.added
-          ? `已追加 1 条 ${KIND_LABELS[norm.record.kind]}（方向：${directionDisplayText(norm.record.direction)}，延迟 ${formatDelaySec(norm.record.delaySec)}）。`
-          : '去重生效：完全相同的（交易所+合约+周期+类型+标注时间+首次可见时间）已存在，未重复写入。',
-      });
+      const merged = mergeWave0822Records(prev, [norm.record], { nowSec });
+      if (merged.revisions > 0) {
+        const rev = merged.revisionEvents[0];
+        setAppendNotice({
+          ok: true,
+          text: `检测到同槽位内容修正（${rev.previousValue ?? 'null'} → ${rev.newValue ?? 'null'}）：已保留旧值并记录修正可见时间，修正前复盘不变。`,
+        });
+      } else if (merged.added > 0) {
+        setAppendNotice({
+          ok: true,
+          text: `已追加 1 条 ${KIND_LABELS[norm.record.kind]}（方向：${directionDisplayText(norm.record.direction)}，延迟 ${formatDelaySec(norm.record.delaySec)}）。`,
+        });
+      } else {
+        setAppendNotice({
+          ok: true,
+          text: '完全重复去重生效：同槽位、同首次可见时间且内容一致，未重复写入。',
+        });
+      }
       return merged.records;
     });
   };
 
-  // 执行可测试本地增量追加（批量 JSON，与 GET /api/tv-events 同格式）
   const handleAppendJson = () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    setLiveNowTs(nowSec);
     const parsed = parseWave0822JsonEvents(appendJsonText, {
       origin: 'local_append',
       sourceLabel: '本地 JSON 增量追加',
+      receivedAt: nowSec,
     });
     if (!parsed.ok) {
       setAppendNotice({ ok: false, text: parsed.error });
       return;
     }
     setRecords((prev) => {
-      const merged = mergeWave0822Records(prev, parsed.records);
+      const merged = mergeWave0822Records(prev, parsed.records, { nowSec });
+      const revTxt = (merged.revisions + parsed.revisions) > 0
+        ? `，修正 ${merged.revisions + parsed.revisions} 条（保留旧值）`
+        : '';
       setAppendNotice({
         ok: true,
-        text: `JSON 增量合并完成：新增 ${merged.added} 条，去重 ${merged.duplicates + parsed.duplicates} 条，拒收 ${parsed.rejected.length} 条。`,
+        text: `JSON 增量合并完成：新增 ${merged.added} 条，重复 ${merged.duplicates + parsed.duplicates} 条${revTxt}，拒收 ${parsed.rejected.length} 条。`,
       });
       return merged.records;
     });
   };
 
-  const recentEvents = useMemo(
-    () => [...subchartModel.visibleRecords].reverse().slice(0, 10),
-    [subchartModel.visibleRecords]
-  );
+  const alignToChartProvenance = () => {
+    if (!chartProvenance.verified) return;
+    userCustomizedContextRef.current = false;
+    setExchange(chartProvenance.exchange);
+    setTvSymbol(defaultTvSymbolForChart(chartBase, chartProvenance.marketType));
+  };
 
-  const inspectData = hoverPoint?.data && !hoverPoint.data.empty ? hoverPoint.data : null;
+  const recentEvents = useMemo(
+    () => (subchartModel.overlayBlocked ? [] : [...subchartModel.visibleRecords].reverse().slice(0, 10)),
+    [subchartModel.overlayBlocked, subchartModel.visibleRecords]
+  );
 
   return (
     <section
@@ -789,19 +981,20 @@ export default function WaveFilter0822Subchart({
           <div className="wf0822-seg" role="group" aria-label="视图口径切换">
             <button
               type="button"
-              className={viewMode === 'static_history' ? 'active' : ''}
-              onClick={() => setViewMode('static_history')}
-              title="展示所有匹配当前上下文的静态历史与增量记录（未知首次可见时间会显式标注）"
+              disabled={isReplayLocked}
+              className={!isReplayLocked && viewMode === 'static_history' ? 'active' : ''}
+              onClick={() => { if (!isReplayLocked) setViewMode('static_history'); }}
+              title={isReplayLocked ? '主图复盘期间已强制锁定因果过滤，回到实时后恢复' : '展示所有匹配当前上下文的静态历史与增量记录（未知首次可见时间会显式标注）'}
             >
               历史静态图
             </button>
             <button
               type="button"
-              className={viewMode === 'causal_only' ? 'active' : ''}
+              className={isReplayLocked || viewMode === 'causal_only' ? 'active' : ''}
               onClick={() => setViewMode('causal_only')}
-              title="严格因果视图：禁止未知首次可见时间记录进入，仅展示 earliestUsableAt <= asOf"
+              title="严格因果视图：禁止未知首次可见时间进入，独立校验 K 线收盘与可见时钟"
             >
-              仅因果可见
+              {isReplayLocked ? '复盘因果锁定' : '仅因果可见'}
             </button>
           </div>
           <button
@@ -814,11 +1007,21 @@ export default function WaveFilter0822Subchart({
         </div>
       </div>
 
-      {/* 标的 / 来源 / 周期一致性上下文条 */}
+      {/* 主图核验来源 + 0822 目标上下文条 */}
       <div className="wf0822-ctx-bar">
+        <span className="wf0822-ctx-chip" title="当前周期实际核验的主图交易所、市场类型与完整合约">
+          主图核验：<b>{chartProvenance.label}</b>
+        </span>
         <label className="wf0822-ctx-field">
-          <span>来源</span>
-          <select value={exchange} onChange={(e) => setExchange(e.target.value)} aria-label="0822 交易所来源">
+          <span>0822 来源</span>
+          <select
+            value={exchange}
+            onChange={(e) => {
+              userCustomizedContextRef.current = true;
+              setExchange(e.target.value);
+            }}
+            aria-label="0822 交易所来源"
+          >
             {EXCHANGE_OPTIONS.map((ex) => (
               <option key={ex} value={ex}>{ex}</option>
             ))}
@@ -829,49 +1032,68 @@ export default function WaveFilter0822Subchart({
           <input
             type="text"
             value={tvSymbol}
-            onChange={(e) => setTvSymbol(e.target.value.toUpperCase())}
+            onChange={(e) => {
+              userCustomizedContextRef.current = true;
+              setTvSymbol(e.target.value.toUpperCase());
+            }}
             placeholder={`${chartBase}USDT.P`}
             aria-label="0822 合约代码"
           />
         </label>
-        <span className="wf0822-ctx-chip" title="锁定跟随当前主图周期，接口传分钟数字">
+        <span className="wf0822-ctx-chip">
           周期 <b>{timeframe}</b> (interval={intervalMin})
         </span>
         <span className="wf0822-ctx-chip">
           匹配 <b>{subchartModel.stats.visibleCount}</b> 条 / {subchartModel.stats.barCount} 柱
         </span>
-        {subchartModel.stats.mismatchedCount > 0 && (
-          <span className="wf0822-warn-chip" title="标的、来源或周期不一致的数据已严格隔离，不会混画">
+        {Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs) && (
+          <span className="wf0822-ctx-chip" data-testid="wf0822-visible-range">
+            视野 <b>{formatUtc8DateTime(visibleFromTs).slice(5, 16)}</b> – <b>{formatUtc8DateTime(visibleToTs).slice(5, 16)}</b>
+          </span>
+        )}
+        {subchartModel.stats.mismatchedCount > 0 && !subchartModel.overlayBlocked && (
+          <span className="wf0822-warn-chip" title="标的、来源、市场类型或周期不一致的数据已严格隔离，不会混画">
             已隔离不一致 {subchartModel.stats.mismatchedCount} 条
           </span>
         )}
-        {symbolBaseMismatch && (
-          <span className="wf0822-warn-chip">
-            合约标的与当前主图 {chartBase} 不一致（将拒绝混画）
-          </span>
-        )}
-        {crossSourceWarning && (
-          <span className="wf0822-warn-chip">
-            主图来源为 {inferredChartExchange}，0822 设为 {context.exchange}（跨所提示）{' '}
-            <button
-              type="button"
-              style={{ marginLeft: 4, padding: '0 5px', fontSize: 10, borderRadius: 4, border: '1px solid currentColor', background: 'transparent', color: 'inherit', cursor: 'pointer' }}
-              onClick={() => setExchange(inferredChartExchange)}
-            >
-              对齐主图
-            </button>
+        {subchartModel.stats.revisionCount > 0 && (
+          <span className="wf0822-ctx-chip" title="同槽位发生内容修正，已保留旧值与修正可见时间">
+            含修正 <b>{subchartModel.stats.revisionCount}</b> 条
           </span>
         )}
       </div>
 
-      {/* 未知首次可见时间显式标注条 */}
-      {subchartModel.stats.unknownStaticCount > 0 && viewMode === 'static_history' && (
-        <div className="wf0822-static-warn">
-          含 <b>{subchartModel.stats.unknownStaticCount}</b> 条<b>未知首次可见时间</b>记录：仅展示在历史静态图，严禁进入因果回放（切至「仅因果可见」将自动剔除）。
+      {/* 来源/合约/市场类型不一致或无法确认 -> 明确停止叠加警示条 */}
+      {subchartModel.overlayBlocked && (
+        <div className="wf0822-static-warn" role="alert">
+          <b>已停止叠加：</b>{subchartModel.blockReason}
+          {chartProvenance.verified && (
+            <button
+              type="button"
+              style={{ marginLeft: 8, padding: '1px 7px', fontSize: 10.5, borderRadius: 4, border: '1px solid currentColor', background: 'transparent', color: 'inherit', cursor: 'pointer' }}
+              onClick={alignToChartProvenance}
+            >
+              对齐主图（{chartProvenance.exchange} {chartProvenance.marketType === 'perp' ? '永续' : '现货'}）
+            </button>
+          )}
         </div>
       )}
 
-      {/* 实时悬浮读数条 */}
+      {/* 复盘强制因果锁定提示条 */}
+      {isReplayLocked && !subchartModel.overlayBlocked && (
+        <div className="wf0822-static-warn">
+          <b>复盘因果锁定</b>（截止 {formatUtc8DateTime(replayCutoffTs).slice(5, 16)}）：已自动剔除未知首次可见、未收盘及复盘时点之后到达的记录（含未来修正）；切周期保持复盘时点，回到实时自动恢复。
+        </div>
+      )}
+
+      {/* 实时静态模式下的未知首次可见时间显式标注条 */}
+      {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.stats.unknownStaticCount > 0 && viewMode === 'static_history' && (
+        <div className="wf0822-static-warn">
+          含 <b>{subchartModel.stats.unknownStaticCount}</b> 条<b>未知首次可见时间</b>记录：仅展示在历史静态图，严禁进入因果回放（切至「仅因果可见」或进入主图复盘将自动剔除）。
+        </div>
+      )}
+
+      {/* 实时/复盘悬浮读数条（与主图十字线共用时间点） */}
       <div className="wf0822-readout">
         {inspectData ? (
           <>
@@ -892,20 +1114,22 @@ export default function WaveFilter0822Subchart({
               首次可见:{' '}
               <b>{inspectData.latestFirstSeenAt ? formatUtc8DateTime(inspectData.latestFirstSeenAt).slice(5) : '未知（仅历史静态）'}</b>
             </span>
+            {inspectData.hasRevision && <span><b>[含修正]</b></span>}
           </>
         ) : (
           <span className="wf0822-readout-hint">
-            图例：灰阶梯=背离线 · 灰实线=超买/超卖边界 · 红/绿顶底色柱=双同名 Plot · 灰影=原始波动预警 · 深灰气泡=原始顶底背离（方向未知显示中性，绝不用超买超卖猜测）
+            图例：灰阶梯=背离线 · 灰实线=超买/超卖边界（遇缺口断开） · 红/绿顶底色柱=双同名 Plot · 灰影=原始波动预警 · 深灰气泡=原始顶底背离（方向未知显示中性，绝不用超买超卖猜测）
           </span>
         )}
       </div>
 
-      {/* 副图 Canvas */}
+      {/* 副图 Canvas（与主图共用横坐标，支持鼠标与触屏检查） */}
       <div className="wf0822-canvas-wrap" ref={wrapRef}>
         <canvas
           ref={canvasRef}
-          onPointerMove={handlePointerMove}
-          onPointerLeave={() => setHoverPoint(null)}
+          onPointerMove={(e) => handlePointerAtClientX(e.clientX)}
+          onPointerDown={(e) => handlePointerAtClientX(e.clientX)}
+          onPointerLeave={() => setLocalHoverBarTime(null)}
         />
       </div>
 
@@ -934,7 +1158,7 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'import' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                仅用于导入用户合法授权、自有或获许可的本机导出数据（仅存内存，不上传、不写生产、不公布原始数据，亦不声称复刻私有指标算法）。CSV 自动映射 <code>time</code>、<code>背离线</code>、<code>超买区域</code>、<code>超卖区域</code>、<code>二级超买</code>、<code>二级超卖</code>、两个同名 <code>Plot</code> 及独立原始 <code>波动预警</code>/<code>顶底背离</code> 列。
+                仅用于导入用户合法授权、自有或获许可的本机导出数据（仅存内存，不上传、不写生产、不公布原始数据，亦不声称复刻私有指标算法）。CSV 严格校验 <code>version</code>（非 <code>0822</code> 整行拒收），拒绝纯 OHLC 文件，并按列下标映射 <code>time</code>、<code>背离线</code>、<code>超买/超卖</code>、<code>二级超买/超卖</code>、两个同名 <code>Plot</code> 及独立原始事件列。
               </div>
               <div className="wf0822-btn-row">
                 <label className="wf0822-file-btn">
@@ -963,14 +1187,14 @@ export default function WaveFilter0822Subchart({
                 rows={4}
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
-                placeholder="粘贴 TradingView 导出的 0822 CSV（支持两个同名 Plot 列）或统一事件 JSON…"
+                placeholder="粘贴 TradingView 导出的 0822 CSV（支持两个同名 Plot 列与 version 列）或统一事件 JSON…"
               />
               {importNotice && (
                 <div className={`wf0822-notice ${importNotice.ok ? 'is-ok' : 'is-err'}`}>{importNotice.text}</div>
               )}
               {lastHeaderMap && (
                 <div className="wf0822-map-info">
-                  列映射：time=#{lastHeaderMap.time} · 背离线=#{lastHeaderMap.divergenceLine} · 超买=#{lastHeaderMap.overbought} · 超卖=#{lastHeaderMap.oversold} · 二级超买=#{lastHeaderMap.overbought2} · 二级超卖=#{lastHeaderMap.oversold2} · Plot1=#{lastHeaderMap.plot1} · Plot2=#{lastHeaderMap.plot2}（共 {lastHeaderMap.plotColumnsCount} 个 Plot 列） · 独立波动预警列={lastHeaderMap.volatilityEvent >= 0 ? `#${lastHeaderMap.volatilityEvent}` : '无（不猜）'} · 独立背离列={lastHeaderMap.divergenceEvent >= 0 ? `#${lastHeaderMap.divergenceEvent}` : '无（不猜）'}
+                  列映射：time=#{lastHeaderMap.time} · version={lastHeaderMap.version >= 0 ? `#${lastHeaderMap.version}` : '缺省0822'} · 背离线=#{lastHeaderMap.divergenceLine} · 超买=#{lastHeaderMap.overbought} · 超卖=#{lastHeaderMap.oversold} · 二级超买=#{lastHeaderMap.overbought2} · 二级超卖=#{lastHeaderMap.oversold2} · Plot1=#{lastHeaderMap.plot1} · Plot2=#{lastHeaderMap.plot2}（共 {lastHeaderMap.plotColumnsCount} 个 Plot 列） · 独立波动预警列={lastHeaderMap.volatilityEvent >= 0 ? `#${lastHeaderMap.volatilityEvent}` : '无（不猜）'} · 独立背离列={lastHeaderMap.divergenceEvent >= 0 ? `#${lastHeaderMap.divergenceEvent}` : '无（不猜）'}
                 </div>
               )}
             </div>
@@ -979,7 +1203,7 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'append' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                可测试本地增量追加入口：与历史导入、<code>/api/tv-events</code> 共用同一数据模型与去重键（交易所+合约+周期+版本+类型+标注时间+首次可见时间）。
+                可测试本地增量追加入口：与历史导入、<code>/api/tv-events</code> 共用同一数据模型、去重与修正保留逻辑（完全相同去重；同槽位改值保留旧值并记录修正可见时间）。
               </div>
               <div className="wf0822-append-grid">
                 <label>
@@ -1021,7 +1245,7 @@ export default function WaveFilter0822Subchart({
                 rows={3}
                 value={appendJsonText}
                 onChange={(e) => setAppendJsonText(e.target.value)}
-                placeholder='或粘贴同格式 JSON：{"events":[{"exchange":"BINANCE","symbol":"BTCUSDT.P","interval":15,"version":"0822","kind":"volatility","direction":"unknown","barTime":1767009600,"firstSeenAt":1767010505,"receivedAt":1767010506,"value":null}]}'
+                placeholder='或粘贴同格式 JSON：{"events":[{"exchange":"OKX","symbol":"BTCUSDT.P","interval":15,"version":"0822","kind":"volatility","direction":"unknown","barTime":1767009600,"firstSeenAt":1767010505,"receivedAt":1767010506,"value":null}]}'
               />
               <div className="wf0822-btn-row">
                 <button type="button" onClick={handleAppendJson}>追加 JSON 批量事件</button>
@@ -1063,16 +1287,18 @@ export default function WaveFilter0822Subchart({
                   连接状态：<b>{apiStatus.statusLabel}</b>
                   {apiStatus.reason ? ` · ${apiStatus.reason}` : ''}
                   {apiStatus.lastSyncAt ? ` · 最近检查 ${formatUtc8DateTime(apiStatus.lastSyncAt).slice(11)}` : ''}
-                  {apiStatus.connected ? ` · 新增 ${apiStatus.added} / 去重 ${apiStatus.duplicates} / 拒收 ${apiStatus.rejected}` : ''}
+                  {apiStatus.connected ? ` · 新增 ${apiStatus.added} / 重复 ${apiStatus.duplicates} / 修正 ${apiStatus.revisions} / 拒收 ${apiStatus.rejected}` : ''}
                 </div>
               </div>
             </div>
           )}
 
-          {/* 最近事件台账（显示来源、首次可见、延迟与因果资格） */}
+          {/* 最近事件台账（受复盘时点与来源核验严格约束，绝不泄漏未来或跨源记录） */}
           {recentEvents.length > 0 && (
             <div className="wf0822-ledger">
-              <div className="wf0822-ledger-title">最近匹配事件明细（最多展示 10 条 · 严格分栏来源与可见延迟）</div>
+              <div className="wf0822-ledger-title">
+                最近匹配事件明细（最多展示 10 条{isReplayLocked ? ` · 复盘截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)}` : ''}）
+              </div>
               <div className="wf0822-table-scroll">
                 <table className="wf0822-table">
                   <thead>
@@ -1080,7 +1306,7 @@ export default function WaveFilter0822Subchart({
                       <th>标注时间(UTC+8)</th>
                       <th>类型</th>
                       <th>方向</th>
-                      <th>数值</th>
+                      <th>数值 / 修正</th>
                       <th>来源</th>
                       <th>首次可见 / 延迟</th>
                       <th>因果资格</th>
@@ -1088,11 +1314,14 @@ export default function WaveFilter0822Subchart({
                   </thead>
                   <tbody>
                     {recentEvents.map((ev) => (
-                      <tr key={ev.dedupKey}>
+                      <tr key={ev.storageKey || ev.dedupKey}>
                         <td>{formatUtc8DateTime(ev.barTime).slice(5, 16)}</td>
                         <td>{KIND_LABELS[ev.kind] || ev.kind}</td>
                         <td>{ev.kind === 'divergence' ? directionDisplayText(ev.direction) : (ev.direction === 'unknown' ? '中性/未知' : ev.direction)}</td>
-                        <td>{ev.value != null ? ev.value : 'null'}</td>
+                        <td>
+                          {ev.value != null ? ev.value : 'null'}
+                          {ev.isRevision ? ` (修正自 ${ev.previousValue ?? 'null'})` : ''}
+                        </td>
                         <td>{ev.sourceLabel}</td>
                         <td>
                           {ev.firstSeenAt

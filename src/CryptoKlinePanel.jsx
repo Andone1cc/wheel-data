@@ -328,11 +328,13 @@ async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSigna
   );
   const timeframes = {};
   const fetchedAtByTf = {};
+  const sourceByTf = {};
   let primarySource = '';
   settled.forEach((r, idx) => {
     if (r.status === 'fulfilled' && r.value?.candles?.length) {
       timeframes[intervals[idx]] = r.value.candles;
       fetchedAtByTf[intervals[idx]] = new Date(r.value.sampleMs).toISOString();
+      sourceByTf[intervals[idx]] = r.value.source;
       if (!primarySource) primarySource = r.value.source;
     }
   });
@@ -354,6 +356,7 @@ async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSigna
     price,
     change24hPct,
     source: primarySource,
+    sourceByTf,
     timeframes,
     fetchedAtByTf,
     fetchedAt: new Date(Math.min(...Object.values(fetchedAtByTf).map(s => Date.parse(s)))).toISOString(),
@@ -415,9 +418,15 @@ async function fetchCryptoKlines(
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.timeframes && data.fetchedAtByTf && Object.keys(data.timeframes).length) {
+        const unpacked = unpackCompactTimeframes(data.timeframes, Boolean(data.compact));
+        const tfKeys = Object.keys(unpacked).filter((k) => Array.isArray(unpacked[k]) && unpacked[k].length > 0);
+        const resolvedSourceByTf = data.sourceByTf && typeof data.sourceByTf === 'object'
+          ? data.sourceByTf
+          : (tfKeys.length === 1 && data.source ? { [tfKeys[0]]: data.source } : undefined);
         return {
           ...data,
-          timeframes: unpackCompactTimeframes(data.timeframes, Boolean(data.compact)),
+          sourceByTf: resolvedSourceByTf,
+          timeframes: unpacked,
         };
       }
       lastErr = new Error(data?.error || `HTTP ${res.status}`);
@@ -535,6 +544,7 @@ export default function CryptoKlinePanel({
 
   // 十字线悬浮读数
   const [hoverInfo, setHoverInfo] = useState(null);
+  const [crosshairBarTime, setCrosshairBarTime] = useState(null);
 
   const chartHostRef = useRef(null);
   const chartApiRef = useRef(null);
@@ -2004,10 +2014,25 @@ export default function CryptoKlinePanel({
       const i1 = Math.max(0, Math.min(total - 1, Math.ceil(range.to)));
       const fromTime = candles[i0]?.time;
       const toTime = candles[i1]?.time;
-      const visKey = `${fromTime}:${toTime}`;
+      let rightAxisWidth = 0;
+      try {
+        rightAxisWidth = Math.round(chart.priceScale('right')?.width?.() || 0);
+      } catch {
+        rightAxisWidth = 0;
+      }
+      const hostWidth = Math.round(host.clientWidth || 0);
+      const visKey = `${fromTime}:${toTime}:${range.from.toFixed(3)}:${range.to.toFixed(3)}:${rightAxisWidth}:${hostWidth}`;
       if (fromTime != null && toTime != null && visKey !== lastVisKey) {
         lastVisKey = visKey;
-        setVisibleTimeRange({ fromTime, toTime });
+        setVisibleTimeRange({
+          fromTime,
+          toTime,
+          fromLogical: range.from,
+          toLogical: range.to,
+          displayTotal: total,
+          rightAxisWidth,
+          hostWidth,
+        });
       }
     };
     checkViewMoved(chart.timeScale().getVisibleLogicalRange());
@@ -2045,6 +2070,7 @@ export default function CryptoKlinePanel({
       };
     };
     setHoverInfo(buildLegend(latestCandle));
+    setCrosshairBarTime(null);
 
     const onCrosshairMove = (param) => {
       host.style.cursor = (
@@ -2054,11 +2080,13 @@ export default function CryptoKlinePanel({
       ) ? 'pointer' : '';
       if (!param?.time) {
         setHoverInfo(buildLegend(latestCandle));
+        setCrosshairBarTime(null);
         return;
       }
       const bar = param.seriesData?.get(candleSeries);
       if (bar && bar.close != null) {
         setHoverInfo(buildLegend({ ...bar, time: param.time }));
+        setCrosshairBarTime(Number(param.time));
       }
     };
     const onChartClick = (param) => {
@@ -2095,7 +2123,14 @@ export default function CryptoKlinePanel({
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver((entries) => {
         const w = entries[0]?.contentRect?.width;
-        if (w && w > 120) chart.applyOptions({ width: Math.floor(w) });
+        if (w && w > 120) {
+          chart.applyOptions({ width: Math.floor(w) });
+          try {
+            checkViewMoved(chart.timeScale().getVisibleLogicalRange());
+          } catch {
+            // chart may already be disposed
+          }
+        }
       });
       ro.observe(host);
     }
@@ -3786,11 +3821,13 @@ export default function CryptoKlinePanel({
             candles={activeTfObj?.candles || []}
             timeframe={timeframe}
             symbol={symbol}
-            chartSource={activePayload?.source || ''}
+            activePayload={activePayload}
             theme={theme}
             mobileMode={mobileMode}
             visibleTimeRange={visibleTimeRange}
-            asOfReplayTs={isWatchReplay ? selectedWatch?.startTime : null}
+            mainChartApiRef={chartApiRef}
+            crosshairBarTime={crosshairBarTime}
+            replayCutoffTs={isWatchReplay ? (selectedWatch?.startTime ?? selectedWatch?.time ?? null) : null}
           />
         )}
 
