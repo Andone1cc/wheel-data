@@ -672,17 +672,17 @@ export default function WaveFilter0822Subchart({
       } else if (subchartModel.mode === 'causal_only' && subchartModel.excludedUnknownFirstSeen.length > 0 && subchartModel.stats.visibleCount === 0) {
         emptyMsg = `因果模式已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条历史静态记录`;
       } else if (subchartModel.stats.visibleCount > 0) {
-        emptyMsg = `当前视野无 0822 记录`;
+        emptyMsg = `当前视野无震荡过滤器记录`;
       } else if (historyLoading || apiFetching) {
-        emptyMsg = `正在同步 0822 历史与实时 Webhook…`;
+        emptyMsg = `正在同步震荡过滤器历史与实时 Webhook…`;
       } else if (!hasBearerToken || authNeedsUnlock) {
-        emptyMsg = `输入访问密码后自动加载 0822 历史与实时 Webhook`;
+        emptyMsg = `输入访问密码后自动加载震荡过滤器历史与实时 Webhook`;
       } else if (!isSupportedLiveWebhookFeed) {
-        emptyMsg = `当前仅接入 BTC 0822 历史与实时 Webhook`;
+        emptyMsg = `当前仅接入 BTC 震荡过滤器历史与实时 Webhook`;
       } else if (context.interval === 15 || context.interval === 5) {
         emptyMsg = `${timeframe} 仅展示最新实时 Webhook（每 30 秒自动同步）`;
       } else {
-        emptyMsg = `暂无 0822 记录（Webhook 每 30 秒自动同步）`;
+        emptyMsg = `暂无震荡过滤器记录（Webhook 每 30 秒自动同步）`;
       }
       drawCenteredMessage(emptyMsg, false);
       return;
@@ -1351,14 +1351,14 @@ export default function WaveFilter0822Subchart({
     <section
       className={`wf0822-panel is-attached${mobileMode ? ' is-mobile' : ''}`}
       data-theme={theme}
-      aria-label="波段过滤器 0822 只读副图"
+      aria-label="震荡过滤器"
     >
-      {/* 极简单行顶栏：0822 标识 + 悬浮/摘要读数 + 静态/因果切 + 刷新 + 可选抽屉 */}
+      {/* 极简单行顶栏：震荡过滤器标识 + 悬浮/摘要读数 + 静态/因果切 + 刷新 + 可选抽屉 */}
       <div className="wf0822-head">
         <div className="wf0822-title-row">
           <span className="wf0822-title">
             <i className={`wf0822-live-dot${apiStatus.connected ? ' is-on' : ''}`} title={`Webhook：${apiStatus.statusLabel}`} />
-            0822
+            震荡过滤器
           </span>
           <div className="wf0822-inline-readout">
             {inspectData ? (
@@ -1426,8 +1426,8 @@ export default function WaveFilter0822Subchart({
               className="wf0822-refresh-btn"
               disabled={apiFetching || historyLoading}
               onClick={handleManualSyncAll}
-              title={apiStatus.lastSyncAt ? `立即同步（上次 ${formatUtc8DateTime(apiStatus.lastSyncAt).slice(11)}，每 30s 自动刷新）` : '立即同步 0822 历史与实时 Webhook'}
-              aria-label="同步 0822 数据"
+              title={apiStatus.lastSyncAt ? `立即同步（上次 ${formatUtc8DateTime(apiStatus.lastSyncAt).slice(11)}，每 30s 自动刷新）` : '立即同步震荡过滤器历史与实时 Webhook'}
+              aria-label="同步震荡过滤器数据"
             >
               ↻
             </button>
@@ -1446,7 +1446,7 @@ export default function WaveFilter0822Subchart({
       {/* 仅在未登录或密码失效时展示单行内联解锁（移动端无需切换页面，输一次自动记住） */}
       {(!hasBearerToken || authNeedsUnlock) && isSupportedLiveWebhookFeed && (
         <form className="wf0822-unlock-strip" onSubmit={handleInlineUnlock}>
-          <span>输入访问密码以自动加载 0822 历史与实时 Webhook</span>
+          <span>输入访问密码以自动加载震荡过滤器历史与实时 Webhook</span>
           <input
             type="password"
             value={unlockInput}
@@ -1511,11 +1511,11 @@ export default function WaveFilter0822Subchart({
               主图 <b>{chartProvenance.label}</b>
             </span>
             <label className="wf0822-ctx-field">
-              <span>0822</span>
+              <span>来源</span>
               <select
                 value={exchange}
                 onChange={(e) => setExchange(e.target.value)}
-                aria-label="0822 交易所来源"
+                aria-label="震荡过滤器交易所来源"
               >
                 {EXCHANGE_OPTIONS.map((ex) => (
                   <option key={ex} value={ex}>{ex}</option>
@@ -1529,7 +1529,7 @@ export default function WaveFilter0822Subchart({
                 value={tvSymbol}
                 onChange={(e) => setTvSymbol(e.target.value.toUpperCase())}
                 placeholder={`${chartBase}USDT.P`}
-                aria-label="0822 合约代码"
+                aria-label="震荡过滤器合约代码"
               />
             </label>
             <span className="wf0822-ctx-chip">
