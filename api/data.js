@@ -3857,6 +3857,10 @@ module.exports = async function handler(req, res) {
     return true;
   };
 
+  if (reqUrl.split('?')[0] === '/api/tv-events') {
+    return require('../server/tvEvents.cjs').tvEvents(req, res, requirePassword, readRequestBody);
+  }
+
   // ══════════════════════════════════════════════════
   // A 股期权收盘快照任务（Vercel Cron 专用）
   // /api/cron/cn-options-510500
