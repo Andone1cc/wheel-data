@@ -36,6 +36,7 @@ import {
 import CryptoTradeCard, { TRADE_COLORS, TradeRecordList, TradeStatsBar, tradeColor, tradeTone } from './CryptoTradeCard.jsx';
 import CryptoAlertSheet from './CryptoAlertSheet.jsx';
 import CryptoMiniOverview from './CryptoMiniOverview.jsx';
+import WaveFilter0822Subchart from './WaveFilter0822Subchart.jsx';
 import { BTC_REVIEW_ARCHIVE_TRADES } from './cryptoReviewArchive.js';
 import { CAUSAL_ARCHIVE_BY_SYMBOL } from './cryptoCausalArchive.js';
 
@@ -327,11 +328,13 @@ async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSigna
   );
   const timeframes = {};
   const fetchedAtByTf = {};
+  const sourceByTf = {};
   let primarySource = '';
   settled.forEach((r, idx) => {
     if (r.status === 'fulfilled' && r.value?.candles?.length) {
       timeframes[intervals[idx]] = r.value.candles;
       fetchedAtByTf[intervals[idx]] = new Date(r.value.sampleMs).toISOString();
+      sourceByTf[intervals[idx]] = r.value.source;
       if (!primarySource) primarySource = r.value.source;
     }
   });
@@ -353,6 +356,7 @@ async function fetchCryptoKlinesDirect(symbol, intervals, limitsByIv, outerSigna
     price,
     change24hPct,
     source: primarySource,
+    sourceByTf,
     timeframes,
     fetchedAtByTf,
     fetchedAt: new Date(Math.min(...Object.values(fetchedAtByTf).map(s => Date.parse(s)))).toISOString(),
@@ -386,7 +390,7 @@ async function fetchCryptoKlines(
 
   const buildUrl = (retryTag = 0) => {
     const q = new URLSearchParams({
-      snapshot: '2', // 避免复用无分周期时间的旧 CDN 响应
+      snapshot: '3', // 避免复用无逐周期 fetchedAtByTf / sourceByTf 的旧 CDN 响应
       symbol: sym,
       intervals: intervals.join(','),
       compact: '1',
@@ -414,9 +418,15 @@ async function fetchCryptoKlines(
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.timeframes && data.fetchedAtByTf && Object.keys(data.timeframes).length) {
+        const unpacked = unpackCompactTimeframes(data.timeframes, Boolean(data.compact));
+        const tfKeys = Object.keys(unpacked).filter((k) => Array.isArray(unpacked[k]) && unpacked[k].length > 0);
+        const resolvedSourceByTf = data.sourceByTf && typeof data.sourceByTf === 'object'
+          ? data.sourceByTf
+          : (tfKeys.length === 1 && data.source ? { [tfKeys[0]]: data.source } : undefined);
         return {
           ...data,
-          timeframes: unpackCompactTimeframes(data.timeframes, Boolean(data.compact)),
+          sourceByTf: resolvedSourceByTf,
+          timeframes: unpacked,
         };
       }
       lastErr = new Error(data?.error || `HTTP ${res.status}`);
@@ -511,6 +521,7 @@ export default function CryptoKlinePanel({
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
   const [showOsc, setShowOsc] = useState(true);
   const [showOverview, setShowOverview] = useState(true); // 副图：近 135 根 K 线走势缩略概览
+  const [showWave0822, setShowWave0822] = useState(false); // 副图：波段过滤器 0822 只读副图（默认关闭，开启前零 UI 变化、零额外请求）
   const [visibleTimeRange, setVisibleTimeRange] = useState(null);
   const [showTrades, setShowTrades] = useState(true);
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
@@ -533,6 +544,7 @@ export default function CryptoKlinePanel({
 
   // 十字线悬浮读数
   const [hoverInfo, setHoverInfo] = useState(null);
+  const [crosshairBarTime, setCrosshairBarTime] = useState(null);
 
   const chartHostRef = useRef(null);
   const chartApiRef = useRef(null);
@@ -2002,10 +2014,25 @@ export default function CryptoKlinePanel({
       const i1 = Math.max(0, Math.min(total - 1, Math.ceil(range.to)));
       const fromTime = candles[i0]?.time;
       const toTime = candles[i1]?.time;
-      const visKey = `${fromTime}:${toTime}`;
+      let rightAxisWidth = 0;
+      try {
+        rightAxisWidth = Math.round(chart.priceScale('right')?.width?.() || 0);
+      } catch {
+        rightAxisWidth = 0;
+      }
+      const hostWidth = Math.round(host.clientWidth || 0);
+      const visKey = `${fromTime}:${toTime}:${range.from.toFixed(3)}:${range.to.toFixed(3)}:${rightAxisWidth}:${hostWidth}`;
       if (fromTime != null && toTime != null && visKey !== lastVisKey) {
         lastVisKey = visKey;
-        setVisibleTimeRange({ fromTime, toTime });
+        setVisibleTimeRange({
+          fromTime,
+          toTime,
+          fromLogical: range.from,
+          toLogical: range.to,
+          displayTotal: total,
+          rightAxisWidth,
+          hostWidth,
+        });
       }
     };
     checkViewMoved(chart.timeScale().getVisibleLogicalRange());
@@ -2043,6 +2070,7 @@ export default function CryptoKlinePanel({
       };
     };
     setHoverInfo(buildLegend(latestCandle));
+    setCrosshairBarTime(null);
 
     const onCrosshairMove = (param) => {
       host.style.cursor = (
@@ -2052,11 +2080,13 @@ export default function CryptoKlinePanel({
       ) ? 'pointer' : '';
       if (!param?.time) {
         setHoverInfo(buildLegend(latestCandle));
+        setCrosshairBarTime(null);
         return;
       }
       const bar = param.seriesData?.get(candleSeries);
       if (bar && bar.close != null) {
         setHoverInfo(buildLegend({ ...bar, time: param.time }));
+        setCrosshairBarTime(Number(param.time));
       }
     };
     const onChartClick = (param) => {
@@ -2093,7 +2123,14 @@ export default function CryptoKlinePanel({
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver((entries) => {
         const w = entries[0]?.contentRect?.width;
-        if (w && w > 120) chart.applyOptions({ width: Math.floor(w) });
+        if (w && w > 120) {
+          chart.applyOptions({ width: Math.floor(w) });
+          try {
+            checkViewMoved(chart.timeScale().getVisibleLogicalRange());
+          } catch {
+            // chart may already be disposed
+          }
+        }
       });
       ro.observe(host);
     }
@@ -3275,6 +3312,13 @@ export default function CryptoKlinePanel({
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
+                    ['副图波段过滤器 0822 (替换副图)', showWave0822, () => {
+                      setShowWave0822((prev) => {
+                        const next = !prev;
+                        setShowOsc(!next);
+                        return next;
+                      });
+                    }],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
                   ].filter(Boolean).map(([label, on, toggle, disabled, disabledTip]) => (
                     <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? disabledTip : undefined}>
@@ -3292,7 +3336,7 @@ export default function CryptoKlinePanel({
           </div>
         </div>
 
-        <div className="crypto-chart-stage" style={{ minHeight: resolvedChartHeight }}>
+        <div className={`crypto-chart-stage${showWave0822 ? ' has-attached-0822' : ''}`} style={{ minHeight: resolvedChartHeight }}>
           {!activeTfObj?.candles?.length ? (
             <div className="crypto-chart-empty" style={{ height: resolvedChartHeight }}>
               {loadingSym === symbol ? `正在拉取 ${symbol} 多周期实时 K 线（4H / 1H / 15m / 5m）…` : `点击上方币种加载 ${symbol} 交互式 K 线`}
@@ -3577,6 +3621,21 @@ export default function CryptoKlinePanel({
             onClose={() => setSelectedTradeId(null)}
           />
         </div>
+
+        {showWave0822 && (
+          <WaveFilter0822Subchart
+            candles={activeTfObj?.candles || []}
+            timeframe={timeframe}
+            symbol={symbol}
+            activePayload={activePayload}
+            theme={theme}
+            mobileMode={mobileMode}
+            visibleTimeRange={visibleTimeRange}
+            mainChartApiRef={chartApiRef}
+            crosshairBarTime={crosshairBarTime}
+            replayCutoffTs={isWatchReplay ? (selectedWatch?.startTime ?? selectedWatch?.time ?? null) : null}
+          />
+        )}
 
         {/* 上下方最近 4H 关键位与距离栏（实时区分现价/已收15m极值/已收15m收盘；历史观察时切为复盘清单+回到实时） */}
         {showKeyLevels && (codedDisplayMajor4h.length > 0 || codedDisplayB4h.length > 0) && (

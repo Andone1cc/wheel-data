@@ -9,6 +9,7 @@ import './check-signals.mjs';
 import './check-snapshot.mjs';
 import './check-quant-02.mjs';
 import './check-quant-03.mjs';
+import './check-wave-0822.mjs';
 import './audit-v10.mjs';
 import { buildSymbolTradeRecords, scanLiveForwardTrades, inspectClosedSetup } from './src/cryptoQuant.js';
 

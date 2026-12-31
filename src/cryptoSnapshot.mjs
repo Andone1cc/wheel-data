@@ -1,9 +1,34 @@
 // The timestamp belongs to the bars that were actually replaced, never the last HTTP response.
 const seconds = { '4h': 14400, '1h': 3600, '15m': 900, '5m': 300 };
+
+function canonicalKlineSourceIdentity(sourceStr) {
+  if (typeof sourceStr !== 'string') return '';
+  const raw = sourceStr.trim();
+  if (!raw) return '';
+  const upper = raw.toUpperCase();
+  const paren = raw.match(/\(([^)]+)\)/);
+  const contract = paren ? paren[1].trim().toUpperCase() : '';
+  if (upper.includes('OKX')) {
+    const mt = (upper.includes('SWAP') || contract.includes('SWAP') || contract.includes('PERP') || contract.endsWith('.P')) ? 'perp' : 'spot';
+    return contract ? `OKX:${mt}:${contract}` : `RAW:${upper}`;
+  }
+  if (upper.includes('HYPERLIQUID')) {
+    return contract ? `HYPERLIQUID:perp:${contract}` : `RAW:${upper}`;
+  }
+  if (upper.includes('BINANCE')) {
+    const mt = (upper.includes('UM') || upper.includes('FUTURES') || upper.includes('PERP') || upper.includes('SWAP') || contract.endsWith('.P')) ? 'perp' : 'spot';
+    return contract ? `BINANCE:${mt}:${contract}` : `RAW:${upper}`;
+  }
+  return `RAW:${upper}`;
+}
+
 export function mergeKlines(previous = {}, incoming, deep = false) {
   const timeframes = { ...previous.timeframes };
   const fetchedAtByTf = { ...previous.fetchedAtByTf };
+  const sourceByTf = { ...(previous.sourceByTf || {}) };
   const errors = { ...previous.errors, ...incoming.errors };
+  const prevKeys = Object.keys(previous.timeframes || {}).filter((k) => Array.isArray(previous.timeframes[k]) && previous.timeframes[k].length > 0);
+  const incomingKeys = Object.keys(incoming.timeframes || {}).filter((k) => Array.isArray(incoming.timeframes[k]) && incoming.timeframes[k].length > 0);
   let updated = false;
   for (const [iv, rows] of Object.entries(incoming.timeframes || {})) {
     if (!rows?.length || !seconds[iv]) continue;
@@ -11,16 +36,37 @@ export function mergeKlines(previous = {}, incoming, deep = false) {
     const old = timeframes[iv] || [];
     if (!Number.isFinite(Date.parse(stamp)) || Date.parse(stamp) < Date.parse(fetchedAtByTf[iv])
       || old.at(-1)?.time > rows.at(-1).time) continue;
-    // Keep only contiguous, previously closed history. Never promote a partial tail.
+
+    const prevRawSource = previous.sourceByTf?.[iv]
+      || (prevKeys.length === 1 && prevKeys[0] === iv && previous.source ? previous.source : '');
+    const nextRawSource = incoming.sourceByTf?.[iv]
+      || (incomingKeys.length === 1 && incomingKeys[0] === iv && incoming.source ? incoming.source : '');
+    const prevId = canonicalKlineSourceIdentity(prevRawSource);
+    const nextId = canonicalKlineSourceIdentity(nextRawSource);
+    // 仅当旧/新来源均为同一交易所+同一市场类型+同一合约（或旧单测双方均无任何来源元数据）时才保留旧前缀；
+    // 来源、市场类型或合约任一变更，或者无法确认同源时，必须丢弃旧前缀，禁止混合异源 K 线。
+    const bothUnlabeled = !prevId && !nextId && !previous.source && !incoming.source;
+    const canKeepPrefix = (Boolean(prevId && nextId) && prevId === nextId) || bothUnlabeled;
+
+    // Keep only contiguous, previously closed history from the same verified source. Never promote a partial tail.
     const oldMs = Date.parse(fetchedAtByTf[iv]);
-    const prefix = old.filter(b => b.time < rows[0].time && (b.time + seconds[iv]) * 1000 <= oldMs);
-    timeframes[iv] = prefix.at(-1)?.time + seconds[iv] === rows[0].time
+    const prefix = canKeepPrefix
+      ? old.filter(b => b.time < rows[0].time && (b.time + seconds[iv]) * 1000 <= oldMs)
+      : [];
+    timeframes[iv] = prefix.length && prefix.at(-1)?.time + seconds[iv] === rows[0].time
       ? prefix.concat(rows).slice(-Math.max(old.length, rows.length)) : rows;
     fetchedAtByTf[iv] = stamp;
+    if (nextRawSource) {
+      sourceByTf[iv] = nextRawSource;
+    } else {
+      delete sourceByTf[iv];
+    }
     if (!incoming.errors?.[iv]) delete errors[iv];
     updated = true;
   }
-  return { ...previous, ...(updated ? incoming : {}), timeframes, fetchedAtByTf, errors,
+  const hasSourceByTf = Object.keys(sourceByTf).length > 0;
+  return { ...previous, ...(updated ? incoming : {}), timeframes, fetchedAtByTf,
+    sourceByTf: hasSourceByTf ? sourceByTf : undefined, errors,
     change24hPct: (updated ? incoming.change24hPct : null) ?? previous.change24hPct ?? null,
     _deepLoaded: Boolean(previous._deepLoaded || deep) };
 }

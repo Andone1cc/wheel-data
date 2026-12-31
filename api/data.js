@@ -4870,6 +4870,7 @@ module.exports = async function handler(req, res) {
       const settled = await Promise.allSettled(intervals.map((iv) => fetchSingleInterval(iv)));
       const timeframes = {};
       const fetchedAtByTf = {};
+      const sourceByTf = {};
       const errors = {};
       let primarySource = '';
       settled.forEach((r, idx) => {
@@ -4877,6 +4878,7 @@ module.exports = async function handler(req, res) {
         if (r.status === 'fulfilled' && Number.isFinite(r.value.sampleMs)) {
           timeframes[iv] = r.value.candles;
           fetchedAtByTf[iv] = new Date(r.value.sampleMs).toISOString();
+          if (r.value.source) sourceByTf[iv] = r.value.source;
           if (r.value.stale || r.value.incomplete) errors[iv] = r.value.stale ? '使用旧快照' : '历史缺页';
           if (!primarySource) primarySource = r.value.source;
         } else {
@@ -4913,6 +4915,7 @@ module.exports = async function handler(req, res) {
         price,
         change24hPct,
         source: primarySource,
+        sourceByTf,
         compact: compact || undefined,
         timeframes: outTimeframes,
         errors: Object.keys(errors).length ? errors : undefined,
