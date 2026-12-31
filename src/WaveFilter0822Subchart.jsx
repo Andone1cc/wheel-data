@@ -455,30 +455,38 @@ export default function WaveFilter0822Subchart({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isLight = theme === 'light';
-    const bg = isLight ? '#fff9ee' : '#0d131c';
-    const gridCol = isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.12)';
-    const axisText = isLight ? '#475569' : '#94a3b8';
-    const stepCol = isLight ? '#9aa1ae' : '#94a3b8';
-    const threshCol = isLight ? '#8c94a3' : 'rgba(148, 163, 184, 0.50)';
-    const thresh2Col = isLight ? 'rgba(140, 148, 163, 0.36)' : 'rgba(148, 163, 184, 0.22)';
-    const redBarCol = isLight ? '#ef4452' : '#f04e5e';
-    const redBar2Col = isLight ? '#dc2626' : '#fb7185';
-    const greenBarCol = isLight ? '#5eb86c' : '#45c470';
-    const greenBar2Col = isLight ? '#15803d' : '#22c55e';
-    const volShadeCol = isLight ? 'rgba(100, 116, 139, 0.15)' : 'rgba(148, 163, 184, 0.15)';
-    const liveNumCol = isLight ? '#34c749' : '#4ade80';
+    const bg = isLight ? '#ffffff' : '#0d131c';
+    const gridCol = isLight ? 'rgba(100, 116, 139, 0.10)' : 'rgba(148, 163, 184, 0.09)';
+    const axisBorderCol = isLight ? 'rgba(148, 163, 184, 0.24)' : 'rgba(148, 163, 184, 0.16)';
+    const axisText = isLight ? '#64748b' : '#7f90a8';
+    const stepCol = isLight ? '#94a3b8' : '#94a3b8';
+    const threshCol = isLight ? '#94a3b8' : 'rgba(148, 163, 184, 0.48)';
+    const thresh2Col = isLight ? 'rgba(148, 163, 184, 0.34)' : 'rgba(148, 163, 184, 0.22)';
+    const redBarCol = isLight ? '#f43f5e' : '#fb4f68';
+    const redBar2Col = isLight ? '#e11d48' : '#fb7185';
+    const greenBarCol = isLight ? '#10b981' : '#34d399';
+    const greenBar2Col = isLight ? '#059669' : '#10b981';
+    const volShadeCol = isLight ? 'rgba(100, 116, 139, 0.13)' : 'rgba(148, 163, 184, 0.13)';
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
     const { padLeft, plotW, barSpacing, xOfBar } = computePlotGeometry(w);
-    const padTop = 24;
-    const padBot = 24;
+    const padTop = 18;
+    const padBot = 18;
     const plotH = Math.max(44, h - padTop - padBot);
 
+    // 右侧价格轴竖分隔线（与主图右轴无缝衔接）
+    ctx.save();
+    ctx.strokeStyle = axisBorderCol;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(padLeft + plotW) + 0.5, 0);
+    ctx.lineTo(Math.round(padLeft + plotW) + 0.5, h);
+    ctx.stroke();
+    ctx.restore();
+
     const drawCenteredMessage = (msg, isWarn = false) => {
-      ctx.strokeStyle = gridCol;
-      ctx.strokeRect(padLeft + 0.5, padTop + 0.5, plotW - 1, plotH - 1);
       ctx.fillStyle = isWarn ? (isLight ? '#b45309' : '#fbbf24') : axisText;
       ctx.font = '500 11px "Noto Sans SC", system-ui, sans-serif';
       ctx.textAlign = 'center';
@@ -487,7 +495,7 @@ export default function WaveFilter0822Subchart({
     };
 
     if (subchartModel.overlayBlocked) {
-      drawCenteredMessage(`已停止叠加：${subchartModel.blockReason}`, true);
+      drawCenteredMessage(`来源不一致，已停止叠加`, true);
       return;
     }
 
@@ -495,19 +503,19 @@ export default function WaveFilter0822Subchart({
     if (!activeData.length) {
       let emptyMsg;
       if (isReplayLocked && subchartModel.stats.visibleCount === 0 && (subchartModel.excludedUnknownFirstSeen.length > 0 || subchartModel.excludedAfterAsOf.length > 0)) {
-        emptyMsg = `复盘截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)} 前无因果可见记录（已屏蔽未知首次可见/未来记录）`;
+        emptyMsg = `复盘截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)} 前无因果记录`;
       } else if (subchartModel.mode === 'causal_only' && subchartModel.excludedUnknownFirstSeen.length > 0 && subchartModel.stats.visibleCount === 0) {
-        emptyMsg = `因果视图已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条未知首次可见时间记录（仅历史静态图可看）`;
-      } else if (subchartModel.stats.visibleCount > 0 && Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs)) {
-        emptyMsg = `当前主图视野（${formatUtc8DateTime(visibleFromTs).slice(5, 16)} – ${formatUtc8DateTime(visibleToTs).slice(5, 16)}）内无 0822 数据`;
+        emptyMsg = `因果模式已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条历史静态记录`;
+      } else if (subchartModel.stats.visibleCount > 0) {
+        emptyMsg = `当前视野无 0822 记录`;
       } else {
-        emptyMsg = `暂无匹配 ${context.exchange} · ${context.symbol} · ${context.interval}m 的 0822 本机只读数据`;
+        emptyMsg = `点击右上「数据」导入 CSV 或启用 Webhook`;
       }
       drawCenteredMessage(emptyMsg, false);
       return;
     }
 
-    // 纵轴范围（覆盖视野内数值；稀疏 Plot / Webhook 极值缺省阈值列时对称锁定至少 ±50，防止单侧极值裁切）
+    // 纵轴范围（稀疏 Plot / Webhook 极值缺省阈值列时对称锁定至少 ±50）
     let minV = Infinity;
     let maxV = -Infinity;
     let fallbackOB = null;
@@ -546,12 +554,45 @@ export default function WaveFilter0822Subchart({
     ctx.rect(padLeft, 0, plotW, h);
     ctx.clip();
 
-    // 稀疏 Plot / 实时极值模式：仅画极淡 0 轴参考线（不虚构阈值线、不对缺口插值）
+    // 历史静态 → Webhook 实时分界区柔和底色与虚线
+    const seamEndTs = subchartModel.seam?.historyEndBarTime;
+    if (Number.isFinite(seamEndTs) && subchartModel.seam?.hasLiveWebhook) {
+      let seamBarIdx = -1;
+      for (let i = 0; i < n; i += 1) {
+        if (renderBars[i].barTime <= seamEndTs) seamBarIdx = i;
+      }
+      if (seamBarIdx >= 0 && seamBarIdx < n - 1) {
+        const sx = Math.round(xOfBar(renderBars[seamBarIdx], seamBarIdx) + halfStep) + 0.5;
+        if (sx < padLeft + plotW) {
+          ctx.fillStyle = isLight ? 'rgba(2, 132, 199, 0.04)' : 'rgba(56, 189, 248, 0.045)';
+          ctx.fillRect(Math.max(padLeft, sx), 0, padLeft + plotW - Math.max(padLeft, sx), h);
+          ctx.save();
+          ctx.strokeStyle = isLight ? 'rgba(2, 132, 199, 0.42)' : 'rgba(56, 189, 248, 0.42)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(sx, 2);
+          ctx.lineTo(sx, h - 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    // 稀疏 Plot / 实时极值模式：柔和 ±50 网格 + 虚线 0 轴（不虚构阈值线、不对缺口插值）
     if (isSparseNoThreshold) {
-      const yZero = Math.round(yOf(0)) + 0.5;
       ctx.save();
-      ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.24)' : 'rgba(148, 163, 184, 0.22)';
+      ctx.strokeStyle = gridCol;
       ctx.lineWidth = 1;
+      for (const lv of [50, -50]) {
+        const yLv = Math.round(yOf(lv)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(padLeft, yLv);
+        ctx.lineTo(padLeft + plotW, yLv);
+        ctx.stroke();
+      }
+      const yZero = Math.round(yOf(0)) + 0.5;
+      ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.24)' : 'rgba(148, 163, 184, 0.22)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(padLeft, yZero);
@@ -576,7 +617,7 @@ export default function WaveFilter0822Subchart({
       }
     }
 
-    // 2) 上下阈值线（P2 #7：严格按连续有效分段绘制，遇空值/缺根断开，绝不补齐首尾无数据区间）
+    // 2) 上下阈值线（严格按连续有效分段绘制，遇空值/缺根断开）
     const drawThresholdSeries = (key, color, dash, lineWidth = 1) => {
       const segments = buildContiguousThresholdSegments(renderBars, key);
       if (!segments.length) return;
@@ -614,9 +655,9 @@ export default function WaveFilter0822Subchart({
     drawThresholdSeries('overbought', threshCol, [], 1.1);
     drawThresholdSeries('oversold', threshCol, [], 1.1);
 
-    // 3) 双同名 Plot / Webhook 极值色柱（有阈值列时从阈值线向外生长；稀疏极值模式从 0 轴画淡柱 + 外端高对比极值帽，不插值）
-    const barW1 = Math.max(2, Math.min(14, barSpacing - (barSpacing >= 4 ? 1.2 : 0.4)));
-    const barW2 = Math.max(1.6, barW1 * 0.68);
+    // 3) 双同名 Plot / Webhook 极值色柱（渐变柱体 + 实色圆角外端帽）
+    const barW1 = Math.max(2.2, Math.min(13, barSpacing - (barSpacing >= 4 ? 1.2 : 0.35)));
+    const barW2 = Math.max(1.8, barW1 * 0.68);
     const liveDotCol = isLight ? '#0284c7' : '#38bdf8';
 
     const drawExtremeCapBar = (cx, val, obRef, osRef, isSecondary, isLiveWebhookBar) => {
@@ -646,25 +687,36 @@ export default function WaveFilter0822Subchart({
         ctx.fillStyle = mainCol;
         ctx.fillRect(cx - bw / 2, topY, bw, barH);
       } else {
-        // 稀疏 Plot / Webhook 极值：淡色柱体连接 0 轴 + 实色外端极值帽，清晰展示 40.2..50.0 强度差异
-        ctx.save();
-        ctx.globalAlpha = isLight ? 0.34 : 0.38;
-        ctx.fillStyle = mainCol;
+        // 渐变柱体从 0 轴向外渐变增强 + 顶部/底部实色极值帽
+        const grad = ctx.createLinearGradient(0, yAnchor, 0, yVal);
+        if (isUpper) {
+          grad.addColorStop(0, isLight ? 'rgba(244, 63, 94, 0.10)' : 'rgba(251, 79, 104, 0.12)');
+          grad.addColorStop(1, isLight ? 'rgba(244, 63, 94, 0.42)' : 'rgba(251, 79, 104, 0.46)');
+        } else {
+          grad.addColorStop(0, isLight ? 'rgba(16, 185, 129, 0.10)' : 'rgba(52, 211, 153, 0.12)');
+          grad.addColorStop(1, isLight ? 'rgba(16, 185, 129, 0.42)' : 'rgba(52, 211, 153, 0.46)');
+        }
+        ctx.fillStyle = grad;
         ctx.fillRect(cx - bw / 2, topY, bw, barH);
-        ctx.restore();
 
-        const capH = Math.min(barH, Math.max(4, barH * 0.28));
+        const capH = Math.min(barH, Math.max(4.5, barH * 0.24));
         const capTop = isUpper ? topY : (topY + barH - capH);
         ctx.fillStyle = mainCol;
-        ctx.fillRect(cx - bw / 2, capTop, bw, capH);
+        if (ctx.roundRect && bw >= 3) {
+          ctx.beginPath();
+          ctx.roundRect(cx - bw / 2, capTop, bw, capH, isUpper ? [1.8, 1.8, 0, 0] : [0, 0, 1.8, 1.8]);
+          ctx.fill();
+        } else {
+          ctx.fillRect(cx - bw / 2, capTop, bw, capH);
+        }
       }
 
       if (isLiveWebhookBar) {
-        const tipY = isUpper ? Math.max(5, yVal - 3.5) : Math.min(h - 5, yVal + 3.5);
+        const tipY = isUpper ? Math.max(5, yVal - 4) : Math.min(h - 5, yVal + 4);
         ctx.save();
         ctx.fillStyle = liveDotCol;
         ctx.beginPath();
-        ctx.arc(cx, tipY, 2.3, 0, Math.PI * 2);
+        ctx.arc(cx, tipY, 2.5, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
@@ -685,7 +737,6 @@ export default function WaveFilter0822Subchart({
         drawExtremeCapBar(cx, p.plot2, obRef, osRef, sameSide, isLiveBar && !hasP1);
       }
       if (p.extremeEvents?.length && !hasP1 && !hasP2) {
-        // 无数值的 Webhook extreme 事件：中性琥珀菱形标于 0 轴，严禁猜超买/超卖或背离方向
         const yMark = yOf(midFallback);
         const r = 4;
         ctx.save();
@@ -851,14 +902,16 @@ export default function WaveFilter0822Subchart({
 
     ctx.restore(); // 结束 plotW 裁剪
 
-    // 7) 右侧当前视野末柱数值（稀疏极值模式同步标出 0 轴参考刻度）
+    // 7) 右侧刻度与末柱彩色胶囊值（对齐 Lightweight Charts 价格轴样式）
     if (isSparseNoThreshold) {
       ctx.save();
-      ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
+      ctx.font = '500 9.5px "IBM Plex Mono", ui-monospace, monospace';
       ctx.fillStyle = axisText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText('0', padLeft + plotW + 6, yOf(0));
+      ctx.fillText('+50', padLeft + plotW + 5, yOf(50));
+      ctx.fillText('0', padLeft + plotW + 5, yOf(0));
+      ctx.fillText('-50', padLeft + plotW + 5, yOf(-50));
       ctx.restore();
     }
     let latestPoint = null;
@@ -873,13 +926,26 @@ export default function WaveFilter0822Subchart({
     }
     if (latestPoint) {
       ctx.save();
-      ctx.font = '600 12px "IBM Plex Mono", ui-monospace, monospace';
-      ctx.fillStyle = liveNumCol;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
       const valTxt = Number.isInteger(latestPoint.val) ? String(latestPoint.val) : latestPoint.val.toFixed(1).replace(/\.0$/, '');
-      const ly = Math.max(12, Math.min(h - 12, latestPoint.y));
-      ctx.fillText(valTxt, padLeft + plotW + 6, ly);
+      const pillCol = latestPoint.val > 0 ? redBarCol : latestPoint.val < 0 ? greenBarCol : (isLight ? '#475569' : '#64748b');
+      const ly = Math.max(10, Math.min(h - 10, latestPoint.y));
+      const px = padLeft + plotW + 3;
+      ctx.font = '600 10px "IBM Plex Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(valTxt).width;
+      const pillW = Math.max(26, Math.min(w - px - 2, tw + 8));
+      const pillH = 16;
+      ctx.fillStyle = pillCol;
+      if (ctx.roundRect) {
+        ctx.beginPath();
+        ctx.roundRect(px, ly - pillH / 2, pillW, pillH, 3);
+        ctx.fill();
+      } else {
+        ctx.fillRect(px, ly - pillH / 2, pillW, pillH);
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(valTxt, px + pillW / 2, ly + 0.5);
       ctx.restore();
     }
   }, [renderBars, canvasW, canvasH, theme, mobileMode, subchartModel, context, isReplayLocked, replayCutoffTs, visibleFromTs, visibleToTs, activeHoverIdx, computePlotGeometry]);
@@ -1082,18 +1148,64 @@ export default function WaveFilter0822Subchart({
 
   return (
     <section
-      className={`wf0822-panel${mobileMode ? ' is-mobile' : ''}`}
+      className={`wf0822-panel is-attached${mobileMode ? ' is-mobile' : ''}`}
       data-theme={theme}
       aria-label="波段过滤器 0822 只读副图"
     >
+      {/* 极简单行顶栏：0822 标识 + 悬浮/摘要读数 + 静态/因果切 + 数据抽屉开关 */}
       <div className="wf0822-head">
         <div className="wf0822-title-row">
-          <span className="wf0822-title">波段过滤器 0822（只读副图）</span>
-          <span className="wf0822-badge is-scope">本机私有只读 · 不接入交易/回测</span>
-          <span className={`wf0822-badge ${apiStatus.connected ? 'is-ok' : 'is-muted'}`}>
-            增量接口：{apiStatus.statusLabel}
+          <span className="wf0822-title">
+            <i className={`wf0822-live-dot${apiStatus.connected ? ' is-on' : ''}`} title={`Webhook：${apiStatus.statusLabel}`} />
+            0822
           </span>
+          <div className="wf0822-inline-readout">
+            {inspectData ? (
+              <>
+                <span className="is-ts">{formatUtc8DateTime(inspectData.barTime).slice(5, 16)}</span>
+                {inspectData.divergenceLine != null && <span>线 <b>{inspectData.divergenceLine}</b></span>}
+                {inspectData.plot1 != null && <span className="is-up">P1 <b>{Number(inspectData.plot1).toFixed(2)}</b></span>}
+                {inspectData.plot2 != null && <span className="is-dn">P2 <b>{Number(inspectData.plot2).toFixed(2)}</b></span>}
+                {inspectData.extremeEvents?.some((e) => e.value == null) && <span className="is-warn">极值(中性)</span>}
+                {inspectData.volatilityEvents.length > 0 && <span>波动</span>}
+                {inspectData.divergenceEvents.length > 0 && (
+                  <span>背离 <b>{inspectData.divergenceEvents.map((e) => directionDisplayText(e.direction)).join('/')}</b></span>
+                )}
+                <span className="is-src">
+                  {inspectData.hasWebhookLive ? 'Webhook' : '静态'}
+                </span>
+              </>
+            ) : (
+              <>
+                {subchartModel.seam?.hasHistoryStatic && (
+                  <span>历史 <b>{subchartModel.seam.historyBarCount}</b></span>
+                )}
+                {subchartModel.seam?.hasLiveWebhook && (
+                  <span className="is-live">Webhook <b>+{subchartModel.seam.liveBarCount}</b></span>
+                )}
+                {!subchartModel.seam?.hasHistoryStatic && !subchartModel.seam?.hasLiveWebhook && (
+                  <span className="is-muted">{context.exchange} · {timeframe}</span>
+                )}
+              </>
+            )}
+          </div>
+          {isReplayLocked && !subchartModel.overlayBlocked && (
+            <span className="wf0822-micro-tag is-warn" title={`复盘因果锁定，截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)}，未知首见与未来记录已自动隔离`}>
+              复盘因果
+            </span>
+          )}
+          {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.stats.unknownStaticCount > 0 && viewMode === 'static_history' && (
+            <span className="wf0822-micro-tag" title="含未知首次可见时间的历史静态记录，不进因果复盘">
+              静态历史
+            </span>
+          )}
+          {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.seam?.hasUnverifiedVersion && viewMode === 'static_history' && (
+            <span className="wf0822-micro-tag is-warn" title="原 CSV 未含 version 列，请确认导出自 0822（不从 Plot 推断背离/预警）">
+              待核0822
+            </span>
+          )}
         </div>
+
         <div className="wf0822-head-actions">
           <div className="wf0822-seg" role="group" aria-label="视图口径切换">
             <button
@@ -1101,165 +1213,47 @@ export default function WaveFilter0822Subchart({
               disabled={isReplayLocked}
               className={!isReplayLocked && viewMode === 'static_history' ? 'active' : ''}
               onClick={() => { if (!isReplayLocked) setViewMode('static_history'); }}
-              title={isReplayLocked ? '主图复盘期间已强制锁定因果过滤，回到实时后恢复' : '展示所有匹配当前上下文的静态历史与增量记录（未知首次可见时间会显式标注）'}
+              title={isReplayLocked ? '复盘期间已锁定因果' : '历史静态 + Webhook 实时'}
             >
-              历史静态图
+              静态
             </button>
             <button
               type="button"
               className={isReplayLocked || viewMode === 'causal_only' ? 'active' : ''}
               onClick={() => setViewMode('causal_only')}
-              title="严格因果视图：禁止未知首次可见时间进入，独立校验 K 线收盘与可见时钟"
+              title="仅展示具备真实首次可见时间的因果记录"
             >
-              {isReplayLocked ? '复盘因果锁定' : '仅因果可见'}
+              {isReplayLocked ? '复盘' : '因果'}
             </button>
           </div>
           <button
             type="button"
             className={`wf0822-toggle-btn${toolsExpanded ? ' active' : ''}`}
             onClick={() => setToolsExpanded((v) => !v)}
+            title="展开本地 CSV 导入、来源设置与 Webhook 接口"
           >
-            {toolsExpanded ? '收起数据/接口面板' : '导入 / 增量 / Webhook'}
+            {toolsExpanded ? '收起' : '数据'}
           </button>
         </div>
       </div>
 
-      {/* 主图核验来源 + 0822 目标上下文条 */}
-      <div className="wf0822-ctx-bar">
-        <span className="wf0822-ctx-chip" title="当前周期实际核验的主图交易所、市场类型与完整合约">
-          主图核验：<b>{chartProvenance.label}</b>
-        </span>
-        <label className="wf0822-ctx-field">
-          <span>0822 来源</span>
-          <select
-            value={exchange}
-            onChange={(e) => {
-              userCustomizedContextRef.current = true;
-              setExchange(e.target.value);
-            }}
-            aria-label="0822 交易所来源"
-          >
-            {EXCHANGE_OPTIONS.map((ex) => (
-              <option key={ex} value={ex}>{ex}</option>
-            ))}
-          </select>
-        </label>
-        <label className="wf0822-ctx-field">
-          <span>合约</span>
-          <input
-            type="text"
-            value={tvSymbol}
-            onChange={(e) => {
-              userCustomizedContextRef.current = true;
-              setTvSymbol(e.target.value.toUpperCase());
-            }}
-            placeholder={`${chartBase}USDT.P`}
-            aria-label="0822 合约代码"
-          />
-        </label>
-        <span className="wf0822-ctx-chip">
-          周期 <b>{timeframe}</b> (interval={intervalMin})
-        </span>
-        <span className="wf0822-ctx-chip">
-          匹配 <b>{subchartModel.stats.visibleCount}</b> 条 / {subchartModel.stats.barCount} 柱
-        </span>
-        {!subchartModel.overlayBlocked && (subchartModel.seam?.hasHistoryStatic || subchartModel.seam?.hasLiveWebhook) && (
-          <span className="wf0822-ctx-chip" title="历史静态 CSV 与实时 Webhook 增量共用同一模型与去重键，中间缺口绝不插值">
-            衔接：
-            {subchartModel.seam.hasHistoryStatic
-              ? <>历史静态 <b>{subchartModel.seam.historyBarCount}</b> 柱{subchartModel.seam.historyEndBarTime ? ` (至 ${formatUtc8DateTime(subchartModel.seam.historyEndBarTime).slice(5, 16)})` : ''}</>
-              : <>无历史静态</>}
-            {' → '}
-            {subchartModel.seam.hasLiveWebhook
-              ? <>Webhook 实时 <b>+{subchartModel.seam.liveBarCount}</b> 柱</>
-              : <>待 Webhook 实时增量</>}
-          </span>
-        )}
-        {Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs) && (
-          <span className="wf0822-ctx-chip" data-testid="wf0822-visible-range">
-            视野 <b>{formatUtc8DateTime(visibleFromTs).slice(5, 16)}</b> – <b>{formatUtc8DateTime(visibleToTs).slice(5, 16)}</b>
-          </span>
-        )}
-        {subchartModel.stats.mismatchedCount > 0 && !subchartModel.overlayBlocked && (
-          <span className="wf0822-warn-chip" title="标的、来源、市场类型或周期不一致的数据已严格隔离，不会混画">
-            已隔离不一致 {subchartModel.stats.mismatchedCount} 条
-          </span>
-        )}
-        {subchartModel.stats.revisionCount > 0 && (
-          <span className="wf0822-ctx-chip" title="同槽位发生内容修正，已保留旧值与修正可见时间">
-            含修正 <b>{subchartModel.stats.revisionCount}</b> 条
-          </span>
-        )}
-      </div>
-
-      {/* 来源/合约/市场类型不一致或无法确认 -> 明确停止叠加警示条 */}
+      {/* 仅在来源不一致阻断叠加时显示单行紧凑提示与一键对齐 */}
       {subchartModel.overlayBlocked && (
-        <div className="wf0822-static-warn" role="alert">
-          <b>已停止叠加：</b>{subchartModel.blockReason}
+        <div className="wf0822-block-strip" role="alert">
+          <span className="wf0822-block-msg">{subchartModel.blockReason}</span>
           {chartProvenance.verified && (
             <button
               type="button"
-              style={{ marginLeft: 8, padding: '1px 7px', fontSize: 10.5, borderRadius: 4, border: '1px solid currentColor', background: 'transparent', color: 'inherit', cursor: 'pointer' }}
+              className="wf0822-align-btn"
               onClick={alignToChartProvenance}
             >
-              对齐主图（{chartProvenance.exchange} {chartProvenance.marketType === 'perp' ? '永续' : '现货'}）
+              对齐主图（{chartProvenance.exchange}）
             </button>
           )}
         </div>
       )}
 
-      {/* 复盘强制因果锁定提示条 */}
-      {isReplayLocked && !subchartModel.overlayBlocked && (
-        <div className="wf0822-static-warn">
-          <b>复盘因果锁定</b>（截止 {formatUtc8DateTime(replayCutoffTs).slice(5, 16)}）：已自动剔除未知首次可见、未收盘及复盘时点之后到达的记录（含未来修正）；切周期保持复盘时点，回到实时自动恢复。
-        </div>
-      )}
-
-      {/* 实时静态模式下的未知首次可见时间 / 无版本列显式标注条 */}
-      {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.stats.unknownStaticCount > 0 && viewMode === 'static_history' && (
-        <div className="wf0822-static-warn">
-          含 <b>{subchartModel.stats.unknownStaticCount}</b> 条<b>未知首次可见时间</b>历史静态记录（中间缺口不插值，严禁进入因果回放；切至「仅因果可见」或复盘自动剔除）。
-          {subchartModel.seam?.hasUnverifiedVersion && (
-            <span> · <b>版本待核实</b>：原 CSV 未带 <code>version</code> 列，请确认导出自 0822；严禁从 Plot1/Plot2 推断波动预警或背离方向。</span>
-          )}
-        </div>
-      )}
-
-      {/* 实时/复盘悬浮读数条（与主图十字线共用时间点） */}
-      <div className="wf0822-readout">
-        {inspectData ? (
-          <>
-            <span><b>{formatUtc8DateTime(inspectData.barTime).slice(5, 16)}</b></span>
-            <span>来源: <b>{inspectData.hasWebhookLive && inspectData.hasStaticHistory ? '历史静态+Webhook实时' : inspectData.hasWebhookLive ? 'Webhook 实时' : '历史静态 CSV'}</b></span>
-            {inspectData.divergenceLine != null && <span>背离线: <b>{inspectData.divergenceLine}</b></span>}
-            <span>Plot1(超买极值): <b>{inspectData.plot1 != null ? Number(inspectData.plot1).toFixed(2) : '—'}</b></span>
-            <span>Plot2(超卖极值): <b>{inspectData.plot2 != null ? Number(inspectData.plot2).toFixed(2) : '—'}</b></span>
-            {inspectData.extremeEvents?.length > 0 && (
-              <span>极值事件: <b>{inspectData.extremeEvents.map((e) => (e.value != null ? e.value : '无数值(中性)')).join(' / ')}</b></span>
-            )}
-            <span>波动预警: <b>{inspectData.volatilityEvents.length ? '原始事件触发' : '无'}</b></span>
-            <span>
-              顶底背离:{' '}
-              <b>
-                {inspectData.divergenceEvents.length
-                  ? inspectData.divergenceEvents.map((e) => directionDisplayText(e.direction)).join(' / ')
-                  : '无'}
-              </b>
-            </span>
-            <span>
-              首次可见:{' '}
-              <b>{inspectData.latestFirstSeenAt ? formatUtc8DateTime(inspectData.latestFirstSeenAt).slice(5) : '未知（仅历史静态）'}</b>
-            </span>
-            {inspectData.hasRevision && <span><b>[含修正]</b></span>}
-          </>
-        ) : (
-          <span className="wf0822-readout-hint">
-            图例：红/绿极值柱=Plot1(超买)/Plot2(超卖，缺口不插值、不推断背离) · 蓝点=Webhook 实时增量 · 琥珀菱形=无数值极值事件 · 灰阶梯=背离线 · 灰影=原始波动预警 · 深灰气泡=原始顶底背离（方向未知显示中性）
-          </span>
-        )}
-      </div>
-
-      {/* 副图 Canvas（与主图共用横坐标，支持鼠标与触屏检查） */}
+      {/* 副图 Canvas（与主图严格共享横坐标与右价格轴，无缝衔接） */}
       <div className="wf0822-canvas-wrap" ref={wrapRef}>
         <canvas
           ref={canvasRef}
@@ -1269,14 +1263,62 @@ export default function WaveFilter0822Subchart({
         />
       </div>
 
-      {/* 可展开的数据导入 / 本地增量追加 / 同源只读 Webhook 面板 */}
+      {/* 可展开的数据 / 来源 / Webhook 抽屉（收起时主界面零冗余文字） */}
       {toolsExpanded && (
         <div className="wf0822-tools">
+          <div className="wf0822-ctx-bar">
+            <span className="wf0822-ctx-chip" title="当前周期主图实际来源">
+              主图 <b>{chartProvenance.label}</b>
+            </span>
+            <label className="wf0822-ctx-field">
+              <span>0822</span>
+              <select
+                value={exchange}
+                onChange={(e) => {
+                  userCustomizedContextRef.current = true;
+                  setExchange(e.target.value);
+                }}
+                aria-label="0822 交易所来源"
+              >
+                {EXCHANGE_OPTIONS.map((ex) => (
+                  <option key={ex} value={ex}>{ex}</option>
+                ))}
+              </select>
+            </label>
+            <label className="wf0822-ctx-field">
+              <span>合约</span>
+              <input
+                type="text"
+                value={tvSymbol}
+                onChange={(e) => {
+                  userCustomizedContextRef.current = true;
+                  setTvSymbol(e.target.value.toUpperCase());
+                }}
+                placeholder={`${chartBase}USDT.P`}
+                aria-label="0822 合约代码"
+              />
+            </label>
+            <span className="wf0822-ctx-chip">
+              匹配 <b>{subchartModel.stats.visibleCount}</b> / {subchartModel.stats.barCount} 柱
+            </span>
+            {Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs) && (
+              <span className="wf0822-ctx-chip" data-testid="wf0822-visible-range">
+                {formatUtc8DateTime(visibleFromTs).slice(5, 16)} – {formatUtc8DateTime(visibleToTs).slice(5, 16)}
+              </span>
+            )}
+            {subchartModel.stats.mismatchedCount > 0 && !subchartModel.overlayBlocked && (
+              <span className="wf0822-warn-chip">隔离 {subchartModel.stats.mismatchedCount}</span>
+            )}
+            {subchartModel.stats.revisionCount > 0 && (
+              <span className="wf0822-ctx-chip">修正 <b>{subchartModel.stats.revisionCount}</b></span>
+            )}
+          </div>
+
           <div className="wf0822-tool-tabs" role="tablist">
             {[
-              ['import', '本地 CSV/JSON 导入'],
-              ['append', '本地增量测试追加'],
-              ['webhook', '只读增量接口 (/api/tv-events)'],
+              ['import', 'CSV / JSON 导入'],
+              ['webhook', `Webhook (${apiStatus.connected ? '已连' : '未连'})`],
+              ['append', '增量测试'],
             ].map(([id, label]) => (
               <button
                 key={id}

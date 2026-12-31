@@ -3312,7 +3312,13 @@ export default function CryptoKlinePanel({
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
                     ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
-                    ['副图波段过滤器 0822 (只读)', showWave0822, () => setShowWave0822((v) => !v)],
+                    ['副图波段过滤器 0822 (替换副图)', showWave0822, () => {
+                      setShowWave0822((prev) => {
+                        const next = !prev;
+                        setShowOsc(!next);
+                        return next;
+                      });
+                    }],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
                   ].filter(Boolean).map(([label, on, toggle, disabled, disabledTip]) => (
                     <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? disabledTip : undefined}>
@@ -3330,7 +3336,7 @@ export default function CryptoKlinePanel({
           </div>
         </div>
 
-        <div className="crypto-chart-stage" style={{ minHeight: resolvedChartHeight }}>
+        <div className={`crypto-chart-stage${showWave0822 ? ' has-attached-0822' : ''}`} style={{ minHeight: resolvedChartHeight }}>
           {!activeTfObj?.candles?.length ? (
             <div className="crypto-chart-empty" style={{ height: resolvedChartHeight }}>
               {loadingSym === symbol ? `正在拉取 ${symbol} 多周期实时 K 线（4H / 1H / 15m / 5m）…` : `点击上方币种加载 ${symbol} 交互式 K 线`}
@@ -3616,6 +3622,21 @@ export default function CryptoKlinePanel({
           />
         </div>
 
+        {showWave0822 && (
+          <WaveFilter0822Subchart
+            candles={activeTfObj?.candles || []}
+            timeframe={timeframe}
+            symbol={symbol}
+            activePayload={activePayload}
+            theme={theme}
+            mobileMode={mobileMode}
+            visibleTimeRange={visibleTimeRange}
+            mainChartApiRef={chartApiRef}
+            crosshairBarTime={crosshairBarTime}
+            replayCutoffTs={isWatchReplay ? (selectedWatch?.startTime ?? selectedWatch?.time ?? null) : null}
+          />
+        )}
+
         {/* 上下方最近 4H 关键位与距离栏（实时区分现价/已收15m极值/已收15m收盘；历史观察时切为复盘清单+回到实时） */}
         {showKeyLevels && (codedDisplayMajor4h.length > 0 || codedDisplayB4h.length > 0) && (
           <div className={`crypto-nearest-bar${isWatchReplay ? ' is-replay' : ''}${isTieredView ? ' is-tiered-view' : ''}`} aria-label="4H 关键位与距离栏">
@@ -3813,21 +3834,6 @@ export default function CryptoKlinePanel({
             visibleTimeRange={visibleTimeRange}
             fullDisplayCount={displayCountRef.current || activeTfObj.candles.length}
             onSelectBarIndex={panChartToDisplayIndex}
-          />
-        )}
-
-        {showWave0822 && (
-          <WaveFilter0822Subchart
-            candles={activeTfObj?.candles || []}
-            timeframe={timeframe}
-            symbol={symbol}
-            activePayload={activePayload}
-            theme={theme}
-            mobileMode={mobileMode}
-            visibleTimeRange={visibleTimeRange}
-            mainChartApiRef={chartApiRef}
-            crosshairBarTime={crosshairBarTime}
-            replayCutoffTs={isWatchReplay ? (selectedWatch?.startTime ?? selectedWatch?.time ?? null) : null}
           />
         )}
 
