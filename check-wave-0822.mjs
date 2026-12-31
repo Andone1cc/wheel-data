@@ -793,6 +793,33 @@ const utc8 = (iso) => Math.floor(Date.parse(iso) / 1000);
   );
   assert.equal(causalSeam.excludedUnknownFirstSeen.length, 3, '因果视图必须剔除全部未知 firstSeenAt 的历史静态 Plot');
   assert.equal(causalSeam.points.length, 3, '因果视图仅展示带真实 firstSeenAt 的 3 根 Webhook 实时柱');
+
+  // 13d) 显式开启 allowCrossExchangePerp：允许同币种永续间跨所时间轴对照并显式标 crossExchangeRef=true，仍严格阻断现货
+  const provOkxPerp15 = resolveActiveChartProvenance(
+    { symbol: 'BTC', sourceByTf: { '15m': 'OKX Swap (BTC-USDT-SWAP)' }, timeframes: { '15m': [{ time: whBar1 }] } },
+    '15m',
+    'BTC'
+  );
+  const provBinSpot15 = resolveActiveChartProvenance(
+    { symbol: 'BTC', sourceByTf: { '15m': 'Binance (BTCUSDT)' }, timeframes: { '15m': [{ time: whBar1 }] } },
+    '15m',
+    'BTC'
+  );
+  const crossAllowed = buildWave0822SubchartModel(
+    combined.records,
+    { chartSymbol: 'BTC', exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15 },
+    { mode: 'static_history', liveNowTs: whBar3 + 1000, lastClosedBarCloseTs: whBar3 + 900, chartProvenance: provOkxPerp15, allowCrossExchangePerp: true }
+  );
+  assert.equal(crossAllowed.overlayBlocked, false, '显式开启跨所永续对照时允许 BINANCE 永续对齐 OKX 永续时间轴');
+  assert.equal(crossAllowed.crossExchangeRef, true, '跨所对照必须显式返回 crossExchangeRef=true');
+  assert.equal(crossAllowed.points.length, 6);
+
+  const crossSpotBlocked = buildWave0822SubchartModel(
+    combined.records,
+    { chartSymbol: 'BTC', exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15 },
+    { mode: 'static_history', liveNowTs: whBar3 + 1000, lastClosedBarCloseTs: whBar3 + 900, chartProvenance: provBinSpot15, allowCrossExchangePerp: true }
+  );
+  assert.equal(crossSpotBlocked.overlayBlocked, true, '即使开启跨所永续对照，现货主图仍必须严禁叠加永续 0822');
 }
 
-console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、稀疏 Plot(time_utc8) 与 Webhook 实时衔接、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');
+console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、稀疏 Plot(time_utc8) 与 Webhook 实时衔接、跨所永续对照守卫、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');

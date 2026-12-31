@@ -279,21 +279,27 @@ export function resolveActiveChartProvenance(payload, timeframe, chartSymbol = '
 }
 
 /**
- * 核对一条记录或目标上下文与当前主图已核验来源是否 4 维完全一致（交易所 + 完整合约 + 市场类型 + 周期）
+ * 核对一条记录或目标上下文与当前主图已核验来源是否 4 维完全一致（交易所 + 完整合约 + 市场类型 + 周期）。
+ * 仅当用户显式开启 allowCrossExchangePerp=true 且双方均为同币种永续合约（perp）与同周期时，
+ * 才允许跨所时间轴只读对照（仍严格禁止现货与永续混配，且返回 crossExchangeRef=true 强制标注）。
  */
-export function checkProvenanceMatch(chartProv, target) {
+export function checkProvenanceMatch(chartProv, target, options = {}) {
   if (!chartProv || !chartProv.verified) {
     return {
       ok: false,
+      crossExchangeRef: false,
       reasons: [chartProv?.reason || '当前周期主图来源无法确认'],
     };
   }
+  const allowCrossEx = Boolean(options?.allowCrossExchangePerp);
   const ex = normUpper(target?.exchange);
   const iv = normalizeIntervalMin(target?.interval);
   const spec = parseContractSpec(target?.symbol || target?.contract || '', target?.marketType || '');
   const reasons = [];
+  const bothPerp = chartProv.marketType === 'perp' && spec.marketType === 'perp';
+  const crossExchangeRef = Boolean(allowCrossEx && bothPerp && ex && ex !== chartProv.exchange);
 
-  if (!ex || ex !== chartProv.exchange) {
+  if (!ex || (!crossExchangeRef && ex !== chartProv.exchange)) {
     reasons.push(`交易所不一致（主图 ${chartProv.exchange} vs 0822 ${ex || '空'}）`);
   }
   if (!spec.marketType || spec.marketType === 'unknown' || spec.marketType !== chartProv.marketType) {
@@ -307,7 +313,7 @@ export function checkProvenanceMatch(chartProv, target) {
   if (!iv || iv !== chartProv.interval) {
     reasons.push(`周期不一致（主图 ${chartProv.interval}m vs 0822 ${iv ?? '空'}m）`);
   }
-  return { ok: reasons.length === 0, reasons };
+  return { ok: reasons.length === 0, crossExchangeRef: reasons.length === 0 && crossExchangeRef, reasons };
 }
 
 export function normalizeDirection(raw) {
@@ -1202,7 +1208,7 @@ export function parseWave0822JsonEvents(rawInput, defaults = {}) {
 /**
  * 严格按上下文（并优先按主图已核验来源 chartProvenance）过滤记录，不一致一律隔离
  */
-export function filterWave0822ByContext(records = [], context = {}, chartProvenance = null) {
+export function filterWave0822ByContext(records = [], context = {}, chartProvenance = null, options = {}) {
   const chartBase = extractBaseSymbol(context.chartSymbol);
   const targetExchange = normUpper(context.exchange);
   const targetSymbol = normUpper(context.symbol);
@@ -1215,7 +1221,7 @@ export function filterWave0822ByContext(records = [], context = {}, chartProvena
   for (const r of records || []) {
     const reasons = [];
     if (chartProvenance) {
-      const pm = checkProvenanceMatch(chartProvenance, r);
+      const pm = checkProvenanceMatch(chartProvenance, r, options);
       if (!pm.ok) reasons.push(...pm.reasons);
     } else {
       if (chartBase && r.baseSymbol !== chartBase) reasons.push(`标的(${r.baseSymbol}!=${chartBase})`);
@@ -1279,6 +1285,7 @@ function checkRecordVisibility(r, { effectiveMode, isReplayLocked, replayCutoffT
  */
 export function buildWave0822SubchartModel(allRecords = [], context = {}, options = {}) {
   const chartProvenance = options.chartProvenance || null;
+  const allowCrossExchangePerp = Boolean(options.allowCrossExchangePerp);
   const replayCutoffTs = Number.isFinite(options.replayCutoffTs)
     ? options.replayCutoffTs
     : (Number.isFinite(options.asOf) && options.mode === 'causal_only' && options.liveNowTs == null ? options.asOf : null);
@@ -1292,15 +1299,18 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
   // 若提供主图来源核验对象，先检查主图本身来源是否可确认、以及面板配置是否与主图一致
   let overlayBlocked = false;
   let blockReason = null;
+  let crossExchangeRef = false;
   if (chartProvenance) {
     if (!chartProvenance.verified) {
       overlayBlocked = true;
       blockReason = chartProvenance.reason;
     } else {
-      const ctxCheck = checkProvenanceMatch(chartProvenance, context);
+      const ctxCheck = checkProvenanceMatch(chartProvenance, context, { allowCrossExchangePerp });
       if (!ctxCheck.ok) {
         overlayBlocked = true;
         blockReason = `${ctxCheck.reasons.join('；')}，已停止叠加`;
+      } else {
+        crossExchangeRef = Boolean(ctxCheck.crossExchangeRef);
       }
     }
   }
@@ -1311,6 +1321,7 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
       isReplayLocked,
       replayCutoffTs,
       overlayBlocked: true,
+      crossExchangeRef: false,
       blockReason,
       points: [],
       visibleRecords: [],
@@ -1347,7 +1358,7 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
     };
   }
 
-  const { matched, mismatched } = filterWave0822ByContext(allRecords, context, chartProvenance);
+  const { matched, mismatched } = filterWave0822ByContext(allRecords, context, chartProvenance, { allowCrossExchangePerp });
 
   const excludedUnknownFirstSeen = [];
   const excludedAfterAsOf = [];
@@ -1503,6 +1514,7 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
     isReplayLocked,
     replayCutoffTs,
     overlayBlocked: false,
+    crossExchangeRef,
     blockReason: null,
     points,
     visibleRecords: visible,

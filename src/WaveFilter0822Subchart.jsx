@@ -203,6 +203,8 @@ export default function WaveFilter0822Subchart({
     interval: intervalMin,
   }), [chartBase, exchange, tvSymbol, intervalMin]);
 
+  const [allowCrossExchangePerp, setAllowCrossExchangePerp] = useState(false);
+
   const isReplayLocked = Number.isFinite(replayCutoffTs);
 
   const subchartModel = useMemo(
@@ -212,8 +214,9 @@ export default function WaveFilter0822Subchart({
       liveNowTs,
       lastClosedBarCloseTs,
       chartProvenance,
+      allowCrossExchangePerp,
     }),
-    [records, context, viewMode, isReplayLocked, replayCutoffTs, liveNowTs, lastClosedBarCloseTs, chartProvenance]
+    [records, context, viewMode, isReplayLocked, replayCutoffTs, liveNowTs, lastClosedBarCloseTs, chartProvenance, allowCrossExchangePerp]
   );
 
   const apiUrlPreview = useMemo(
@@ -1199,6 +1202,11 @@ export default function WaveFilter0822Subchart({
               静态历史
             </span>
           )}
+          {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.crossExchangeRef && (
+            <span className="wf0822-micro-tag is-warn" title={`跨所时间轴只读对照：主图 ${chartProvenance.exchange} 永续 ↔ 0822 ${context.exchange} 永续（非同源价格）`}>
+              跨所 {context.exchange}↔{chartProvenance.exchange}
+            </span>
+          )}
           {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.seam?.hasUnverifiedVersion && viewMode === 'static_history' && (
             <span className="wf0822-micro-tag is-warn" title="原 CSV 未含 version 列，请确认导出自 0822（不从 Plot 推断背离/预警）">
               待核0822
@@ -1241,15 +1249,30 @@ export default function WaveFilter0822Subchart({
       {subchartModel.overlayBlocked && (
         <div className="wf0822-block-strip" role="alert">
           <span className="wf0822-block-msg">{subchartModel.blockReason}</span>
-          {chartProvenance.verified && (
-            <button
-              type="button"
-              className="wf0822-align-btn"
-              onClick={alignToChartProvenance}
-            >
-              对齐主图（{chartProvenance.exchange}）
-            </button>
-          )}
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            {chartProvenance.verified && chartProvenance.marketType === 'perp' && context.exchange !== chartProvenance.exchange && (
+              <button
+                type="button"
+                className="wf0822-align-btn"
+                onClick={() => setAllowCrossExchangePerp(true)}
+                title="仅同币种永续间按时间轴只读对照，显式标注跨所来源"
+              >
+                跨所时间轴对照
+              </button>
+            )}
+            {chartProvenance.verified && (
+              <button
+                type="button"
+                className="wf0822-align-btn"
+                onClick={() => {
+                  setAllowCrossExchangePerp(false);
+                  alignToChartProvenance();
+                }}
+              >
+                对齐主图（{chartProvenance.exchange}）
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1441,7 +1464,22 @@ export default function WaveFilter0822Subchart({
                 同源只读增量入口（对接 #8 服务端 <code>/api/tv-events</code>，不接入交易或回测）。默认关闭，需手动启用后才会携带现有页面私密认证 Bearer 发起请求，与本机导入的历史 Plot 无缝合并去重（缺口不插值）。
               </div>
               <div className="wf0822-static-warn">
-                <b>联调来源边界：</b>#8 服务端仅接收 <b>BINANCE 永续（BTCUSDT.P · 5/15/60/240m）</b>；当前主图由 <code>/api/crypto-klines</code> 提供 <b>{chartProvenance.label}</b>（Binance 实时永续 REST 接口受区域 451 限制未接入主图）。按严格同源隔离原则，<b>绝不把 OKX 永续或 Binance 现货冒充为 Binance 永续</b>；主图非 BINANCE 永续时将阻止跨所叠加，同源场景下可直接使用与主图一致的本地 CSV/JSON 导入与增量测试。
+                <b>联调来源边界：</b>#8 服务端仅接收 <b>BINANCE 永续（BTCUSDT.P · 5/15/60/240m）</b>；当前主图由 <code>/api/crypto-klines</code> 提供 <b>{chartProvenance.label}</b>。默认严守同源隔离；若主图为同币种永续（如 OKX 永续），可手动启用「跨所时间轴对照」并显式标注 <code>跨所</code> 查看实时 Webhook（绝不混配现货）。
+                {chartBase === 'BTC' && chartProvenance.verified && chartProvenance.marketType === 'perp' && (context.exchange !== 'BINANCE' || !allowCrossExchangePerp) && chartProvenance.exchange !== 'BINANCE' && (
+                  <button
+                    type="button"
+                    className="wf0822-align-btn"
+                    style={{ marginLeft: 8 }}
+                    onClick={() => {
+                      userCustomizedContextRef.current = true;
+                      setExchange('BINANCE');
+                      setTvSymbol('BTCUSDT.P');
+                      setAllowCrossExchangePerp(true);
+                    }}
+                  >
+                    一键对接 #8（BINANCE BTCUSDT.P 跨所对照）
+                  </button>
+                )}
               </div>
               <div className="wf0822-webhook-row">
                 <label className="wf0822-switch">
