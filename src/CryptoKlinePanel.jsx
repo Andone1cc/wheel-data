@@ -390,7 +390,7 @@ async function fetchCryptoKlines(
 
   const buildUrl = (retryTag = 0) => {
     const q = new URLSearchParams({
-      snapshot: '2', // 避免复用无分周期时间的旧 CDN 响应
+      snapshot: '3', // 避免复用无逐周期 fetchedAtByTf / sourceByTf 的旧 CDN 响应
       symbol: sym,
       intervals: intervals.join(','),
       compact: '1',

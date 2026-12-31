@@ -1,18 +1,15 @@
 # 当前进度
 
-最后更新：2026-12-30 · Gemini
+最后更新：2026-12-31 · Gemini
 
-## 进行中：QUANT-04（PR #9，分支 `gemini/quant-04-shadow`，基线 `8f052bd`，`Refs #7`，已完成 Codex 首轮全部 7 项返工，待复验）
+## 进行中：QUANT-04（PR #9，分支 `gemini/quant-04-shadow`，已合并最新 `origin/main` `c467b8e`，`Refs #7`，已完成 Codex 二轮复验返工，待三轮复验）
 - **第一阶段（PR #9 纯净交付）：「波段过滤器 0822 只读副图」**
-  - 完成 Codex PR #9 首轮验收全部 5 项 P1 + 2 项 P2 修复：
-    1. 主图复盘期间强制因果锁定（`replayCutoffTs` 统一裁剪图形、计数、悬浮读数和明细，切周期保持、回实时恢复）；
-    2. 统一 `fromTime/toTime` 并共用主图 `timeScale.timeToCoordinate(barTime)` 横坐标与十字线联动，无交集留空；
-    3. 核对当前周期实际交易所、完整合约、市场类型（严格区分 `spot` vs `perp`）与周期，缺少 `sourceByTf` 或不一致时停止叠加（`overlayBlocked`）；
-    4. 分离实时可见时钟 `liveNowTs` 与复盘截止时间，独立校验 K 线收盘与首次可见时间（覆盖仅已收/含未收/迟到/重连）；
-    5. CSV 显式校验 `version`（冲突如 `0112` 整行拒收并报行号）且拦截纯 OHLC 文件；
-    6. 区分完全重复与内容修正冲突，保留旧值与修正可见时间，确保修正前复盘不变；
-    7. 阈值线按 `buildContiguousThresholdSegments` 遇缺口断开，禁止补齐首尾无数据区间。
-  - **预留给 Codex 的只读增量接口入口**：前端仅在用户手动启用后调用同源只读 `GET /api/tv-events?symbol=BTCUSDT.P&interval=15&exchange=BINANCE`（周期用分钟数字 `5/15/60/240`，复用页面现有 `whl-cloud-pwd` Bearer 凭证，无权限/未配置/来源阻断均显示「未连接」）。**本 PR 未改 `api/*`、`vercel.json`、`src/cryptoQuant.js`、冻结归档或生产提醒**。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 10 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
+  - 完成 Codex PR #9 首轮 7 项与二轮 3 项返工：
+    1. **二轮 P1 #1（多周期 API `sourceByTf` 透传与端到端回归）**：`api/data.js` 只读 `/api/crypto-klines` 逐周期返回实际 `sourceByTf`（前端升 `snapshot=3` 避开旧 CDN 缓存），并在 `check-wave-0822.mjs` 新增真实 `api/data.js` 处理器（`15m/1h/4h` 全 OKX 与 `4h/1h=OKX, 15m=Binance Spot` 混合回退）→ `mergeKlines` → `resolveActiveChartProvenance` → 0822 副图全链路集成测试；
+    2. **二轮 P1 #2（`mergeKlines` 跨源切换丢弃旧前缀）**：`src/cryptoSnapshot.mjs` 新增 `canonicalKlineSourceIdentity`，仅在同一交易所+同市场类型+同合约（或双方无元数据）时保留已收盘旧前缀，跨源（OKX 永续 → Binance 现货）或跨市场（OKX 永续 → OKX 现货）切换时强制丢弃旧前缀，补齐 2 旧柱 + 1 新柱回归测试；
+    3. **二轮联调边界（#8 `BINANCE BTCUSDT.P` vs 主图行情源）**：已合入 `origin/main` `c467b8e`（含 Codex #8 `server/tvEvents.cjs`）；实测 `https://fapi.binance.com/fapi/v1/klines` 返回 CloudFront `HTTP/2 451` 区域拦截，服务端主图继续使用 OKX 永续优先 + Binance 现货回退；UI Webhook 面板与 [docs/QUANT-04.md](docs/QUANT-04.md) 明确告知 #8（仅接收 `BINANCE BTCUSDT.P` `5/15/60/240m`）与主图（OKX 永续 / Binance 现货）的严格同源隔离边界，绝不冒充永续叠加。
+    4. 首轮全部 7 项（复盘强制因果锁、主副图同坐标视野、四维来源硬阻断、实时双时钟、CSV `version` 与纯 OHLC 拒收、修正冲突保留旧值、阈值缺口断开）保持通过。
+  - **严格守边界**：**未改 `vercel.json`、`server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档、策略手册或生产提醒**；`api/data.js` 仅追加 3 行只读 `sourceByTf` 元数据。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 12 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
 - **第二阶段（已拆离至独立分支 `wip/gemini-quant-04-stage2`，已从 PR #9 移出）**：#7 原多周期叠 Buff 离线实验留档，待第一阶段验收后另行评估并严格隔离外部 TV 数据入口。
 
 ## 最新改动（`main`，继 PR #6 `4e51259` 合入后）

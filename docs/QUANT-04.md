@@ -1,12 +1,12 @@
 # QUANT-04 · 第一阶段「波段过滤器 0822 只读副图」设计与交接说明
 
 - **关联任务**：`Refs #7`（本 PR 纯净交付第一阶段「波段过滤器 0822 只读副图」与只读增量前端入口；#7 原第二阶段多周期叠 Buff 离线实验已拆至独立分支 `wip/gemini-quant-04-stage2`，不纳入本 PR 验收）
-- **开发分支**：`gemini/quant-04-shadow`（基线 `origin/main` `8f052bd`）
+- **开发分支**：`gemini/quant-04-shadow`（已合并最新 `origin/main` `c467b8e`，含 #8 `/api/tv-events` 接收端）
 - **边界声明**：
   1. 仅展示用户合法授权、自有或获许可的本机导出或只读增量数据；**严禁公布或提交原始数据与私人凭证**。
   2. **不声称复刻或逆向任何私有指标算法**；页面只忠实渲染输入数据中的原始字段，严禁根据超买/超卖阈值反推或猜测「波动预警」或「顶底背离」。
   3. **严禁接入交易、开单决策、评分、仓位、回测、警报推送或生产写入**。
-  4. **未改动 `api/*`、`vercel.json`、`src/cryptoQuant.js`、冻结归档或策略手册**；默认关闭，开启前对桌面端与移动端零 UI 改动、零额外网络请求。
+  4. **未改动 `vercel.json`、`server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档或策略手册**；`api/data.js` 仅在只读 `/api/crypto-klines` 响应中补充逐周期来源字段 `sourceByTf`（3 行纯元数据补充，不改行情源、缓存或任何写路径）；副图默认关闭，开启前对桌面端与移动端零 UI 改动、零额外网络请求。
 
 ---
 
@@ -15,9 +15,9 @@
 | 模块 | 路径 | 职责 |
 | --- | --- | --- |
 | 统一模型 / 解析 / 去重与修正 / 来源核验 / 只读客户端 | `src/waveFilter0822.js` | 统一记录结构、双同名 `Plot` 与 `version` CSV 解析、纯 OHLC 拦截、完全重复 vs 内容修正分离保留、逐周期交易所/完整合约/市场类型（spot/perp）硬校验、复盘因果锁与实时双时钟、阈值缺口分段、同源 `GET /api/tv-events` 客户端 |
-| 只读副图组件与样式 | `src/WaveFilter0822Subchart.jsx`、`src/waveFilter0822.css` | 桌面与移动端（375/393px）深浅色自适应副图：对齐 TV 视觉（灰阶梯线、灰实线阈值遇缺口断开、从上下边界向外生长的红/绿双 `Plot` 色柱、波动预警灰影、深灰尖角气泡背离标）、与主图共用横坐标（`timeToCoordinate`）、复盘强制因果锁、来源不一致停止叠加、本地导入/增量追加/手动 Webhook |
-| 主图可选接入与坐标/来源同步 | `src/CryptoKlinePanel.jsx`、`src/cryptoSnapshot.mjs` | `图层 → 副图波段过滤器 0822 (只读)`（默认关闭）；记录逐周期 `sourceByTf`（不以多周期汇总 `source` 猜测单周期）、同步主图视野（`fromTime/toTime/fromLogical/toLogical/displayTotal/rightAxisWidth`）、十字线与复盘截止时点 |
-| 自动化专项测试 | `check-wave-0822.mjs`（接入 `check-trades.mjs`） | 10 组离线断言，完整覆盖双同名 `Plot`、禁止猜背离、复盘强制因果锁、主副图视野切片、逐周期来源与现货/永续阻断、实时双时钟（已收/未收/迟到/重连）、CSV 版本与纯 OHLC 拒收、修正冲突与修正前复盘不变、阈值缺口断开与 `/api/tv-events` 契约 |
+| 只读副图组件与样式 | `src/WaveFilter0822Subchart.jsx`、`src/waveFilter0822.css` | 桌面与移动端（375/393px）深浅色自适应副图：对齐 TV 视觉（灰阶梯线、灰实线阈值遇缺口断开、从上下边界向外生长的红/绿双 `Plot` 色柱、波动预警灰影、深灰尖角气泡背离标）、与主图共用横坐标（`timeToCoordinate`）、复盘强制因果锁、来源不一致停止叠加、本地导入/增量追加/手动 Webhook 与 #8 来源边界明示 |
+| 主图只读来源透传与归并隔离 | `api/data.js`、`src/cryptoSnapshot.mjs`、`src/CryptoKlinePanel.jsx` | `/api/crypto-klines` 逐周期返回 `sourceByTf`（前端升 `snapshot=3` 避开旧 CDN 缓存）；`mergeKlines` 仅在同一交易所+同市场类型+同合约时保留已收盘旧前缀，跨源/跨市场切换（如 OKX 永续 → Binance 现货、OKX 永续 → OKX 现货）一律丢弃旧前缀；`图层 → 副图波段过滤器 0822 (只读)`（默认关闭），同步主图视野、十字线与复盘截止时点 |
+| 自动化专项测试 | `check-wave-0822.mjs`（接入 `check-trades.mjs`） | 12 组离线与端到端断言，完整覆盖双同名 `Plot`、禁止猜背离、复盘强制因果锁、主副图视野切片、逐周期来源与现货/永续阻断、实时双时钟、CSV 版本与纯 OHLC 拒收、修正冲突与修正前复盘不变、阈值缺口断开、`mergeKlines` 跨源丢弃旧前缀、以及真实 `api/data.js` `/api/crypto-klines`（`15m/1h/4h` + 混合回退）→ `mergeKlines` → 0822 副图全链路与 `/api/tv-events` 联调边界 |
 
 ---
 
@@ -53,14 +53,15 @@
   - 同槽位（`exchange|symbol|interval|version|kind|barTime`）+ 同 `firstSeenAt` + 同内容签名 -> 记为完全重复（`duplicates++`），幂等忽略；
   - 同槽位但内容不同（例如背离线 `42 → 35`）-> 记为内容修正（`revisions++`），**保留旧记录不变**，追加带明确修正可见时间 `revisionSeenAt` 与 `previousValue` 的新版本；修正前的复盘视图仍稳定返回旧值 `42`，修正后返回新值 `35` 并展示修正审计信息。
 - **四维来源核验与硬阻断**：
+  - `/api/crypto-klines` 现已逐周期返回真实 `sourceByTf`（前端升至 `snapshot=3` 防止复用无 `sourceByTf` 的旧 CDN 缓存）；`mergeKlines` 仅在同一交易所 + 同一市场类型 + 同一合约时保留已收盘旧前缀，跨源（OKX 永续 → Binance 现货）或跨市场（OKX 永续 → OKX 现货）切换时一律丢弃旧前缀，杜绝旧 K 线被贴上新来源标签。
   - 通过 `resolveActiveChartProvenance` 核验当前周期的 **实际交易所 + 完整合约 + 市场类型（`perp` / `spot`）+ 周期**（多周期载荷若缺少 `sourceByTf` 仅含汇总 `source`，严禁猜测；Binance `/api/v3/klines` 现货回退严格识别为 `spot`，绝不与永续 `BTCUSDT.P` 混配）。
   - 来源无法确认或任一维度不一致时，立即 **停止叠加**（`overlayBlocked = true`，匹配数归零、画布停画并明示原因与一键对齐主图入口）。
 
 ---
 
-## 4. 预留给 Codex 的只读增量接口契约（`GET /api/tv-events`）
+## 4. 与 #8（`GET /api/tv-events`）的只读对接与联调边界
 
-> 本 PR 严守分工：**不写后端、不改 `api/*`、不改 `vercel.json`**。以下契约供 Codex 实现 Webhook 接收端与只读查询端直接对接。
+> 本 PR 严守分工：**不写 Webhook 后端逻辑、不改 `server/tvEvents.cjs`、不改 `vercel.json`**（`api/data.js` 仅在只读 `/api/crypto-klines` 补充逐周期 `sourceByTf` 元数据）。`gemini/quant-04-shadow` 已合并包含 #8 的 `origin/main`（`c467b8e`）。
 
 ### 4.1 请求规范
 - **触发时机**：默认关闭；仅当用户同时开启「副图波段过滤器 0822」**且**在面板中手动勾选「手动启用同源只读 `GET /api/tv-events`」后才发起请求（并每 30 秒只读刷新一次，支持手动点击「立即拉取一次」）。
@@ -80,7 +81,7 @@
     {
       "exchange": "BINANCE",
       "symbol": "BTCUSDT.P",
-      "interval": 15,
+      "interval": "15",
       "version": "0822",
       "kind": "extreme",
       "direction": "unknown",
@@ -98,18 +99,26 @@
 - `value`：有限数值或 `null`
 - **无权限 / 未配置降级**：收到 `401 / 403 / 404 / 405 / 501 / 503`、非 JSON 回退或网络异常时，前端一律优雅显示 **`未连接`** 与简明原因，不崩页、不污染图表。
 
+### 4.3 与 #8 的实测联调边界（重要）
+- **#8 接收范围**：`server/tvEvents.cjs` 当前仅接收 `exchange=BINANCE`、`symbol=BTCUSDT.P`、`interval ∈ {5, 15, 60, 240}`。
+- **主图实际行情源**：`/api/crypto-klines` 优先拉取 **OKX 永续（`BTC-USDT-SWAP`）**，失败时按 Hyperliquid → Binance **现货**（`data-api.binance.vision/api/v3/klines`）回退；经实测 `https://fapi.binance.com/fapi/v1/klines` 在云端返回 CloudFront **`HTTP/2 451`** 区域限制，无法直接作为 Vercel 服务端主图行情源。
+- **严格隔离结论**：
+  - 当主图为 `OKX Swap (BTC-USDT-SWAP)` 时，同源 OKX 永续本地 CSV/JSON 与本地增量记录在 `15m / 1h / 4h` 全部通过逐周期 `sourceByTf` 校验并正常叠加；
+  - 若拉取 #8 的 `BINANCE BTCUSDT.P` 事件，或主图某周期回退为 Binance 现货（`Binance (BTCUSDT)`），副图会**严格停止叠加**并明确展示原因，**绝不把 OKX 永续或 Binance 现货冒充为 Binance 永续**；
+  - 后续若需真正同源联调实时 Webhook，有两条合规路径：（a）后端在可控网络环境接入可核验的 Binance UM 永续主图源，或（b）在 #8 接收端扩展同源 `OKX BTC-USDT-SWAP`（需另行评审，不在本 PR 擅自放开）。
+
 ---
 
 ## 5. 历史与实时数据缺口（明确限制）
 
 1. **历史 CSV 缺少真实首次可见时间（`firstSeenAt`）**：TradingView 导出的历史 CSV 仅含柱开盘 `time` 与终态数值，无法证明某背离/预警文字是在柱内、收盘当下还是延后若干柱才固定出现，因此历史导入默认记为 `unknown_static_history`，只能用于历史静态核对，**不得进入因果回放或收益评估**。
 2. **历史 CSV 与实时 Webhook 覆盖范围不连续**：实时 Webhook 只能从接收端部署启用之后开始沉淀事件（无法自动补齐历史），且可能受 TradingView 警报触发延迟、网络抖动或服务端限流导致 `firstSeenAt > barCloseTs` 或漏包；界面会逐条展示 `firstSeenAt` 与相对收盘延迟（`+Xs`），不做回填。
-3. **跨交易所时间轴差异**：现行在线 K 线接口 `/api/crypto-klines` 优先拉取 OKX 永续，而用户 TradingView 图表常使用 `BINANCE:BTCUSDT.P`；两者存在微小价差与个别插针差异，跨所仅作同时间戳静态对照，不能等同于同源行情。
+3. **跨交易所时间轴差异**：现行在线 K 线接口 `/api/crypto-klines` 优先拉取 OKX 永续，而用户 TradingView 图表常使用 `BINANCE:BTCUSDT.P`（且 `fapi.binance.com` 受 HTTP 451 区域限制）；两者存在微小价差与个别插针差异，严禁混叠，跨所来源一律阻断叠加。
 4. **私有指标黑盒边界**：本副图不复刻任何受邀/私有指标内部公式，仅渲染用户合法拥有的本地导出值或只读事件流；缺失的字段明确留空或标注，绝不靠规则代理冒充。
 
 ---
 
 ## 6. 验证与回滚
 
-- **自动化检查**：`npm run check`（包含 `check-wave-0822.mjs` 全部断言与原有 v10 / QUANT-02 / QUANT-03 回归）与 `npm run build`。
-- **回滚方案**：本阶段全部为增量只读前端文件与默认关闭开关，未动生产 API、Redis、`vercel.json` 或冻结归档；回滚仅需撤销本分支提交或关闭 PR 即可零副作用恢复。
+- **自动化检查**：`npm run check`（包含 `check-wave-0822.mjs` 全部 12 组断言与原有 v10 / QUANT-02 / QUANT-03 回归）、`node check-tv-events.cjs`（#8 接收端与读取端契约回归）与 `npm run build`。
+- **回滚方案**：本阶段全部为增量只读前端文件、默认关闭开关与 `/api/crypto-klines` 3 行只读 `sourceByTf` 响应元数据，未动生产写入、Redis、`vercel.json`、`server/tvEvents.cjs` 或冻结归档；回滚仅需撤销本分支提交或关闭 PR 即可零副作用恢复。

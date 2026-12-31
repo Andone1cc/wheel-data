@@ -4,6 +4,8 @@
 // CSV 版本隔离与纯 OHLC 拒收、修正冲突保留与修正前复盘不变、阈值线缺口断开及 /api/tv-events 契约
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import { mergeKlines } from './src/cryptoSnapshot.mjs';
 import {
   WAVE_0822_VERSION,
   buildContiguousThresholdSegments,
@@ -434,4 +436,237 @@ const utc8 = (iso) => Math.floor(Date.parse(iso) / 1000);
   }
 }
 
-console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期来源与现货/永续阻断、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');
+// ── 11. P1 #2（二轮）：mergeKlines 来源/市场/合约切换必须丢弃旧前缀，绝不混合异源历史 ──
+{
+  const t0 = BASE_TS;
+  const oldOkx = mergeKlines({}, {
+    symbol: 'BTC',
+    source: 'OKX Swap (BTC-USDT-SWAP)',
+    sourceByTf: { '15m': 'OKX Swap (BTC-USDT-SWAP)' },
+    timeframes: {
+      '15m': [
+        { time: t0, open: 50000, high: 50150, low: 49950, close: 50100, volume: 10 },
+        { time: t0 + 900, open: 50100, high: 50250, low: 50050, close: 50200, volume: 12 },
+      ],
+    },
+    fetchedAtByTf: { '15m': new Date((t0 + 1800) * 1000).toISOString() },
+  }, true);
+  assert.equal(oldOkx.timeframes['15m'].length, 2);
+
+  // 接入时间连续的 Binance 15m 新柱：旧 OKX 前缀必须被丢弃，不能保留 2 根旧 OKX 柱并标成 Binance！
+  const switchedToBin = mergeKlines(oldOkx, {
+    symbol: 'BTC',
+    source: 'Binance (BTCUSDT)',
+    sourceByTf: { '15m': 'Binance (BTCUSDT)' },
+    timeframes: {
+      '15m': [
+        { time: t0 + 1800, open: 50200, high: 50350, low: 50150, close: 50300, volume: 15 },
+      ],
+    },
+    fetchedAtByTf: { '15m': new Date((t0 + 2700) * 1000).toISOString() },
+  }, true);
+  assert.equal(switchedToBin.timeframes['15m'].length, 1, '跨交易所切换（OKX -> Binance）必须丢弃旧 OKX 前缀');
+  assert.equal(switchedToBin.timeframes['15m'][0].time, t0 + 1800);
+  assert.equal(switchedToBin.sourceByTf['15m'], 'Binance (BTCUSDT)');
+
+  // 同一交易所但市场类型切换（OKX Swap 永续 -> OKX Spot 现货）：也必须丢弃旧前缀
+  const switchedMarket = mergeKlines(oldOkx, {
+    symbol: 'BTC',
+    source: 'OKX Spot (BTC-USDT)',
+    sourceByTf: { '15m': 'OKX Spot (BTC-USDT)' },
+    timeframes: {
+      '15m': [
+        { time: t0 + 1800, open: 50200, high: 50320, low: 50160, close: 50280, volume: 11 },
+      ],
+    },
+    fetchedAtByTf: { '15m': new Date((t0 + 2700) * 1000).toISOString() },
+  }, true);
+  assert.equal(switchedMarket.timeframes['15m'].length, 1, '跨市场切换（Swap 永续 -> Spot 现货）必须丢弃旧前缀');
+  assert.equal(switchedMarket.sourceByTf['15m'], 'OKX Spot (BTC-USDT)');
+
+  // 同交易所 + 同市场 + 同合约（OKX Swap -> 直连 OKX Swap）：合法保留连续已收盘旧前缀
+  const sameSourceDirect = mergeKlines(oldOkx, {
+    symbol: 'BTC',
+    source: '直连 OKX (BTC-USDT-SWAP)',
+    sourceByTf: { '15m': '直连 OKX (BTC-USDT-SWAP)' },
+    timeframes: {
+      '15m': [
+        { time: t0 + 1800, open: 50200, high: 50350, low: 50150, close: 50300, volume: 15 },
+      ],
+    },
+    fetchedAtByTf: { '15m': new Date((t0 + 2700) * 1000).toISOString() },
+  }, true);
+  assert.equal(sameSourceDirect.timeframes['15m'].length, 2, '同所同合约同市场应保留连续已收盘旧柱（按窗口上限截断）');
+  assert.deepEqual(
+    sameSourceDirect.timeframes['15m'].map((b) => b.time),
+    [t0 + 900, t0 + 1800],
+    '同所同合约同市场应保留旧 OKX 收盘柱 t0+900 并拼接新柱 t0+1800'
+  );
+}
+
+// ── 12. P1 #1（二轮）+ 联调边界：真实 api/data.js /api/crypto-klines（15m/1h/4h）-> mergeKlines -> 0822 端到端集成测试 ──
+{
+  const require = createRequire(import.meta.url);
+  const apiHandler = require('./api/data.js');
+  const origFetch = globalThis.fetch;
+  const origCache = globalThis.__cryptoKlineCache;
+  const origInflight = globalThis.__cryptoKlineInflight;
+
+  const invokeCryptoKlines = async (queryUrl, mockFetch) => {
+    globalThis.__cryptoKlineCache = new Map();
+    globalThis.__cryptoKlineInflight = new Map();
+    globalThis.fetch = mockFetch;
+    let statusCode = 200;
+    let body = null;
+    const headers = {};
+    const res = {
+      setHeader(k, v) { headers[k.toLowerCase()] = v; },
+      removeHeader(k) { delete headers[k.toLowerCase()]; },
+      status(code) { statusCode = code; return this; },
+      json(obj) { body = obj; return this; },
+    };
+    await apiHandler({ method: 'GET', url: queryUrl, headers: {} }, res);
+    return { statusCode, body, headers };
+  };
+
+  const secByBar = { '4H': 14400, '1H': 3600, '15m': 900, '4h': 14400, '1h': 3600 };
+  const makeOkxRows = (bar, count) => {
+    const step = secByBar[bar];
+    const endAligned = Math.floor((Date.now() / 1000) / step) * step - step;
+    const rows = [];
+    for (let i = 0; i < count; i += 1) {
+      const t = endAligned - i * step;
+      rows.push([String(t * 1000), '50000', '50120', '49900', '50080', '120', '0', '0', '1']);
+    }
+    return rows;
+  };
+  const makeBinanceSpotRows = (iv, count) => {
+    const step = secByBar[iv];
+    const endAligned = Math.floor((Date.now() / 1000) / step) * step - step;
+    const rows = [];
+    for (let i = count - 1; i >= 0; i -= 1) {
+      const t = endAligned - i * step;
+      rows.push([t * 1000, '50000', '50120', '49900', '50080', '120']);
+    }
+    return rows;
+  };
+
+  try {
+    // 12a) 真实多周期响应（BTC + 4h/1h/15m）：服务端逐周期返回 sourceByTf，前端 mergeKlines -> 副图三周期全部验证通过
+    const okxAllResp = await invokeCryptoKlines(
+      '/api/crypto-klines?symbol=BTC&intervals=4h,1h,15m&limit=60&compact=1&refresh=1',
+      async (url) => {
+        const u = new URL(url);
+        const bar = u.searchParams.get('bar');
+        const lim = Number(u.searchParams.get('limit')) || 60;
+        return { ok: true, status: 200, json: async () => ({ code: '0', data: makeOkxRows(bar, lim) }) };
+      }
+    );
+    assert.equal(okxAllResp.statusCode, 200);
+    assert.equal(okxAllResp.body.source, 'OKX Swap (BTC-USDT-SWAP)');
+    assert.deepEqual(okxAllResp.body.sourceByTf, {
+      '4h': 'OKX Swap (BTC-USDT-SWAP)',
+      '1h': 'OKX Swap (BTC-USDT-SWAP)',
+      '15m': 'OKX Swap (BTC-USDT-SWAP)',
+    }, '/api/crypto-klines 必须逐周期返回实际 sourceByTf');
+
+    // 解包 compact 并经前端 mergeKlines 归并
+    const unpacked = {
+      ...okxAllResp.body,
+      timeframes: Object.fromEntries(
+        Object.entries(okxAllResp.body.timeframes).map(([iv, arr]) => [
+          iv,
+          arr.map((r) => ({ time: r[0], open: r[1], high: r[2], low: r[3], close: r[4], volume: r[5] })),
+        ])
+      ),
+    };
+    const mergedPayload = mergeKlines({}, unpacked, true);
+
+    for (const [tf, ivMin] of [['15m', 15], ['1h', 60], ['4h', 240]]) {
+      const prov = resolveActiveChartProvenance(mergedPayload, tf, 'BTC');
+      assert.equal(prov.verified, true, `真实 API 响应 ${tf} 必须通过逐周期来源核验`);
+      assert.equal(prov.exchange, 'OKX');
+      assert.equal(prov.marketType, 'perp');
+      assert.equal(prov.contract, 'BTC-USDT-SWAP');
+
+      const sampleBarTime = mergedPayload.timeframes[tf].at(-1).time;
+      const okxEv = normalizeWave0822Record({
+        exchange: 'OKX', symbol: 'BTCUSDT.P', interval: ivMin, version: '0822',
+        kind: 'divergence', direction: 'unknown', barTime: sampleBarTime,
+        firstSeenAt: sampleBarTime + ivMin * 60 + 5, receivedAt: sampleBarTime + ivMin * 60 + 6, value: null,
+      }).record;
+
+      const modelOkx = buildWave0822SubchartModel(
+        [okxEv],
+        { chartSymbol: 'BTC', exchange: 'OKX', symbol: 'BTCUSDT.P', interval: ivMin },
+        { mode: 'causal_only', liveNowTs: sampleBarTime + ivMin * 60 + 60, lastClosedBarCloseTs: sampleBarTime + ivMin * 60, chartProvenance: prov }
+      );
+      assert.equal(modelOkx.overlayBlocked, false, `${tf} 同源 OKX 永续应正常叠加`);
+      assert.equal(modelOkx.stats.visibleCount, 1);
+
+      // 联调边界：#8 返回的 BINANCE BTCUSDT.P 事件在 OKX 主图上必须严格停止叠加
+      const tv8Ev = normalizeWave0822Record({
+        exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: String(ivMin), version: '0822',
+        kind: 'volatility', direction: 'unknown', barTime: sampleBarTime,
+        firstSeenAt: sampleBarTime + ivMin * 60 + 5, receivedAt: sampleBarTime + ivMin * 60 + 6, value: null,
+      }).record;
+      const modelBinOnOkx = buildWave0822SubchartModel(
+        [tv8Ev],
+        { chartSymbol: 'BTC', exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: ivMin },
+        { mode: 'causal_only', liveNowTs: sampleBarTime + ivMin * 60 + 60, lastClosedBarCloseTs: sampleBarTime + ivMin * 60, chartProvenance: prov }
+      );
+      assert.equal(modelBinOnOkx.overlayBlocked, true, `${tf} #8 BINANCE 永续事件绝不得叠加到 OKX 主图`);
+      assert.equal(modelBinOnOkx.stats.visibleCount, 0);
+    }
+
+    // 12b) 混合回退场景：4h/1h 命中 OKX Swap，15m 回退 Binance 现货 -> sourceByTf 如实分列且 15m 严禁把现货当永续
+    const mixedResp = await invokeCryptoKlines(
+      '/api/crypto-klines?symbol=BTC&intervals=4h,1h,15m&limit=60&refresh=1',
+      async (url) => {
+        const u = new URL(url);
+        if (u.hostname === 'www.okx.com') {
+          const bar = u.searchParams.get('bar');
+          if (bar === '15m') return { ok: false, status: 500, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => ({ code: '0', data: makeOkxRows(bar, 60) }) };
+        }
+        if (u.hostname === 'api.hyperliquid.xyz') {
+          return { ok: false, status: 503, json: async () => ({}) };
+        }
+        if (u.hostname === 'data-api.binance.vision') {
+          const iv = u.searchParams.get('interval');
+          return { ok: true, status: 200, json: async () => makeBinanceSpotRows(iv, 60) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+    );
+    assert.equal(mixedResp.statusCode, 200);
+    assert.equal(mixedResp.body.sourceByTf['4h'], 'OKX Swap (BTC-USDT-SWAP)');
+    assert.equal(mixedResp.body.sourceByTf['1h'], 'OKX Swap (BTC-USDT-SWAP)');
+    assert.equal(mixedResp.body.sourceByTf['15m'], 'Binance (BTCUSDT)');
+
+    const mergedMixed = mergeKlines({}, mixedResp.body, true);
+    const prov15Spot = resolveActiveChartProvenance(mergedMixed, '15m', 'BTC');
+    assert.equal(prov15Spot.verified, true);
+    assert.equal(prov15Spot.exchange, 'BINANCE');
+    assert.equal(prov15Spot.marketType, 'spot', '15m 回退 Binance 现货必须识别为 spot');
+
+    const binPerpEv = normalizeWave0822Record({
+      exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15, version: '0822',
+      kind: 'volatility', direction: 'unknown', barTime: mergedMixed.timeframes['15m'].at(-1).time,
+      firstSeenAt: mergedMixed.timeframes['15m'].at(-1).time + 905, value: null,
+    }).record;
+    const spotBlocked = buildWave0822SubchartModel(
+      [binPerpEv],
+      { chartSymbol: 'BTC', exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15 },
+      { mode: 'static_history', chartProvenance: prov15Spot }
+    );
+    assert.equal(spotBlocked.overlayBlocked, true, '15m 回退 Binance 现货时严禁叠加 BINANCE BTCUSDT.P 永续事件');
+    assert.ok(spotBlocked.blockReason.includes('市场类型不一致'));
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.__cryptoKlineCache = origCache;
+    globalThis.__cryptoKlineInflight = origInflight;
+  }
+}
+
+console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');

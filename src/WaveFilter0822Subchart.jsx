@@ -1259,7 +1259,10 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'webhook' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                同源只读增量入口（后端接收端由 Codex 独立实现，本前端不写后端、不改 <code>vercel.json</code>、不接入交易或回测）。默认关闭，需手动启用后才会携带现有页面私密认证 Bearer 发起请求。
+                同源只读增量入口（对接 #8 服务端 <code>/api/tv-events</code>，不接入交易或回测）。默认关闭，需手动启用后才会携带现有页面私密认证 Bearer 发起请求。
+              </div>
+              <div className="wf0822-static-warn">
+                <b>联调来源边界：</b>#8 服务端仅接收 <b>BINANCE 永续（BTCUSDT.P · 5/15/60/240m）</b>；当前主图由 <code>/api/crypto-klines</code> 提供 <b>{chartProvenance.label}</b>（Binance 实时永续 REST 接口受区域 451 限制未接入主图）。按严格同源隔离原则，<b>绝不把 OKX 永续或 Binance 现货冒充为 Binance 永续</b>；主图非 BINANCE 永续时将阻止跨所叠加，同源场景下可直接使用与主图一致的本地 CSV/JSON 导入与增量测试。
               </div>
               <div className="wf0822-webhook-row">
                 <label className="wf0822-switch">
