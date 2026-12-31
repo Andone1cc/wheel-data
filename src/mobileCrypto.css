@@ -1813,34 +1813,47 @@ html[data-mobile-crypto="1"] body {
   white-space: nowrap;
 }
 
-.crypto-buff-row .cb-pill {
+.crypto-buff-row .cb-pill,
+.crypto-buff-matrix .cb-pill,
+.crypto-buff-summary .cb-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 1px 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.crypto-buff-row .cb-pill.is-pass {
+.crypto-buff-row .cb-pill.is-pass,
+.crypto-buff-matrix .cb-pill.is-pass,
+.crypto-buff-summary .cb-pill.is-pass {
   background: rgba(61, 214, 140, 0.16);
   color: #3dd68c;
 }
 
-.crypto-buff-row .cb-pill.is-watch {
+.crypto-buff-row .cb-pill.is-watch,
+.crypto-buff-matrix .cb-pill.is-watch,
+.crypto-buff-summary .cb-pill.is-watch {
   background: rgba(245, 183, 49, 0.16);
   color: #f5b731;
 }
 
-.crypto-buff-row .cb-pill.is-miss {
+.crypto-buff-row .cb-pill.is-miss,
+.crypto-buff-matrix .cb-pill.is-miss,
+.crypto-buff-summary .cb-pill.is-miss {
   background: rgba(148, 163, 184, 0.14);
   color: var(--dim);
 }
 
-[data-theme="light"] .crypto-buff-row .cb-pill.is-pass { color: #047857; }
-[data-theme="light"] .crypto-buff-row .cb-pill.is-watch { color: #b45309; }
+[data-theme="light"] .crypto-buff-row .cb-pill.is-pass,
+[data-theme="light"] .crypto-buff-matrix .cb-pill.is-pass,
+[data-theme="light"] .crypto-buff-summary .cb-pill.is-pass { color: #047857; }
+[data-theme="light"] .crypto-buff-row .cb-pill.is-watch,
+[data-theme="light"] .crypto-buff-matrix .cb-pill.is-watch,
+[data-theme="light"] .crypto-buff-summary .cb-pill.is-watch { color: #b45309; }
 
 .crypto-buff-row .cb-detail {
   color: var(--dim);
@@ -1853,6 +1866,177 @@ html[data-mobile-crypto="1"] body {
 .crypto-buff-row.is-final .cb-detail {
   color: var(--ink);
   font-weight: 600;
+}
+
+/* 合并后的三周期叠 Buff 矩阵（时间窗口 / 位置 / 信号 / 叠 Buff 数） */
+.crypto-buff-count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.crypto-buff-count-pill.is-pass { background: rgba(61, 214, 140, 0.18); color: #3dd68c; }
+.crypto-buff-count-pill.is-watch { background: rgba(245, 183, 49, 0.16); color: #f5b731; }
+.crypto-buff-count-pill.is-miss { background: rgba(148, 163, 184, 0.14); color: var(--dim); }
+[data-theme="light"] .crypto-buff-count-pill.is-pass { color: #047857; }
+[data-theme="light"] .crypto-buff-count-pill.is-watch { color: #b45309; }
+
+.crypto-buff-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cbm-head {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1.15fr) minmax(0, 1.05fr) 54px;
+  gap: 8px;
+  padding: 0 10px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--faint);
+}
+
+.cbm-head .cbm-col-buff {
+  text-align: right;
+}
+
+.cbm-row {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1.15fr) minmax(0, 1.05fr) 54px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(148, 163, 184, 0.045);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.cbm-row.is-pass {
+  border-color: rgba(61, 214, 140, 0.34);
+  background: rgba(61, 214, 140, 0.055);
+}
+
+.cbm-row.is-watch {
+  border-color: rgba(245, 183, 49, 0.28);
+  background: rgba(245, 183, 49, 0.04);
+}
+
+.cbm-tf-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cbm-tf-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.cbm-tf-tag.tf-4h { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
+.cbm-tf-tag.tf-1h { background: rgba(167, 139, 250, 0.14); color: #a78bfa; }
+.cbm-tf-tag.tf-15m { background: rgba(251, 191, 36, 0.14); color: #fbbf24; }
+[data-theme="light"] .cbm-tf-tag.tf-4h { color: #0284c7; }
+[data-theme="light"] .cbm-tf-tag.tf-1h { color: #7c3aed; }
+[data-theme="light"] .cbm-tf-tag.tf-15m { color: #b45309; }
+
+.cbm-cell {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.cbm-cell .cbm-k {
+  display: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--faint);
+  flex-shrink: 0;
+}
+
+.cbm-cell .cbm-v {
+  color: var(--dim);
+  font-family: 'IBM Plex Mono', 'Noto Sans SC', monospace;
+  font-size: 11px;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.cbm-cell .cbm-v.is-hit {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cbm-buff-cell {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cbm-mobile-only {
+  display: none;
+}
+
+.cbm-buff-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.cbm-buff-pill.is-pass { background: rgba(61, 214, 140, 0.18); color: #3dd68c; }
+.cbm-buff-pill.is-watch { background: rgba(245, 183, 49, 0.16); color: #f5b731; }
+.cbm-buff-pill.is-miss { background: rgba(148, 163, 184, 0.14); color: var(--dim); }
+[data-theme="light"] .cbm-buff-pill.is-pass { color: #047857; }
+[data-theme="light"] .cbm-buff-pill.is-watch { color: #b45309; }
+
+.crypto-buff-summary {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(148, 163, 184, 0.065);
+  font-size: 11.5px;
+}
+
+.crypto-buff-summary.is-pass {
+  border-color: rgba(61, 214, 140, 0.45);
+  background: rgba(61, 214, 140, 0.08);
+}
+
+.crypto-buff-summary.is-watch {
+  border-color: rgba(245, 183, 49, 0.42);
+  background: rgba(245, 183, 49, 0.065);
+}
+
+.crypto-buff-summary .cbs-text {
+  color: var(--ink);
+  font-weight: 600;
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 /* 手机端（375px / 393px）紧凑无溢出适配 */
@@ -1878,6 +2062,26 @@ html[data-mobile-crypto="1"] body {
   grid-column: 1 / -1;
 }
 
+.crypto-shell.is-mobile .cbm-head,
+.crypto-shell.is-mobile .cbm-buff-cell {
+  display: none;
+}
+
+.crypto-shell.is-mobile .cbm-mobile-only {
+  display: inline-flex;
+}
+
+.crypto-shell.is-mobile .cbm-row {
+  grid-template-columns: 1fr;
+  gap: 5px;
+  padding: 8px 10px;
+}
+
+.crypto-shell.is-mobile .cbm-cell .cbm-k {
+  display: inline;
+  width: 28px;
+}
+
 .crypto-shell.is-mobile .crypto-watch-banner {
   left: 6px;
   right: 6px;
@@ -1895,6 +2099,22 @@ html[data-mobile-crypto="1"] body {
   }
   .crypto-buff-row .cb-detail {
     grid-column: 1 / -1;
+  }
+  .cbm-head,
+  .cbm-buff-cell {
+    display: none;
+  }
+  .cbm-mobile-only {
+    display: inline-flex;
+  }
+  .cbm-row {
+    grid-template-columns: 1fr;
+    gap: 5px;
+    padding: 8px 10px;
+  }
+  .cbm-cell .cbm-k {
+    display: inline;
+    width: 28px;
   }
   .crypto-lv-popover {
     left: 6px;

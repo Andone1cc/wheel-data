@@ -4035,75 +4035,147 @@ export default function CryptoKlinePanel({
               </div>
             )}
             <div className={`crypto-ai-grid${isWatchReplay ? ' is-live-during-replay' : ''}`}>
-              {/* 左卡：三周期位置与信号 + 叠 Buff 逐项条件核对 */}
-              <div className="glass-card opt-section-card crypto-ai-card">
-                <div className="opt-section-head" style={{ marginBottom: 10 }}>
-                  <div className="opt-section-title">
-                    <span className="opt-section-bar" style={{ background: viewBadge.color }} />
-                    <span>{symbol} 三周期叠 Buff 条件{isWatchReplay ? '（最新实时）' : ''}</span>
-                    {isTieredView && (
-                      <span className="cw-source-tag" title="叠 Buff 与开单状态始终按生产 v10 口径判定，不受上方三级对照视图影响">
-                        生产 v10 口径
-                      </span>
-                    )}
-                    <span
-                      className="crypto-ai-pill"
-                      style={{ background: viewBadge.bg, color: viewBadge.color }}
-                    >
-                      {tierLabel}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {chipBtn(buffTab === 'AUTO', () => setBuffTab('AUTO'), '自动', 'v-auto')}
-                    {chipBtn(buffTab === 'LONG', () => setBuffTab('LONG'), '做多', 'v-long')}
-                    {chipBtn(buffTab === 'SHORT', () => setBuffTab('SHORT'), '做空', 'v-short')}
-                  </div>
-                </div>
+              {/* 左卡：合并后的三周期叠 Buff 总览（时间窗口 / 位置 / 信号 / 叠 Buff 数） */}
+              {(() => {
+                const byKey = Object.fromEntries((buffChecklist.items || []).map((it) => [it.key, it]));
+                const posItem = byKey.pos4h || { status: 'miss', statusLabel: '未到位', detail: pos4h };
+                const trendItem = byKey.trend4h || { status: 'miss', statusLabel: '待更新', detail: '' };
+                const s1hItem = byKey.struct1h || { status: 'miss', statusLabel: '待结构', detail: '' };
+                const p15Item = byKey.pat15m || { status: 'miss', statusLabel: '待形态', detail: '' };
+                const orderItem = byKey.orderState || { status: 'miss', statusLabel: '等待条件', detail: '未满足全部收盘条件 · 暂不开单' };
 
-                <div className="crypto-buff-checklist" aria-label="叠 Buff 逐项条件核对">
-                  {buffChecklist.items.map((item) => (
-                    <div key={item.key} className={`crypto-buff-row is-${item.status}${item.key === 'orderState' ? ' is-final' : ''}`}>
-                      <span className="cb-label">{item.label}</span>
-                      <span className={`cb-pill is-${item.status}`}>{item.statusLabel}</span>
-                      <span className="cb-detail">{item.detail}</span>
+                const buff4h = (posItem.status === 'pass' ? 1 : 0) + (trendItem.status === 'pass' ? 1 : 0);
+                const buff1h = s1hItem.status === 'pass' ? 1 : 0;
+                const buff15 = p15Item.status === 'pass' ? 1 : 0;
+                const stackedBuffCount = buff4h + buff1h + buff15;
+                const totalBuffSlots = 4;
+
+                const unifiedRows = [
+                  {
+                    tf: '4H',
+                    tfCls: 'tf-4h',
+                    posText: pos4h,
+                    posStatus: posItem.status,
+                    posBadge: posItem.statusLabel,
+                    sigText: sig4hList.join(' · '),
+                    sigStatus: trendItem.status,
+                    sigBadge: trendItem.statusLabel,
+                    buffHits: buff4h,
+                    buffMax: 2,
+                    buffState: buff4h === 2 ? 'pass' : (buff4h > 0 || posItem.status === 'watch' || trendItem.status === 'watch' ? 'watch' : 'miss'),
+                  },
+                  {
+                    tf: '1H',
+                    tfCls: 'tf-1h',
+                    posText: pos1h,
+                    posStatus: 'neutral',
+                    posBadge: null,
+                    sigText: sig1hList.join(' · '),
+                    sigStatus: s1hItem.status,
+                    sigBadge: s1hItem.statusLabel,
+                    buffHits: buff1h,
+                    buffMax: 1,
+                    buffState: s1hItem.status,
+                  },
+                  {
+                    tf: '15m',
+                    tfCls: 'tf-15m',
+                    posText: pos15,
+                    posStatus: 'neutral',
+                    posBadge: null,
+                    sigText: sig15List.join(' · '),
+                    sigStatus: p15Item.status,
+                    sigBadge: p15Item.statusLabel,
+                    buffHits: buff15,
+                    buffMax: 1,
+                    buffState: p15Item.status,
+                  },
+                ];
+
+                return (
+                  <div className="glass-card opt-section-card crypto-ai-card">
+                    <div className="opt-section-head" style={{ marginBottom: 10 }}>
+                      <div className="opt-section-title">
+                        <span className="opt-section-bar" style={{ background: viewBadge.color }} />
+                        <span>{symbol} 三周期叠 Buff{isWatchReplay ? '（最新实时）' : ''}</span>
+                        <span
+                          className={`crypto-buff-count-pill is-${stackedBuffCount === totalBuffSlots ? 'pass' : stackedBuffCount > 0 ? 'watch' : 'miss'}`}
+                          title="4 项核心条件：4H 位置、4H 顺势、1H 右肩破21、15m 形态破21"
+                        >
+                          已叠 {stackedBuffCount}/{totalBuffSlots}
+                        </span>
+                        <span
+                          className="crypto-ai-pill"
+                          style={{ background: viewBadge.bg, color: viewBadge.color }}
+                        >
+                          {tierLabel}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {chipBtn(buffTab === 'AUTO', () => setBuffTab('AUTO'), '自动', 'v-auto')}
+                        {chipBtn(buffTab === 'LONG', () => setBuffTab('LONG'), '做多', 'v-long')}
+                        {chipBtn(buffTab === 'SHORT', () => setBuffTab('SHORT'), '做空', 'v-short')}
+                      </div>
                     </div>
-                  ))}
-                </div>
 
-                <div className="crypto-tf-summary-wrap" style={{ marginTop: 10 }}>
-                  <table className="crypto-tf-summary-table">
-                    <thead>
-                      <tr><th>周期</th><th>位置</th><th>信号</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td className="tf">4H</td>
-                        <td className={posOk ? 'hit' : ''}>{pos4h}</td>
-                        <td>{sig4hList.join(' · ')}</td>
-                      </tr>
-                      <tr>
-                        <td className="tf">1H</td>
-                        <td>{pos1h}</td>
-                        <td className={cHit ? 'hit' : ''}>{sig1hList.join(' · ')}</td>
-                      </tr>
-                      <tr>
-                        <td className="tf">15m</td>
-                        <td>{pos15}</td>
-                        <td className={aHit || bHit ? 'hit' : ''}>{sig15List.join(' · ')}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
+                    <div className="crypto-buff-matrix" aria-label="三周期叠 Buff 合并视图">
+                      <div className="cbm-head" aria-hidden="true">
+                        <span>窗口</span>
+                        <span>位置</span>
+                        <span>信号</span>
+                        <span className="cbm-col-buff">叠 Buff</span>
+                      </div>
+                      {unifiedRows.map((row) => (
+                        <div key={row.tf} className={`cbm-row is-${row.buffState}`}>
+                          <div className="cbm-tf-cell">
+                            <span className={`cbm-tf-tag ${row.tfCls}`}>{row.tf}</span>
+                            <span className={`cbm-buff-pill cbm-mobile-only is-${row.buffState}`}>
+                              {row.buffHits}/{row.buffMax} Buff
+                            </span>
+                          </div>
+                          <div className="cbm-cell cbm-pos">
+                            <span className="cbm-k">位置</span>
+                            <span className={`cbm-v${row.posStatus === 'pass' ? ' is-hit' : ''}`}>{row.posText}</span>
+                            {row.posBadge && (
+                              <span className={`cb-pill is-${row.posStatus}`}>{row.posBadge}</span>
+                            )}
+                          </div>
+                          <div className="cbm-cell cbm-sig">
+                            <span className="cbm-k">信号</span>
+                            <span className={`cbm-v${row.sigStatus === 'pass' ? ' is-hit' : ''}`}>{row.sigText}</span>
+                            {row.sigBadge && (
+                              <span className={`cb-pill is-${row.sigStatus}`}>{row.sigBadge}</span>
+                            )}
+                          </div>
+                          <div className="cbm-buff-cell">
+                            <span className={`cbm-buff-pill is-${row.buffState}`}>
+                              {row.buffHits}/{row.buffMax}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
 
-                <div className="crypto-tier-inline" style={{ marginTop: 10 }}>
-                  <span>截至 {setup.closeTs > 0 ? formatCrosshairTime(setup.closeTs) : '—'} · 15m 收盘快照</span>
-                  <span>4H 水平线按已收盘数据，指标含当时可见的 15m 合成值。</span>
-                  {candidate && <span>结构空间 {candidate.structRr2.toFixed(2)}R · 右脚偏离 {pct(candidate.matched.p2Shortfall * 100)}</span>}
-                  {candidate && <span>去重试算 {setup.comparison.hits}/3 · {setup.comparison.grade}（v10 原计分 {candidate.clarityHits}/3）</span>}
-                  {candidate && <span>{[setup.comparison.divergence && '背离', setup.comparison.extreme && '极值', setup.comparison.confluence && '均线或影线'].filter(Boolean).join(' · ') || '无附加证据'}</span>}
-                  <span>仅核对技术条件，未应用冷却和同位锁。实际批次以交易存档为准。</span>
-                </div>
-              </div>
+                    <div className={`crypto-buff-summary is-${orderItem.status}`}>
+                      <span className={`cb-pill is-${orderItem.status}`}>{orderItem.statusLabel}</span>
+                      <span className="cbs-text">{orderItem.detail}</span>
+                      {isTieredView && (
+                        <span className="cw-source-tag" title="叠 Buff 与开单状态始终按生产 v10 口径判定，不受上方三级对照视图影响">
+                          v10 口径
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="crypto-tier-inline" style={{ marginTop: 8 }}>
+                      <span>截至 {setup.closeTs > 0 ? formatCrosshairTime(setup.closeTs).slice(5, 16) : '—'} · 15m 收盘快照</span>
+                      {candidate && <span>空间 {candidate.structRr2.toFixed(2)}R · 右脚 {pct(candidate.matched.p2Shortfall * 100)}</span>}
+                      {candidate && <span>去重 {setup.comparison.hits}/3 · {setup.comparison.grade}</span>}
+                      {candidate && <span>{[setup.comparison.divergence && '背离', setup.comparison.extreme && '极值', setup.comparison.confluence && '均线或影线'].filter(Boolean).join(' · ') || '无附加证据'}</span>}
+                      <span>仅核对技术条件，实际批次以存档为准。</span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 右卡：分批进场（A25 / B25 / C50）& 固定 1.5R / 2.0R 止盈止损 */}
               <div className="glass-card opt-section-card crypto-ai-card">
