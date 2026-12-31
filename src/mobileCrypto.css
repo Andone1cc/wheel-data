@@ -1988,10 +1988,6 @@ html[data-mobile-crypto="1"] body {
   justify-content: flex-end;
 }
 
-.cbm-mobile-only {
-  display: none;
-}
-
 .cbm-buff-pill {
   display: inline-flex;
   align-items: center;
@@ -2002,6 +1998,9 @@ html[data-mobile-crypto="1"] body {
   font-size: 10.5px;
   font-weight: 700;
   white-space: nowrap;
+}
+.cbm-buff-pill.cbm-mobile-only {
+  display: none;
 }
 .cbm-buff-pill.is-pass { background: rgba(61, 214, 140, 0.18); color: #3dd68c; }
 .cbm-buff-pill.is-watch { background: rgba(245, 183, 49, 0.16); color: #f5b731; }
@@ -2067,7 +2066,7 @@ html[data-mobile-crypto="1"] body {
   display: none;
 }
 
-.crypto-shell.is-mobile .cbm-mobile-only {
+.crypto-shell.is-mobile .cbm-buff-pill.cbm-mobile-only {
   display: inline-flex;
 }
 
@@ -2104,7 +2103,7 @@ html[data-mobile-crypto="1"] body {
   .cbm-buff-cell {
     display: none;
   }
-  .cbm-mobile-only {
+  .cbm-buff-pill.cbm-mobile-only {
     display: inline-flex;
   }
   .cbm-row {
