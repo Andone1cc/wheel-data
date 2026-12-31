@@ -357,6 +357,38 @@ export function parseUnixSecStrict(raw) {
   return { ok: true, sec: Math.floor(ms / 1000), reason: null };
 }
 
+/**
+ * 仅当 CSV 表头显式声明为 UTC+8（如 time_utc8 / time_utc+8 / 北京时间）时，
+ * 才允许解析不带时区后缀的 YYYY-MM-DD HH:mm[:ss] 字符串并严格按 +08:00 转为 Unix 秒；
+ * 普通 time 列仍强制走 parseUnixSecStrict 拒绝无时区歧义时间。
+ */
+export function parseUtc8DateTimeStrict(raw) {
+  if (raw == null || raw === '') return { ok: false, sec: null, reason: 'missing' };
+  const s = String(raw).trim();
+  if (!s) return { ok: false, sec: null, reason: 'missing' };
+  const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (m) {
+    const [, yy, mo, dd, hh, mi, ss = '00'] = m;
+    const iso = `${yy}-${mo.padStart(2, '0')}-${dd.padStart(2, '0')}T${hh.padStart(2, '0')}:${mi.padStart(2, '0')}:${ss.padStart(2, '0')}+08:00`;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms) || ms <= 0) return { ok: false, sec: null, reason: 'invalid_utc8_datetime' };
+    // 校验日期未发生月份溢出（如 2026-02-30）
+    const check = new Date(ms + 8 * 3600 * 1000);
+    if (
+      check.getUTCFullYear() !== Number(yy)
+      || check.getUTCMonth() + 1 !== Number(mo)
+      || check.getUTCDate() !== Number(dd)
+      || check.getUTCHours() !== Number(hh)
+      || check.getUTCMinutes() !== Number(mi)
+      || check.getUTCSeconds() !== Number(ss)
+    ) {
+      return { ok: false, sec: null, reason: 'invalid_utc8_calendar' };
+    }
+    return { ok: true, sec: Math.floor(ms / 1000), reason: null };
+  }
+  return parseUnixSecStrict(raw);
+}
+
 function parseFiniteNumOrNull(raw) {
   if (raw == null || raw === '') return null;
   const s = String(raw).trim();
@@ -524,6 +556,7 @@ export function normalizeWave0822Record(raw, defaults = {}) {
 
   const rec = {
     version: WAVE_0822_VERSION,
+    versionUnverified: Boolean(raw.versionUnverified ?? defaults.versionUnverified ?? false),
     exchange,
     symbol,
     baseSymbol: contractSpec.base || extractBaseSymbol(symbol),
@@ -763,23 +796,37 @@ export function parseWave0822Csv(csvText, meta = {}) {
     return -1;
   };
 
-  const plotIndices = [];
+  const barePlotIndices = [];
+  let namedPlot1 = -1;
+  let namedPlot2 = -1;
   for (let i = 0; i < headers.length; i += 1) {
-    if (headersLower[i] === 'plot' || headersLower[i] === 'plot1' || headersLower[i] === 'plot2' || headersLower[i] === 'plot 1' || headersLower[i] === 'plot 2') {
-      plotIndices.push(i);
-    }
+    const hl = headersLower[i];
+    if (hl === 'plot1' || hl === 'plot 1') namedPlot1 = namedPlot1 < 0 ? i : namedPlot1;
+    else if (hl === 'plot2' || hl === 'plot 2') namedPlot2 = namedPlot2 < 0 ? i : namedPlot2;
+    else if (hl === 'plot') barePlotIndices.push(i);
   }
+  const plot1Idx = namedPlot1 >= 0 ? namedPlot1 : (barePlotIndices[0] ?? -1);
+  const plot2Idx = namedPlot2 >= 0 ? namedPlot2 : (barePlotIndices[namedPlot1 >= 0 ? 0 : 1] ?? -1);
+  const plotColumnsCount = (plot1Idx >= 0 ? 1 : 0) + (plot2Idx >= 0 ? 1 : 0);
+
+  const utc8TimeAliases = ['time_utc8', 'time_utc+8', 'time_bj', '北京时间', 'utc8_time'];
+  const genericTimeAliases = ['time', 'timestamp', 'bartime', 'bar_time', '时间'];
+  const utc8TimeIdx = findExactOrAlias(utc8TimeAliases);
+  const genericTimeIdx = findExactOrAlias(genericTimeAliases);
+  const timeColIdx = utc8TimeIdx >= 0 ? utc8TimeIdx : genericTimeIdx;
+  const isUtc8TimeCol = utc8TimeIdx >= 0;
 
   const colMap = {
-    time: findExactOrAlias(['time', 'timestamp', 'bartime', 'bar_time', '时间']),
+    time: timeColIdx,
+    isUtc8TimeCol,
     version: findExactOrAlias(['version', '版本', 'indicator_version', 'ver']),
     divergenceLine: findExactOrAlias(['背离线', 'divergenceline', 'divergence_line']),
     overbought: findExactOrAlias(['超买区域', 'overbought', '超买']),
     oversold: findExactOrAlias(['超卖区域', 'oversold', '超卖']),
     overbought2: findExactOrAlias(['二级超买', '二级超买区域', 'overbought2', 'secondary_overbought']),
     oversold2: findExactOrAlias(['二级超卖', '二级超卖区域', 'oversold2', 'secondary_oversold']),
-    plot1: plotIndices[0] ?? -1,
-    plot2: plotIndices[1] ?? -1,
+    plot1: plot1Idx,
+    plot2: plot2Idx,
     volatilityEvent: findExactOrAlias(['波动预警', '波动预警事件', 'volatility', 'volatility_event', 'vol_warning']),
     divergenceEvent: findExactOrAlias(['顶底背离', '背离事件', '背离标记', 'divergence', 'divergence_event']),
     divergenceDir: findExactOrAlias(['背离方向', '顶底方向', 'divergence_direction', 'direction']),
@@ -793,11 +840,13 @@ export function parseWave0822Csv(csvText, meta = {}) {
   if (colMap.time < 0) {
     return {
       ok: false,
-      error: `CSV 缺少必需的 time 列（检测到表头：${headers.join(', ')}）`,
+      error: `CSV 缺少必需的 time / time_utc8 列（检测到表头：${headers.join(', ')}）`,
       records: [],
       rejected: [],
       duplicates: 0,
       revisions: 0,
+      versionColPresent: false,
+      versionUnverified: false,
       headerMap: colMap,
     };
   }
@@ -822,10 +871,14 @@ export function parseWave0822Csv(csvText, meta = {}) {
       rejected: [],
       duplicates: 0,
       revisions: 0,
+      versionColPresent: colMap.version >= 0,
+      versionUnverified: colMap.version < 0,
       headerMap: colMap,
     };
   }
 
+  const versionColPresent = colMap.version >= 0;
+  const versionUnverified = !versionColPresent;
   const rawRecords = [];
   const rejected = [];
 
@@ -834,7 +887,7 @@ export function parseWave0822Csv(csvText, meta = {}) {
     const rowNo = rowIdx + 1;
 
     // 显式 version 列隔离：非 0822 或缺失直接拒收整行并注明行号
-    if (colMap.version >= 0) {
+    if (versionColPresent) {
       const rawVer = normStr(cols[colMap.version] ?? '');
       if (!rawVer) {
         rejected.push({ rowNo, reason: 'missing_version', missingFields: ['version(空)'], detail: `第 ${rowNo} 行 version 列为空，仅允许 0822` });
@@ -852,7 +905,17 @@ export function parseWave0822Csv(csvText, meta = {}) {
       }
     }
 
-    const rawTime = cols[colMap.time];
+    const rawTimeCell = cols[colMap.time];
+    let resolvedBarTimeInput = rawTimeCell;
+    if (isUtc8TimeCol) {
+      const parsedUtc8 = parseUtc8DateTimeStrict(rawTimeCell);
+      if (!parsedUtc8.ok) {
+        rejected.push({ rowNo, reason: 'invalid_bar_time', missingFields: [`time_utc8(${parsedUtc8.reason})`], detail: `第 ${rowNo} 行 time_utc8 解析失败：${rawTimeCell}` });
+        continue;
+      }
+      resolvedBarTimeInput = parsedUtc8.sec;
+    }
+
     const rowEx = colMap.exchangeCol >= 0 && cols[colMap.exchangeCol] ? normUpper(cols[colMap.exchangeCol]) : exchange;
     const rowSym = colMap.symbolCol >= 0 && cols[colMap.symbolCol] ? normUpper(cols[colMap.symbolCol]) : symbol;
     const rowIv = colMap.intervalCol >= 0 && cols[colMap.intervalCol] ? normalizeIntervalMin(cols[colMap.intervalCol]) : interval;
@@ -884,9 +947,10 @@ export function parseWave0822Csv(csvText, meta = {}) {
         symbol: rowSym,
         interval: rowIv,
         version: WAVE_0822_VERSION,
+        versionUnverified,
         kind: 'sample',
         direction: 'unknown',
-        barTime: rawTime,
+        barTime: resolvedBarTimeInput,
         firstSeenAt: rawFirstSeen || null,
         receivedAt: effectiveReceived,
         value: divergenceLine,
@@ -918,9 +982,10 @@ export function parseWave0822Csv(csvText, meta = {}) {
         symbol: rowSym,
         interval: rowIv,
         version: WAVE_0822_VERSION,
+        versionUnverified,
         kind: 'volatility',
         direction: 'unknown',
-        barTime: rawTime,
+        barTime: resolvedBarTimeInput,
         firstSeenAt: rawFirstSeen || null,
         receivedAt: effectiveReceived,
         value: volVal,
@@ -942,9 +1007,10 @@ export function parseWave0822Csv(csvText, meta = {}) {
         symbol: rowSym,
         interval: rowIv,
         version: WAVE_0822_VERSION,
+        versionUnverified,
         kind: 'divergence',
         direction: dir,
-        barTime: rawTime,
+        barTime: resolvedBarTimeInput,
         firstSeenAt: rawFirstSeen || null,
         receivedAt: effectiveReceived,
         value: divVal,
@@ -970,11 +1036,123 @@ export function parseWave0822Csv(csvText, meta = {}) {
     revisionEvents: merged.revisionEvents,
     rejected,
     unknownFirstSeenCount,
+    versionColPresent,
+    versionUnverified,
     headerMap: {
       headers,
       ...colMap,
-      plotColumnsCount: plotIndices.length,
+      plotColumnsCount,
     },
+  };
+}
+
+/**
+ * 解析单块 CSV 或包含多个周期（如 BTC 15m / 1H / 4H）的 Markdown/CSV 粘贴文本：
+ * - 若只包含单一 CSV，直接走 parseWave0822Csv
+ * - 若包含多段 ```csv ... ``` 或周期标题（15m/1H/4H/5m），逐段按各自周期调用 parseWave0822Csv 并统一合并去重
+ */
+export function parseWave0822MultiBlockCsv(rawText, meta = {}) {
+  const text = String(rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!text) {
+    return {
+      ok: false,
+      error: '请先选择 CSV 文件或粘贴 CSV 内容。',
+      records: [],
+      rejected: [],
+      duplicates: 0,
+      revisions: 0,
+      blocks: [],
+      versionUnverified: false,
+      headerMap: null,
+    };
+  }
+
+  // 检测是否包含 Markdown ```csv 代码块（例如多周期历史 Plot 导出粘贴）
+  const fencedBlocks = [];
+  const fenceRe = /```(?:csv)?\s*\n([\s\S]*?)```/gi;
+  let match;
+  while ((match = fenceRe.exec(text)) !== null) {
+    const csvBody = (match[1] || '').trim();
+    if (!csvBody) continue;
+    // 取代码块前最多 240 字识别周期标签（如 BTC 15m / BTC 1H / BTC 4H / 5m）
+    const prefix = text.slice(Math.max(0, match.index - 240), match.index);
+    const tfMatches = [...prefix.matchAll(/\b(4h|1h|15m|5m|240m|60m)\b/gi)];
+    const detectedTf = tfMatches.length ? normalizeIntervalMin(tfMatches[tfMatches.length - 1][1]) : null;
+    fencedBlocks.push({
+      interval: detectedTf || normalizeIntervalMin(meta.interval),
+      csvBody,
+    });
+  }
+
+  if (!fencedBlocks.length) {
+    const single = parseWave0822Csv(text, meta);
+    return {
+      ...single,
+      blocks: single.ok ? [{ interval: normalizeIntervalMin(meta.interval), count: single.records.length, rejected: single.rejected.length }] : [],
+    };
+  }
+
+  const allRecords = [];
+  const allRejected = [];
+  const blocks = [];
+  let versionUnverified = false;
+  let lastHeaderMap = null;
+  let totalDup = 0;
+  let totalRev = 0;
+
+  for (let i = 0; i < fencedBlocks.length; i += 1) {
+    const blk = fencedBlocks[i];
+    const parsed = parseWave0822Csv(blk.csvBody, {
+      ...meta,
+      interval: blk.interval,
+      sourceLabel: `${normStr(meta.sourceLabel || '本地 CSV 历史导入')} (${blk.interval}m)`,
+    });
+    if (!parsed.ok) {
+      allRejected.push({ rowNo: i + 1, reason: 'block_parse_failed', detail: `第 ${i + 1} 块（${blk.interval ?? '未知'}m）解析失败：${parsed.error}` });
+      continue;
+    }
+    if (parsed.versionUnverified) versionUnverified = true;
+    lastHeaderMap = parsed.headerMap;
+    totalDup += parsed.duplicates || 0;
+    totalRev += parsed.revisions || 0;
+    allRecords.push(...parsed.records);
+    allRejected.push(...parsed.rejected.map((r) => ({ ...r, interval: blk.interval })));
+    blocks.push({
+      interval: blk.interval,
+      count: parsed.records.length,
+      rejected: parsed.rejected.length,
+    });
+  }
+
+  if (!allRecords.length) {
+    return {
+      ok: false,
+      error: allRejected[0]?.detail || '未解析到任何有效 0822 CSV 记录。',
+      records: [],
+      rejected: allRejected,
+      duplicates: totalDup,
+      revisions: totalRev,
+      blocks,
+      versionUnverified,
+      headerMap: lastHeaderMap,
+    };
+  }
+
+  const merged = mergeWave0822Records([], allRecords, { nowSec: meta.receivedAt });
+  return {
+    ok: true,
+    error: null,
+    records: merged.records,
+    added: merged.added,
+    duplicates: totalDup + merged.duplicates,
+    revisions: totalRev + merged.revisions,
+    revisionEvents: merged.revisionEvents,
+    rejected: allRejected,
+    unknownFirstSeenCount: merged.records.filter((r) => !r.causalEligible).length,
+    versionColPresent: !versionUnverified,
+    versionUnverified,
+    blocks,
+    headerMap: lastHeaderMap,
   };
 }
 
@@ -1142,6 +1320,18 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
       excludedAfterAsOf: [],
       excludedUnclosed: [],
       excludedFutureRevisions: [],
+      seam: {
+        hasHistoryStatic: false,
+        historyBarCount: 0,
+        historyStartBarTime: null,
+        historyEndBarTime: null,
+        hasLiveWebhook: false,
+        liveBarCount: 0,
+        liveStartBarTime: null,
+        liveEndBarTime: null,
+        sparseExtremeOnly: false,
+        hasUnverifiedVersion: false,
+      },
       stats: {
         totalMatched: 0,
         visibleCount: 0,
@@ -1233,6 +1423,9 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
         volatilityEvents: [],
         divergenceEvents: [],
         hasUnknownFirstSeen: false,
+        hasStaticHistory: false,
+        hasWebhookLive: false,
+        hasUnverifiedVersion: false,
         hasRevision: false,
         latestFirstSeenAt: null,
         latestReceivedAt: null,
@@ -1246,6 +1439,9 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
     const slot = ensureBar(r.barTime);
     slot.origins.add(r.origin);
     if (!r.causalEligible) slot.hasUnknownFirstSeen = true;
+    if (r.origin === 'local_csv' || !r.causalEligible) slot.hasStaticHistory = true;
+    if (r.origin === 'api_tv_events' || (r.causalEligible && r.origin !== 'local_csv')) slot.hasWebhookLive = true;
+    if (r.versionUnverified) slot.hasUnverifiedVersion = true;
     if (r.isRevision || (r.revisionCountInSlot || 1) > 1) slot.hasRevision = true;
     if (Number.isFinite(r.firstSeenAt)) {
       slot.latestFirstSeenAt = slot.latestFirstSeenAt == null ? r.firstSeenAt : Math.max(slot.latestFirstSeenAt, r.firstSeenAt);
@@ -1267,7 +1463,7 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
     } else if (r.kind === 'extreme') {
       slot.extremeEvents.push(r);
       if (r.value != null) {
-        if (r.value >= 0 && slot.plot1 == null) slot.plot1 = r.value;
+        if (r.value > 0 && slot.plot1 == null) slot.plot1 = r.value;
         else if (r.value < 0 && slot.plot2 == null) slot.plot2 = r.value;
       }
     } else if (r.kind === 'volatility') {
@@ -1280,6 +1476,27 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
   const points = [...byBar.values()]
     .sort((a, b) => a.barTime - b.barTime)
     .map((slot) => ({ ...slot, origins: [...slot.origins] }));
+
+  const historyBars = points.filter((p) => p.hasStaticHistory);
+  const liveBars = points.filter((p) => p.hasWebhookLive);
+  const hasAnyContinuousCurveOrThreshold = points.some(
+    (p) => p.divergenceLine != null || p.overbought != null || p.oversold != null
+  );
+  const hasAnyExtremeOrPlot = points.some(
+    (p) => p.plot1 != null || p.plot2 != null || p.extremeEvents.length > 0
+  );
+  const seam = {
+    hasHistoryStatic: historyBars.length > 0,
+    historyBarCount: historyBars.length,
+    historyStartBarTime: historyBars[0]?.barTime ?? null,
+    historyEndBarTime: historyBars[historyBars.length - 1]?.barTime ?? null,
+    hasLiveWebhook: liveBars.length > 0,
+    liveBarCount: liveBars.length,
+    liveStartBarTime: liveBars[0]?.barTime ?? null,
+    liveEndBarTime: liveBars[liveBars.length - 1]?.barTime ?? null,
+    sparseExtremeOnly: hasAnyExtremeOrPlot && !hasAnyContinuousCurveOrThreshold,
+    hasUnverifiedVersion: points.some((p) => p.hasUnverifiedVersion),
+  };
 
   return {
     mode: effectiveMode,
@@ -1295,6 +1512,7 @@ export function buildWave0822SubchartModel(allRecords = [], context = {}, option
     excludedAfterAsOf,
     excludedUnclosed,
     excludedFutureRevisions,
+    seam,
     stats: {
       totalMatched: matched.length,
       visibleCount: visible.length,

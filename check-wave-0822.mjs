@@ -18,8 +18,10 @@ import {
   mergeWave0822Records,
   normalizeWave0822Record,
   parseChartSourceString,
+  parseUtc8DateTimeStrict,
   parseWave0822Csv,
   parseWave0822JsonEvents,
+  parseWave0822MultiBlockCsv,
   resolveActiveChartProvenance,
   sliceCandlesForVisibleRange,
 } from './src/waveFilter0822.js';
@@ -669,4 +671,128 @@ const utc8 = (iso) => Math.floor(Date.parse(iso) / 1000);
   }
 }
 
-console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');
+// ── 13. 稀疏历史 Plot（time_utc8,plot1,plot2 多周期块）+ Webhook 实时增量衔接回归（缺口不插值、不猜背离） ──
+{
+  // 13a) time_utc8 显式 UTC+8 解析精确，且普通 time 列无时区字符串仍严格拒收
+  const tParsed = parseUtc8DateTimeStrict('2026-12-25 12:00');
+  assert.equal(tParsed.ok, true);
+  assert.equal(tParsed.sec, utc8('2026-12-25T12:00:00+08:00'));
+
+  const bareTimeCsv = 'time,plot1,plot2\n2026-12-25 12:00,45.2,\n';
+  const bareRes = parseWave0822Csv(bareTimeCsv, { exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15 });
+  assert.equal(bareRes.records.length, 0, '普通 time 列不带时区后缀仍必须严格拒收');
+  assert.equal(bareRes.rejected.length, 1);
+
+  // 13b) 多周期（15m/1H/4H）稀疏 Plot 合成样例解析：不猜背离/波动预警、标记 versionUnverified、缺口不插值
+  const syntheticMultiBlock = [
+    'BTC 15m 稀疏极值合成样例',
+    '```csv',
+    'time_utc8,plot1,plot2',
+    '2026-12-29 12:00,43.5,',
+    '2026-12-29 14:30,,-47.2',
+    '2026-12-30 10:30,50,',
+    '```',
+    'BTC 1H 稀疏极值合成样例',
+    '```csv',
+    'time_utc8,plot1,plot2',
+    '2026-12-29 14:00,44.1,',
+    '```',
+    'BTC 4H 稀疏极值合成样例',
+    '```csv',
+    'time_utc8,plot1,plot2',
+    '2026-12-25 12:00,43.3,',
+    '2026-12-25 16:00,50,',
+    '```',
+  ].join('\n');
+
+  const multiParsed = parseWave0822MultiBlockCsv(syntheticMultiBlock, {
+    exchange: 'BINANCE',
+    symbol: 'BTCUSDT.P',
+    interval: 15,
+    sourceLabel: '合成多周期稀疏 Plot 历史',
+  });
+  assert.equal(multiParsed.ok, true);
+  assert.equal(multiParsed.versionUnverified, true, '缺失 version 列时必须标记 versionUnverified=true 提醒核实');
+  assert.equal(multiParsed.blocks.length, 3);
+  assert.equal(multiParsed.records.filter((r) => r.interval === 15).length, 3);
+  assert.equal(multiParsed.records.filter((r) => r.interval === 60).length, 1);
+  assert.equal(multiParsed.records.filter((r) => r.interval === 240).length, 2);
+
+  // 13c) 衔接 12/30 之后的实时 Webhook 事件（含带值 extreme、无值 extreme、volatility、方向未知 divergence）
+  const whBar1 = utc8('2026-12-30T11:00:00+08:00'); // 距离 10:30 有 1 根 10:45 缺口，绝不能插值
+  const whBar2 = utc8('2026-12-30T11:15:00+08:00');
+  const whBar3 = utc8('2026-12-30T11:30:00+08:00');
+  const whResp = await fetchTvEventsReadOnly({
+    symbol: 'BTCUSDT.P',
+    interval: 15,
+    exchange: 'BINANCE',
+    token: 'test-token',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({
+        events: [
+          {
+            exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: '15', version: '0822',
+            kind: 'extreme', direction: 'unknown', barTime: whBar1,
+            firstSeenAt: whBar1 + 904, receivedAt: whBar1 + 905, value: -44.6,
+          },
+          {
+            exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: '15', version: '0822',
+            kind: 'extreme', direction: 'unknown', barTime: whBar2,
+            firstSeenAt: whBar2 + 904, receivedAt: whBar2 + 905, value: null,
+          },
+          {
+            exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: '15', version: '0822',
+            kind: 'divergence', direction: 'unknown', barTime: whBar3,
+            firstSeenAt: whBar3 + 904, receivedAt: whBar3 + 905, value: null,
+          },
+        ],
+      }),
+    }),
+  });
+  assert.equal(whResp.ok, true);
+  assert.equal(whResp.records.length, 3);
+
+  const combined = mergeWave0822Records(multiParsed.records, whResp.records, { nowSec: whBar3 + 1000 });
+  const provBinPerp15 = resolveActiveChartProvenance(
+    { symbol: 'BTC', sourceByTf: { '15m': 'Binance UM (BTCUSDT.P)' }, timeframes: { '15m': [{ time: whBar1 }] } },
+    '15m',
+    'BTC'
+  );
+  assert.equal(provBinPerp15.verified, true);
+  assert.equal(provBinPerp15.marketType, 'perp');
+
+  // 历史静态视图：历史 Plot (3柱) + Webhook 实时 (3柱) 无缝衔接共 6 柱，中间缺口无插值、阈值分段为空、不从 Plot 猜背离
+  const staticSeam = buildWave0822SubchartModel(
+    combined.records,
+    { chartSymbol: 'BTC', exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15 },
+    { mode: 'static_history', liveNowTs: whBar3 + 1000, lastClosedBarCloseTs: whBar3 + 900, chartProvenance: provBinPerp15 }
+  );
+  assert.equal(staticSeam.overlayBlocked, false);
+  assert.equal(staticSeam.points.length, 6, '15m 应仅含 3 历史极值柱 + 3 Webhook 柱，缺口不插值');
+  assert.equal(staticSeam.seam.hasHistoryStatic, true);
+  assert.equal(staticSeam.seam.historyBarCount, 3);
+  assert.equal(staticSeam.seam.hasLiveWebhook, true);
+  assert.equal(staticSeam.seam.liveBarCount, 3);
+  assert.equal(staticSeam.seam.sparseExtremeOnly, true);
+  assert.equal(staticSeam.seam.hasUnverifiedVersion, true);
+  assert.equal(staticSeam.stats.volatilityCount, 0, '严禁从 Plot 推断波动预警');
+  assert.equal(staticSeam.stats.divergenceCount, 1, '仅独立 Webhook divergence 计入背离，Plot 不推断背离');
+  assert.equal(staticSeam.points.find((p) => p.barTime === whBar1).plot2, -44.6, '负值 Webhook extreme 应映射至下侧 plot2');
+  assert.equal(staticSeam.points.find((p) => p.barTime === whBar2).plot1, null, '无数值 Webhook extreme 不得猜超买');
+  assert.equal(staticSeam.points.find((p) => p.barTime === whBar2).plot2, null, '无数值 Webhook extreme 不得猜超卖');
+  assert.equal(buildContiguousThresholdSegments(staticSeam.points, 'overbought').length, 0, '无阈值列不得虚构阈值线');
+
+  // 因果视图 / 复盘锁：3 条历史静态 Plot（firstSeenAt=null）严格被踢出，仅放行具备真实 firstSeenAt 的 Webhook 实时记录
+  const causalSeam = buildWave0822SubchartModel(
+    combined.records,
+    { chartSymbol: 'BTC', exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15 },
+    { mode: 'causal_only', liveNowTs: whBar3 + 1000, lastClosedBarCloseTs: whBar3 + 900, chartProvenance: provBinPerp15 }
+  );
+  assert.equal(causalSeam.excludedUnknownFirstSeen.length, 3, '因果视图必须剔除全部未知 firstSeenAt 的历史静态 Plot');
+  assert.equal(causalSeam.points.length, 3, '因果视图仅展示带真实 firstSeenAt 的 3 根 Webhook 实时柱');
+}
+
+console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、稀疏 Plot(time_utc8) 与 Webhook 实时衔接、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');

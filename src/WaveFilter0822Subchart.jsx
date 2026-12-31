@@ -15,8 +15,8 @@ import {
   formatUtc8DateTime,
   mergeWave0822Records,
   normalizeWave0822Record,
-  parseWave0822Csv,
   parseWave0822JsonEvents,
+  parseWave0822MultiBlockCsv,
   readExistingPageBearerToken,
   resolveActiveChartProvenance,
   sliceCandlesForVisibleRange,
@@ -30,12 +30,42 @@ const KIND_LABELS = {
 };
 
 const EXCHANGE_OPTIONS = ['BINANCE', 'OKX', 'HYPERLIQUID'];
+const LOCAL_RECORDS_STORAGE_KEY = 'whl-wave0822-local-records-v1';
+const MAX_LOCAL_STORED_RECORDS = 4000;
+
+function readLocalStoredRecords() {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage?.getItem(LOCAL_RECORDS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((r) => r && typeof r === 'object' && Number.isFinite(r.barTime) && r.version === WAVE_0822_VERSION);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalStoredRecords(list) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!Array.isArray(list) || !list.length) {
+      window.localStorage?.removeItem(LOCAL_RECORDS_STORAGE_KEY);
+      return;
+    }
+    const capped = list.length > MAX_LOCAL_STORED_RECORDS ? list.slice(-MAX_LOCAL_STORED_RECORDS) : list;
+    window.localStorage?.setItem(LOCAL_RECORDS_STORAGE_KEY, JSON.stringify(capped));
+  } catch {
+    // 浏览器隐私模式或空间不足时静默退回纯内存
+  }
+}
 
 /**
  * 波段过滤器 0822 只读副图（QUANT-04 第一阶段）
  * - 默认关闭，用户显式开启后挂载于 K 线下方，保留既有副图
  * - 严格本机私有只读：绝不接入开单、自动决策、评分、回测或生产写入
  * - 严格核验当前周期实际交易所、完整合约、市场类型与周期，无法确认或不一致时停止叠加
+ * - 支持历史稀疏 Plot（time_utc8,plot1,plot2，中间走势允许省略、缺口不插值）与 Webhook 实时增量无缝衔接
  * - 主图复盘期间强制按复盘时点因果锁定图形、计数、悬浮读数和明细；回实时自动恢复
  * - 与主图共用横坐标（缩放、平移、十字线、触屏逐根对齐，无交集留空，阈值线遇缺口断开）
  */
@@ -65,9 +95,14 @@ export default function WaveFilter0822Subchart({
   const [tvSymbol, setTvSymbol] = useState(() => defaultTvSymbolForChart(chartBase, chartProvenance.verified ? chartProvenance.marketType : 'perp'));
   const userCustomizedContextRef = useRef(false);
   const [viewMode, setViewMode] = useState('static_history'); // static_history | causal_only（复盘期间强制因果锁定）
-  const [records, setRecords] = useState([]);
+  const [records, setRecords] = useState(() => readLocalStoredRecords());
   const [activeToolTab, setActiveToolTab] = useState('import');
   const [toolsExpanded, setToolsExpanded] = useState(false);
+
+  // 仅保存于用户本机浏览器 localStorage（绝不上传服务端、不进 Git、不碰生产存储）
+  useEffect(() => {
+    writeLocalStoredRecords(records);
+  }, [records]);
 
   // 独立实时可见时钟（Unix 秒，与复盘截止时间彻底分离）
   const [liveNowTs, setLiveNowTs] = useState(() => Math.floor(Date.now() / 1000));
@@ -472,7 +507,7 @@ export default function WaveFilter0822Subchart({
       return;
     }
 
-    // 纵轴范围（仅覆盖当前视野内有数据的柱）
+    // 纵轴范围（覆盖视野内数值；稀疏 Plot / Webhook 极值缺省阈值列时对称锁定至少 ±50，防止单侧极值裁切）
     let minV = Infinity;
     let maxV = -Infinity;
     let fallbackOB = null;
@@ -480,16 +515,22 @@ export default function WaveFilter0822Subchart({
     for (const p of activeData) {
       if (Number.isFinite(p.overbought)) fallbackOB = p.overbought;
       if (Number.isFinite(p.oversold)) fallbackOS = p.oversold;
-      const vals = [p.divergenceLine, p.overbought, p.oversold, p.overbought2, p.oversold2, p.plot1, p.plot2]
+      const extVals = (p.extremeEvents || []).map((e) => e.value).filter((v) => Number.isFinite(v));
+      const vals = [p.divergenceLine, p.overbought, p.oversold, p.overbought2, p.oversold2, p.plot1, p.plot2, ...extVals]
         .filter((v) => Number.isFinite(v));
       for (const v of vals) {
         if (v < minV) minV = v;
         if (v > maxV) maxV = v;
       }
     }
+    const isSparseNoThreshold = fallbackOB == null && fallbackOS == null;
     if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
       minV = -50;
       maxV = 50;
+    } else if (isSparseNoThreshold) {
+      const symBound = Math.max(50, Math.abs(minV), Math.abs(maxV));
+      minV = -symBound;
+      maxV = symBound;
     }
     const span = Math.max(10, maxV - minV);
     minV -= span * 0.14;
@@ -504,6 +545,20 @@ export default function WaveFilter0822Subchart({
     ctx.beginPath();
     ctx.rect(padLeft, 0, plotW, h);
     ctx.clip();
+
+    // 稀疏 Plot / 实时极值模式：仅画极淡 0 轴参考线（不虚构阈值线、不对缺口插值）
+    if (isSparseNoThreshold) {
+      const yZero = Math.round(yOf(0)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.24)' : 'rgba(148, 163, 184, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(padLeft, yZero);
+      ctx.lineTo(padLeft + plotW, yZero);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // 1) 波动预警灰色阴影（独立原始 volatilityEvents）
     for (let i = 0; i < n; i += 1) {
@@ -559,11 +614,13 @@ export default function WaveFilter0822Subchart({
     drawThresholdSeries('overbought', threshCol, [], 1.1);
     drawThresholdSeries('oversold', threshCol, [], 1.1);
 
-    // 3) 双同名 Plot 极值色柱（从上下阈值线向外生长）
-    const barW1 = Math.max(1.8, Math.min(14, barSpacing - (barSpacing >= 4 ? 1.2 : 0.4)));
-    const barW2 = Math.max(1.5, barW1 * 0.68);
+    // 3) 双同名 Plot / Webhook 极值色柱（有阈值列时从阈值线向外生长；稀疏极值模式从 0 轴画淡柱 + 外端高对比极值帽，不插值）
+    const barW1 = Math.max(2, Math.min(14, barSpacing - (barSpacing >= 4 ? 1.2 : 0.4)));
+    const barW2 = Math.max(1.6, barW1 * 0.68);
+    const liveDotCol = isLight ? '#0284c7' : '#38bdf8';
 
-    const drawExtremeCapBar = (cx, val, obRef, osRef, isSecondary) => {
+    const drawExtremeCapBar = (cx, val, obRef, osRef, isSecondary, isLiveWebhookBar) => {
+      const hasExplicitRef = obRef != null || osRef != null;
       let anchor;
       let isUpper;
       if (obRef != null && val >= obRef) {
@@ -581,10 +638,36 @@ export default function WaveFilter0822Subchart({
       const bw = isSecondary ? barW2 : barW1;
       const topY = Math.min(yAnchor, yVal);
       const barH = Math.max(2, Math.abs(yVal - yAnchor));
-      ctx.fillStyle = isUpper
+      const mainCol = isUpper
         ? (isSecondary ? redBar2Col : redBarCol)
         : (isSecondary ? greenBar2Col : greenBarCol);
-      ctx.fillRect(cx - bw / 2, topY, bw, barH);
+
+      if (hasExplicitRef) {
+        ctx.fillStyle = mainCol;
+        ctx.fillRect(cx - bw / 2, topY, bw, barH);
+      } else {
+        // 稀疏 Plot / Webhook 极值：淡色柱体连接 0 轴 + 实色外端极值帽，清晰展示 40.2..50.0 强度差异
+        ctx.save();
+        ctx.globalAlpha = isLight ? 0.34 : 0.38;
+        ctx.fillStyle = mainCol;
+        ctx.fillRect(cx - bw / 2, topY, bw, barH);
+        ctx.restore();
+
+        const capH = Math.min(barH, Math.max(4, barH * 0.28));
+        const capTop = isUpper ? topY : (topY + barH - capH);
+        ctx.fillStyle = mainCol;
+        ctx.fillRect(cx - bw / 2, capTop, bw, capH);
+      }
+
+      if (isLiveWebhookBar) {
+        const tipY = isUpper ? Math.max(5, yVal - 3.5) : Math.min(h - 5, yVal + 3.5);
+        ctx.save();
+        ctx.fillStyle = liveDotCol;
+        ctx.beginPath();
+        ctx.arc(cx, tipY, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     };
 
     for (let i = 0; i < n; i += 1) {
@@ -595,17 +678,36 @@ export default function WaveFilter0822Subchart({
       const osRef = Number.isFinite(p.oversold) ? p.oversold : fallbackOS;
       const hasP1 = Number.isFinite(p.plot1);
       const hasP2 = Number.isFinite(p.plot2);
-      if (hasP1) drawExtremeCapBar(cx, p.plot1, obRef, osRef, false);
+      const isLiveBar = Boolean(p.hasWebhookLive);
+      if (hasP1) drawExtremeCapBar(cx, p.plot1, obRef, osRef, false, isLiveBar);
       if (hasP2) {
         const sameSide = hasP1 && ((p.plot1 >= midFallback) === (p.plot2 >= midFallback));
-        drawExtremeCapBar(cx, p.plot2, obRef, osRef, sameSide);
+        drawExtremeCapBar(cx, p.plot2, obRef, osRef, sameSide, isLiveBar && !hasP1);
       }
       if (p.extremeEvents?.length && !hasP1 && !hasP2) {
+        // 无数值的 Webhook extreme 事件：中性琥珀菱形标于 0 轴，严禁猜超买/超卖或背离方向
         const yMark = yOf(midFallback);
+        const r = 4;
+        ctx.save();
         ctx.fillStyle = isLight ? '#d97706' : '#fbbf24';
+        ctx.strokeStyle = isLiveBar ? liveDotCol : (isLight ? '#92400e' : '#fef3c7');
+        ctx.lineWidth = 1.1;
         ctx.beginPath();
-        ctx.arc(cx, yMark, 2.8, 0, Math.PI * 2);
+        ctx.moveTo(cx, yMark - r);
+        ctx.lineTo(cx + r, yMark);
+        ctx.lineTo(cx, yMark + r);
+        ctx.lineTo(cx - r, yMark);
+        ctx.closePath();
         ctx.fill();
+        ctx.stroke();
+        if (barSpacing >= 8) {
+          ctx.fillStyle = isLight ? '#92400e' : '#fde68a';
+          ctx.font = '600 8px "Noto Sans SC", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText('极', cx, yMark - r - 2);
+        }
+        ctx.restore();
       }
     }
 
@@ -749,7 +851,16 @@ export default function WaveFilter0822Subchart({
 
     ctx.restore(); // 结束 plotW 裁剪
 
-    // 7) 右侧当前视野末柱数值
+    // 7) 右侧当前视野末柱数值（稀疏极值模式同步标出 0 轴参考刻度）
+    if (isSparseNoThreshold) {
+      ctx.save();
+      ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
+      ctx.fillStyle = axisText;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('0', padLeft + plotW + 6, yOf(0));
+      ctx.restore();
+    }
     let latestPoint = null;
     for (let i = n - 1; i >= 0; i -= 1) {
       const p = renderBars[i];
@@ -787,7 +898,7 @@ export default function WaveFilter0822Subchart({
     setLocalHoverBarTime(idx >= 0 ? renderBars[idx].barTime : null);
   };
 
-  // 执行本地 CSV / JSON 历史导入
+  // 执行本地 CSV / JSON 历史导入（支持单周期 CSV、time_utc8,plot1,plot2 稀疏极值表及多周期 15m/1H/4H Markdown CSV 块）
   const runLocalImport = (rawStr, sourceLabel = '本地历史导入') => {
     const trimmed = String(rawStr || '').trim();
     if (!trimmed) {
@@ -828,7 +939,7 @@ export default function WaveFilter0822Subchart({
       return;
     }
 
-    const res = parseWave0822Csv(trimmed, {
+    const res = parseWave0822MultiBlockCsv(trimmed, {
       exchange: context.exchange,
       symbol: context.symbol,
       interval: context.interval,
@@ -843,8 +954,14 @@ export default function WaveFilter0822Subchart({
     setRecords((prev) => {
       const merged = mergeWave0822Records(prev, res.records, { nowSec });
       const totalRevs = merged.revisions + res.revisions;
+      const blockNote = res.blocks?.length > 1
+        ? `（多周期识别：${res.blocks.map((b) => `${b.interval}m:${b.count}条`).join(' / ')}）`
+        : '';
+      const verNote = res.versionUnverified
+        ? '；原文件未带 version 列，请核实为 0822（不从 Plot 推断背离/预警）'
+        : '';
       const staticNote = res.unknownFirstSeenCount > 0
-        ? `（其中 ${res.unknownFirstSeenCount} 条首次可见时间未知，仅限历史静态展示、不进因果回放）`
+        ? `；其中 ${res.unknownFirstSeenCount} 条首次可见时间未知（仅历史静态展示，不进因果回放）`
         : '';
       const revNote = totalRevs > 0
         ? `；修正冲突 ${totalRevs} 条（已保留旧值与修正可见时间，修正前复盘不变）`
@@ -854,7 +971,7 @@ export default function WaveFilter0822Subchart({
         : '';
       setImportNotice({
         ok: res.records.length > 0 || res.rejected.length === 0,
-        text: `CSV 导入完成：新增 ${merged.added} 条，重复 ${merged.duplicates + res.duplicates} 条${revNote}${rejNote}${staticNote}。`,
+        text: `CSV 导入完成${blockNote}：新增 ${merged.added} 条，重复 ${merged.duplicates + res.duplicates} 条${revNote}${rejNote}${verNote}${staticNote}。`,
       });
       return merged.records;
     });
@@ -1046,6 +1163,18 @@ export default function WaveFilter0822Subchart({
         <span className="wf0822-ctx-chip">
           匹配 <b>{subchartModel.stats.visibleCount}</b> 条 / {subchartModel.stats.barCount} 柱
         </span>
+        {!subchartModel.overlayBlocked && (subchartModel.seam?.hasHistoryStatic || subchartModel.seam?.hasLiveWebhook) && (
+          <span className="wf0822-ctx-chip" title="历史静态 CSV 与实时 Webhook 增量共用同一模型与去重键，中间缺口绝不插值">
+            衔接：
+            {subchartModel.seam.hasHistoryStatic
+              ? <>历史静态 <b>{subchartModel.seam.historyBarCount}</b> 柱{subchartModel.seam.historyEndBarTime ? ` (至 ${formatUtc8DateTime(subchartModel.seam.historyEndBarTime).slice(5, 16)})` : ''}</>
+              : <>无历史静态</>}
+            {' → '}
+            {subchartModel.seam.hasLiveWebhook
+              ? <>Webhook 实时 <b>+{subchartModel.seam.liveBarCount}</b> 柱</>
+              : <>待 Webhook 实时增量</>}
+          </span>
+        )}
         {Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs) && (
           <span className="wf0822-ctx-chip" data-testid="wf0822-visible-range">
             视野 <b>{formatUtc8DateTime(visibleFromTs).slice(5, 16)}</b> – <b>{formatUtc8DateTime(visibleToTs).slice(5, 16)}</b>
@@ -1086,10 +1215,13 @@ export default function WaveFilter0822Subchart({
         </div>
       )}
 
-      {/* 实时静态模式下的未知首次可见时间显式标注条 */}
+      {/* 实时静态模式下的未知首次可见时间 / 无版本列显式标注条 */}
       {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.stats.unknownStaticCount > 0 && viewMode === 'static_history' && (
         <div className="wf0822-static-warn">
-          含 <b>{subchartModel.stats.unknownStaticCount}</b> 条<b>未知首次可见时间</b>记录：仅展示在历史静态图，严禁进入因果回放（切至「仅因果可见」或进入主图复盘将自动剔除）。
+          含 <b>{subchartModel.stats.unknownStaticCount}</b> 条<b>未知首次可见时间</b>历史静态记录（中间缺口不插值，严禁进入因果回放；切至「仅因果可见」或复盘自动剔除）。
+          {subchartModel.seam?.hasUnverifiedVersion && (
+            <span> · <b>版本待核实</b>：原 CSV 未带 <code>version</code> 列，请确认导出自 0822；严禁从 Plot1/Plot2 推断波动预警或背离方向。</span>
+          )}
         </div>
       )}
 
@@ -1098,9 +1230,13 @@ export default function WaveFilter0822Subchart({
         {inspectData ? (
           <>
             <span><b>{formatUtc8DateTime(inspectData.barTime).slice(5, 16)}</b></span>
-            <span>背离线: <b>{inspectData.divergenceLine ?? '—'}</b></span>
-            <span>Plot1: <b>{inspectData.plot1 ?? '—'}</b></span>
-            <span>Plot2: <b>{inspectData.plot2 ?? '—'}</b></span>
+            <span>来源: <b>{inspectData.hasWebhookLive && inspectData.hasStaticHistory ? '历史静态+Webhook实时' : inspectData.hasWebhookLive ? 'Webhook 实时' : '历史静态 CSV'}</b></span>
+            {inspectData.divergenceLine != null && <span>背离线: <b>{inspectData.divergenceLine}</b></span>}
+            <span>Plot1(超买极值): <b>{inspectData.plot1 != null ? Number(inspectData.plot1).toFixed(2) : '—'}</b></span>
+            <span>Plot2(超卖极值): <b>{inspectData.plot2 != null ? Number(inspectData.plot2).toFixed(2) : '—'}</b></span>
+            {inspectData.extremeEvents?.length > 0 && (
+              <span>极值事件: <b>{inspectData.extremeEvents.map((e) => (e.value != null ? e.value : '无数值(中性)')).join(' / ')}</b></span>
+            )}
             <span>波动预警: <b>{inspectData.volatilityEvents.length ? '原始事件触发' : '无'}</b></span>
             <span>
               顶底背离:{' '}
@@ -1118,7 +1254,7 @@ export default function WaveFilter0822Subchart({
           </>
         ) : (
           <span className="wf0822-readout-hint">
-            图例：灰阶梯=背离线 · 灰实线=超买/超卖边界（遇缺口断开） · 红/绿顶底色柱=双同名 Plot · 灰影=原始波动预警 · 深灰气泡=原始顶底背离（方向未知显示中性，绝不用超买超卖猜测）
+            图例：红/绿极值柱=Plot1(超买)/Plot2(超卖，缺口不插值、不推断背离) · 蓝点=Webhook 实时增量 · 琥珀菱形=无数值极值事件 · 灰阶梯=背离线 · 灰影=原始波动预警 · 深灰气泡=原始顶底背离（方向未知显示中性）
           </span>
         )}
       </div>
@@ -1158,7 +1294,7 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'import' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                仅用于导入用户合法授权、自有或获许可的本机导出数据（仅存内存，不上传、不写生产、不公布原始数据，亦不声称复刻私有指标算法）。CSV 严格校验 <code>version</code>（非 <code>0822</code> 整行拒收），拒绝纯 OHLC 文件，并按列下标映射 <code>time</code>、<code>背离线</code>、<code>超买/超卖</code>、<code>二级超买/超卖</code>、两个同名 <code>Plot</code> 及独立原始事件列。
+                仅用于导入用户合法授权、自有或获许可的本机导出数据（仅存用户本机浏览器 <code>localStorage</code>，不上传服务器、不进 Git、不写生产、不声称复刻私有算法）。支持 <code>time_utc8,plot1,plot2</code> 历史稀疏极值表（单周期或多周期 <code>15m/1H/4H</code> 批量粘贴，缺口不插值），也支持完整 TradingView CSV（含 <code>version</code> 校验、纯 OHLC 拒收、双同名 <code>Plot</code> 与独立事件列）；后续新数据可无缝通过 Webhook 实时增量衔接。
               </div>
               <div className="wf0822-btn-row">
                 <label className="wf0822-file-btn">
@@ -1176,10 +1312,11 @@ export default function WaveFilter0822Subchart({
                   onClick={() => {
                     setRecords([]);
                     setLastHeaderMap(null);
-                    setImportNotice({ ok: true, text: '已清空本机副图内存数据。' });
+                    writeLocalStoredRecords([]);
+                    setImportNotice({ ok: true, text: '已清空本机副图本地缓存与内存数据。' });
                   }}
                 >
-                  清空数据
+                  清空本机数据
                 </button>
               </div>
               <textarea
@@ -1187,14 +1324,14 @@ export default function WaveFilter0822Subchart({
                 rows={4}
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
-                placeholder="粘贴 TradingView 导出的 0822 CSV（支持两个同名 Plot 列与 version 列）或统一事件 JSON…"
+                placeholder="粘贴 time_utc8,plot1,plot2 稀疏历史极值 CSV（支持直接粘贴含 15m/1H/4H 的多段 csv 代码块）、完整 0822 CSV 或统一事件 JSON…"
               />
               {importNotice && (
                 <div className={`wf0822-notice ${importNotice.ok ? 'is-ok' : 'is-err'}`}>{importNotice.text}</div>
               )}
               {lastHeaderMap && (
                 <div className="wf0822-map-info">
-                  列映射：time=#{lastHeaderMap.time} · version={lastHeaderMap.version >= 0 ? `#${lastHeaderMap.version}` : '缺省0822'} · 背离线=#{lastHeaderMap.divergenceLine} · 超买=#{lastHeaderMap.overbought} · 超卖=#{lastHeaderMap.oversold} · 二级超买=#{lastHeaderMap.overbought2} · 二级超卖=#{lastHeaderMap.oversold2} · Plot1=#{lastHeaderMap.plot1} · Plot2=#{lastHeaderMap.plot2}（共 {lastHeaderMap.plotColumnsCount} 个 Plot 列） · 独立波动预警列={lastHeaderMap.volatilityEvent >= 0 ? `#${lastHeaderMap.volatilityEvent}` : '无（不猜）'} · 独立背离列={lastHeaderMap.divergenceEvent >= 0 ? `#${lastHeaderMap.divergenceEvent}` : '无（不猜）'}
+                  列映射：time=#{lastHeaderMap.time}{lastHeaderMap.isUtc8TimeCol ? '(UTC+8)' : ''} · version={lastHeaderMap.version >= 0 ? `#${lastHeaderMap.version}` : '未提供(待核实0822)'} · 背离线=#{lastHeaderMap.divergenceLine} · 超买=#{lastHeaderMap.overbought} · 超卖=#{lastHeaderMap.oversold} · Plot1=#{lastHeaderMap.plot1} · Plot2=#{lastHeaderMap.plot2}（共 {lastHeaderMap.plotColumnsCount} 个 Plot 列） · 独立波动预警列={lastHeaderMap.volatilityEvent >= 0 ? `#${lastHeaderMap.volatilityEvent}` : '无（不猜）'} · 独立背离列={lastHeaderMap.divergenceEvent >= 0 ? `#${lastHeaderMap.divergenceEvent}` : '无（不猜）'}
                 </div>
               )}
             </div>
@@ -1259,7 +1396,7 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'webhook' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                同源只读增量入口（对接 #8 服务端 <code>/api/tv-events</code>，不接入交易或回测）。默认关闭，需手动启用后才会携带现有页面私密认证 Bearer 发起请求。
+                同源只读增量入口（对接 #8 服务端 <code>/api/tv-events</code>，不接入交易或回测）。默认关闭，需手动启用后才会携带现有页面私密认证 Bearer 发起请求，与本机导入的历史 Plot 无缝合并去重（缺口不插值）。
               </div>
               <div className="wf0822-static-warn">
                 <b>联调来源边界：</b>#8 服务端仅接收 <b>BINANCE 永续（BTCUSDT.P · 5/15/60/240m）</b>；当前主图由 <code>/api/crypto-klines</code> 提供 <b>{chartProvenance.label}</b>（Binance 实时永续 REST 接口受区域 451 限制未接入主图）。按严格同源隔离原则，<b>绝不把 OKX 永续或 Binance 现货冒充为 Binance 永续</b>；主图非 BINANCE 永续时将阻止跨所叠加，同源场景下可直接使用与主图一致的本地 CSV/JSON 导入与增量测试。
@@ -1309,31 +1446,38 @@ export default function WaveFilter0822Subchart({
                       <th>标注时间(UTC+8)</th>
                       <th>类型</th>
                       <th>方向</th>
-                      <th>数值 / 修正</th>
+                      <th>数值 / Plot / 修正</th>
                       <th>来源</th>
                       <th>首次可见 / 延迟</th>
                       <th>因果资格</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {recentEvents.map((ev) => (
-                      <tr key={ev.storageKey || ev.dedupKey}>
-                        <td>{formatUtc8DateTime(ev.barTime).slice(5, 16)}</td>
-                        <td>{KIND_LABELS[ev.kind] || ev.kind}</td>
-                        <td>{ev.kind === 'divergence' ? directionDisplayText(ev.direction) : (ev.direction === 'unknown' ? '中性/未知' : ev.direction)}</td>
-                        <td>
-                          {ev.value != null ? ev.value : 'null'}
-                          {ev.isRevision ? ` (修正自 ${ev.previousValue ?? 'null'})` : ''}
-                        </td>
-                        <td>{ev.sourceLabel}</td>
-                        <td>
-                          {ev.firstSeenAt
-                            ? `${formatUtc8DateTime(ev.firstSeenAt).slice(5)} (${formatDelaySec(ev.delaySec)})`
-                            : '未知'}
-                        </td>
-                        <td>{ev.causalEligible ? '可因果' : '仅历史静态'}</td>
-                      </tr>
-                    ))}
+                    {recentEvents.map((ev) => {
+                      const valParts = [];
+                      if (ev.value != null) valParts.push(String(ev.value));
+                      if (ev.fields?.plot1 != null) valParts.push(`Plot1:${Number(ev.fields.plot1).toFixed(2)}`);
+                      if (ev.fields?.plot2 != null) valParts.push(`Plot2:${Number(ev.fields.plot2).toFixed(2)}`);
+                      const valText = valParts.length ? valParts.join(' / ') : 'null';
+                      return (
+                        <tr key={ev.storageKey || ev.dedupKey}>
+                          <td>{formatUtc8DateTime(ev.barTime).slice(5, 16)}</td>
+                          <td>{KIND_LABELS[ev.kind] || ev.kind}</td>
+                          <td>{ev.kind === 'divergence' ? directionDisplayText(ev.direction) : (ev.direction === 'unknown' ? '中性/未知' : ev.direction)}</td>
+                          <td>
+                            {valText}
+                            {ev.isRevision ? ` (修正自 ${ev.previousValue ?? 'null'})` : ''}
+                          </td>
+                          <td>{ev.sourceLabel}</td>
+                          <td>
+                            {ev.firstSeenAt
+                              ? `${formatUtc8DateTime(ev.firstSeenAt).slice(5)} (${formatDelaySec(ev.delaySec)})`
+                              : '未知'}
+                          </td>
+                          <td>{ev.causalEligible ? '可因果' : '仅历史静态'}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

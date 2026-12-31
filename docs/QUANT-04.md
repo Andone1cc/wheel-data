@@ -14,10 +14,10 @@
 
 | 模块 | 路径 | 职责 |
 | --- | --- | --- |
-| 统一模型 / 解析 / 去重与修正 / 来源核验 / 只读客户端 | `src/waveFilter0822.js` | 统一记录结构、双同名 `Plot` 与 `version` CSV 解析、纯 OHLC 拦截、完全重复 vs 内容修正分离保留、逐周期交易所/完整合约/市场类型（spot/perp）硬校验、复盘因果锁与实时双时钟、阈值缺口分段、同源 `GET /api/tv-events` 客户端 |
-| 只读副图组件与样式 | `src/WaveFilter0822Subchart.jsx`、`src/waveFilter0822.css` | 桌面与移动端（375/393px）深浅色自适应副图：对齐 TV 视觉（灰阶梯线、灰实线阈值遇缺口断开、从上下边界向外生长的红/绿双 `Plot` 色柱、波动预警灰影、深灰尖角气泡背离标）、与主图共用横坐标（`timeToCoordinate`）、复盘强制因果锁、来源不一致停止叠加、本地导入/增量追加/手动 Webhook 与 #8 来源边界明示 |
+| 统一模型 / 解析 / 去重与修正 / 来源核验 / 只读客户端 | `src/waveFilter0822.js` | 统一记录结构、双同名 `Plot` / 命名 `plot1,plot2`、显式 `time_utc8` 与多周期（`15m/1H/4H`）块解析、`version` 校验与缺省版本 `versionUnverified` 标注、纯 OHLC 拦截、完全重复 vs 内容修正分离保留、逐周期来源与市场类型硬校验、复盘因果锁与实时双时钟、历史静态 → Webhook 实时衔接摘要（`seam`）、阈值缺口分段、同源 `GET /api/tv-events` 客户端 |
+| 只读副图组件与样式 | `src/WaveFilter0822Subchart.jsx`、`src/waveFilter0822.css` | 桌面与移动端（375/393px）深浅色自适应副图：支持完整 TradingView CSV 与稀疏历史 Plot（仅 `plot1`/`plot2`，对称 `±50` 纵轴与淡 `0` 轴、不虚构阈值线、不对缺口插值、蓝点标出 Webhook 实时柱、琥珀菱形标出无数值 `extreme`）；本机浏览器 `localStorage` 私有持久化（绝不进 Git/不上传服务端）；与主图共用横坐标、复盘强制因果锁、来源不一致停止叠加与 #8 来源边界明示 |
 | 主图只读来源透传与归并隔离 | `api/data.js`、`src/cryptoSnapshot.mjs`、`src/CryptoKlinePanel.jsx` | `/api/crypto-klines` 逐周期返回 `sourceByTf`（前端升 `snapshot=3` 避开旧 CDN 缓存）；`mergeKlines` 仅在同一交易所+同市场类型+同合约时保留已收盘旧前缀，跨源/跨市场切换（如 OKX 永续 → Binance 现货、OKX 永续 → OKX 现货）一律丢弃旧前缀；`图层 → 副图波段过滤器 0822 (只读)`（默认关闭），同步主图视野、十字线与复盘截止时点 |
-| 自动化专项测试 | `check-wave-0822.mjs`（接入 `check-trades.mjs`） | 12 组离线与端到端断言，完整覆盖双同名 `Plot`、禁止猜背离、复盘强制因果锁、主副图视野切片、逐周期来源与现货/永续阻断、实时双时钟、CSV 版本与纯 OHLC 拒收、修正冲突与修正前复盘不变、阈值缺口断开、`mergeKlines` 跨源丢弃旧前缀、以及真实 `api/data.js` `/api/crypto-klines`（`15m/1h/4h` + 混合回退）→ `mergeKlines` → 0822 副图全链路与 `/api/tv-events` 联调边界 |
+| 自动化专项测试 | `check-wave-0822.mjs`（接入 `check-trades.mjs`） | 13 组离线与端到端断言（全部使用合成数据，原始私有数据绝不进 Git），完整覆盖双同名 `Plot`、禁止猜背离、复盘强制因果锁、主副图视野切片、逐周期来源与现货/永续阻断、实时双时钟、CSV 版本与纯 OHLC 拒收、修正冲突与修正前复盘不变、阈值缺口断开、`mergeKlines` 跨源丢弃旧前缀、真实 `api/data.js` `/api/crypto-klines`（`15m/1h/4h` + 混合回退）全链路、以及 `time_utc8,plot1,plot2` 多周期稀疏历史 Plot 与 Webhook 实时增量无缝衔接 |
 
 ---
 
@@ -27,20 +27,22 @@
 
 | CSV 表头 | 内部字段 | 图形表现 |
 | --- | --- | --- |
-| `time`（Unix 秒/毫秒或带显式时区 ISO） | `barTime`（对齐周期的 Unix 秒） | 按 `timeToCoordinate(barTime)` 与主图 K 线逐根对齐 |
-| `version`（可选，显式存在时强制校验） | `version` | 仅允许 `0822`；冲突（如 `0112`）或为空时整行拒收并注明行号 |
-| `背离线` | `fields.divergenceLine` | 灰色细阶梯线（Step Line，遇空值断开） |
-| `超买区域` / `超卖区域` | `fields.overbought` / `fields.oversold` | 上下两条灰色实线边界（仅在有值连续段绘制，遇缺口断开、不补首尾） |
+| `time`（Unix 秒/毫秒或带显式时区 ISO）或 `time_utc8`（显式 UTC+8 `YYYY-MM-DD HH:mm[:ss]`） | `barTime`（对齐周期的 Unix 秒） | 按 `timeToCoordinate(barTime)` 与主图 K 线逐根对齐（普通 `time` 列仍严格拒收无时区歧义时间） |
+| `version`（显式存在时强制校验；缺失时标 `versionUnverified` 提醒核实） | `version` / `versionUnverified` | 显式列仅允许 `0822`，冲突（如 `0112`）或为空整行拒收并注明行号；无 `version` 列（如稀疏 Plot 导出）提示人工核实为 0822 |
+| `背离线`（可选，稀疏模式可省略） | `fields.divergenceLine` | 灰色细阶梯线（Step Line，遇空值断开，绝不插值） |
+| `超买区域` / `超卖区域`（可选，稀疏模式可省略） | `fields.overbought` / `fields.oversold` | 上下两条灰色实线边界（仅在有值连续段绘制，遇缺口断开、不补首尾；缺省时不虚构阈值线） |
 | `二级超买` / `二级超卖` | `fields.overbought2` / `fields.oversold2` | 极淡灰色点线边界（同样按连续段绘制、遇缺口断开） |
-| 第 1 个 `Plot` / 第 2 个 `Plot` | `fields.plot1` / `fields.plot2` | 从超买线上沿向上生长的红柱 / 从超卖线下沿向下生长的绿柱（按列出现顺序映射，互不覆盖） |
+| 第 1 个 `Plot` / `plot1` 与第 2 个 `Plot` / `plot2` | `fields.plot1` / `fields.plot2` | 有阈值列时从上下边界向外生长；稀疏极值模式对称锁 `±50` 纵轴并画 `0` 轴淡柱+实色红/绿外端极值帽，严禁将双 Plot 误认为背离方向 |
 | 独立原始列：`波动预警` / `volatility` | `kind: "volatility"` | 灰色半透明柱状阴影（仅原始列非空/非 0 触发） |
 | 独立原始列：`顶底背离` / `divergence` + `背离方向` / `direction` | `kind: "divergence"` | TV 风格深灰尖角气泡：`空` / `多` / 原始短标签（如 `空1`），方向未知显示 `中性` |
+| Webhook 实时 `extreme`（`value` 数值或 `null`） | `kind: "extreme"` | 正值画红极值柱、负值画绿极值柱并加蓝点标识实时来源；`value=null` 画 0 轴中性琥珀菱形 `极`（绝不猜超买/超卖或背离方向） |
 | 可选：`firstSeenAt` / `receivedAt` | `firstSeenAt` / `receivedAt` | 若历史 CSV 缺失，标为 `unknown_static_history` |
 
 ### 2.2 严禁猜测、纯 OHLC 拦截与复盘/实时双时钟因果隔离
 - **纯 OHLC 文件拒收**：表头若不含任何 0822 指标/事件列（如纯 `time,open,high,low,close,volume`），直接拒收，绝不生成空指标样本。
-- **严禁猜测**：仅有 `背离线`、`超买/超卖`、`Plot` 而无独立原始事件列时，生成 `volatility = 0`、`divergence = 0`；方向未知一律显示 **中性**。
-- **主图复盘期间强制因果锁**：当主图进入历史观察复盘（存在 `replayCutoffTs`）时，副图强制按 `replayCutoffTs` 过滤图形、计数、悬浮读数和明细，自动剔除未知 `firstSeenAt`、未收盘及 `firstSeenAt > replayCutoffTs` 的迟到记录与未来修正；切换周期保持复盘时点，点击「回到实时」恢复实时模式。
+- **严禁猜测**：仅有 `背离线`、`超买/超卖`、`Plot`（含 `time_utc8,plot1,plot2` 稀疏表）而无独立原始事件列时，生成 `volatility = 0`、`divergence = 0`；方向未知一律显示 **中性**。
+- **历史静态 Plot 与 Webhook 实时无缝衔接**：本机导入的多周期（`15m/1H/4H`）历史稀疏 Plot 仅保存在用户浏览器 `localStorage`（绝不进 Git 或客户端包、不上传服务端）；后续新数据经手动启用 `GET /api/tv-events` 实时增量并入同一模型与去重键，中间缺口绝不插值，界面以衔接芯片与蓝点清晰区分「历史静态 Plot」与「Webhook 实时增量」。
+- **主图复盘期间强制因果锁**：当主图进入历史观察复盘（存在 `replayCutoffTs`）时，副图强制按 `replayCutoffTs` 过滤图形、计数、悬浮读数和明细，自动剔除未知 `firstSeenAt`（含历史静态 Plot）、未收盘及 `firstSeenAt > replayCutoffTs` 的迟到记录与未来修正；切换周期保持复盘时点，点击「回到实时」恢复实时模式。
 - **实时双时钟独立校验**：实时「仅因果可见」模式将「实时可见时钟 `liveNowTs`」与「末根已收盘时刻 `lastClosedBarCloseTs`」分开校验——已收盘柱在收盘后收到的事件（`barCloseTs <= lastClosedBarCloseTs` 且 `firstSeenAt <= liveNowTs`）立即正常显示；未收盘柱、未来 `firstSeenAt` 迟到事件仍被拦截；断线重连补收后在实时模式按真实 `firstSeenAt` 展示，而在早于 `firstSeenAt` 的历史复盘中仍不可见。
 
 ---
@@ -120,5 +122,5 @@
 
 ## 6. 验证与回滚
 
-- **自动化检查**：`npm run check`（包含 `check-wave-0822.mjs` 全部 12 组断言与原有 v10 / QUANT-02 / QUANT-03 回归）、`node check-tv-events.cjs`（#8 接收端与读取端契约回归）与 `npm run build`。
+- **自动化检查**：`npm run check`（包含 `check-wave-0822.mjs` 全部 13 组断言与原有 v10 / QUANT-02 / QUANT-03 回归）、`node check-tv-events.cjs`（#8 接收端与读取端契约回归）与 `npm run build`。
 - **回滚方案**：本阶段全部为增量只读前端文件、默认关闭开关与 `/api/crypto-klines` 3 行只读 `sourceByTf` 响应元数据，未动生产写入、Redis、`vercel.json`、`server/tvEvents.cjs` 或冻结归档；回滚仅需撤销本分支提交或关闭 PR 即可零副作用恢复。

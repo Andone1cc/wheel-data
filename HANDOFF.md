@@ -2,14 +2,14 @@
 
 最后更新：2026-12-31 · Gemini
 
-## 进行中：QUANT-04（PR #9，分支 `gemini/quant-04-shadow`，已合并最新 `origin/main` `c467b8e`，`Refs #7`，已完成 Codex 二轮复验返工，待三轮复验）
+## 进行中：QUANT-04（PR #9，分支 `gemini/quant-04-shadow`，已合并最新 `origin/main` `c467b8e`，`Refs #7`，已完成二轮返工与「稀疏历史 Plot + Webhook 实时增量」重建，待复验）
 - **第一阶段（PR #9 纯净交付）：「波段过滤器 0822 只读副图」**
-  - 完成 Codex PR #9 首轮 7 项与二轮 3 项返工：
-    1. **二轮 P1 #1（多周期 API `sourceByTf` 透传与端到端回归）**：`api/data.js` 只读 `/api/crypto-klines` 逐周期返回实际 `sourceByTf`（前端升 `snapshot=3` 避开旧 CDN 缓存），并在 `check-wave-0822.mjs` 新增真实 `api/data.js` 处理器（`15m/1h/4h` 全 OKX 与 `4h/1h=OKX, 15m=Binance Spot` 混合回退）→ `mergeKlines` → `resolveActiveChartProvenance` → 0822 副图全链路集成测试；
-    2. **二轮 P1 #2（`mergeKlines` 跨源切换丢弃旧前缀）**：`src/cryptoSnapshot.mjs` 新增 `canonicalKlineSourceIdentity`，仅在同一交易所+同市场类型+同合约（或双方无元数据）时保留已收盘旧前缀，跨源（OKX 永续 → Binance 现货）或跨市场（OKX 永续 → OKX 现货）切换时强制丢弃旧前缀，补齐 2 旧柱 + 1 新柱回归测试；
-    3. **二轮联调边界（#8 `BINANCE BTCUSDT.P` vs 主图行情源）**：已合入 `origin/main` `c467b8e`（含 Codex #8 `server/tvEvents.cjs`）；实测 `https://fapi.binance.com/fapi/v1/klines` 返回 CloudFront `HTTP/2 451` 区域拦截，服务端主图继续使用 OKX 永续优先 + Binance 现货回退；UI Webhook 面板与 [docs/QUANT-04.md](docs/QUANT-04.md) 明确告知 #8（仅接收 `BINANCE BTCUSDT.P` `5/15/60/240m`）与主图（OKX 永续 / Binance 现货）的严格同源隔离边界，绝不冒充永续叠加。
-    4. 首轮全部 7 项（复盘强制因果锁、主副图同坐标视野、四维来源硬阻断、实时双时钟、CSV `version` 与纯 OHLC 拒收、修正冲突保留旧值、阈值缺口断开）保持通过。
-  - **严格守边界**：**未改 `vercel.json`、`server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档、策略手册或生产提醒**；`api/data.js` 仅追加 3 行只读 `sourceByTf` 元数据。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 12 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
+  - 完成 Codex PR #9 首轮 7 项、二轮 3 项返工，以及按 PR #9 真实稀疏 Plot 格式（`time_utc8,plot1,plot2`）重建的「历史静态极值 → Webhook 实时增量」无缝衔接链路：
+    1. **稀疏历史 Plot（`time_utc8,plot1,plot2` 多周期块）+ Webhook 实时增量重建**：`src/waveFilter0822.js` 新增 `parseUtc8DateTimeStrict`（仅显式 `time_utc8` 表头启用 UTC+8 解析，普通 `time` 列仍严格拒收无时区时间）、`parseWave0822MultiBlockCsv`（一键粘贴单周期或 `15m/1H/4H` 多段 CSV）、`versionUnverified` 缺省版本提醒与 `seam` 衔接摘要；`src/WaveFilter0822Subchart.jsx` 新增仅本机浏览器 `localStorage` 持久化（绝不进 Git/客户端包）、稀疏模式对称 `±50` 纵轴与淡 `0` 轴、红/绿极值柱+实色外端帽（缺口不插值、不虚构阈值线、不从 Plot 猜背离/波动预警）、蓝点标出 Webhook 实时柱、琥珀菱形 `极` 标出无数值 `extreme`、以及 `历史静态 → Webhook 实时` 衔接芯片；离线内存对 PR #9 评论全部 159 条真实 Plot（`15m 117 / 1H 38 / 4H 4`）实测 **100% 零拒收** 解析、零插值、零猜背离且与后续 Webhook 实时事件无缝衔接（原始私有数据未写入仓库）。
+    2. **二轮 P1 #1（多周期 API `sourceByTf` 透传与端到端回归）**：`api/data.js` 只读 `/api/crypto-klines` 逐周期返回实际 `sourceByTf`（前端升 `snapshot=3` 避开旧 CDN 缓存），并在 `check-wave-0822.mjs` 新增真实 `api/data.js` 处理器（`15m/1h/4h` 全 OKX 与 `4h/1h=OKX, 15m=Binance Spot` 混合回退）→ `mergeKlines` → `resolveActiveChartProvenance` → 0822 副图全链路集成测试；
+    3. **二轮 P1 #2（`mergeKlines` 跨源切换丢弃旧前缀）**：`src/cryptoSnapshot.mjs` 新增 `canonicalKlineSourceIdentity`，仅在同一交易所+同市场类型+同合约（或双方无元数据）时保留已收盘旧前缀，跨源（OKX 永续 → Binance 现货）或跨市场（OKX 永续 → OKX 现货）切换时强制丢弃旧前缀；
+    4. **二轮联调边界（#8 `BINANCE BTCUSDT.P` vs 主图行情源）**：已合入 `origin/main` `c467b8e`（含 Codex #8 `server/tvEvents.cjs`）；实测 `https://fapi.binance.com/fapi/v1/klines` 返回 CloudFront `HTTP/2 451`，主图保持 OKX 永续优先 + Binance 现货回退，严格同源隔离绝不冒充永续。
+  - **严格守边界**：**未改 `vercel.json`、`server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档、策略手册或生产提醒**；`api/data.js` 仅追加 3 行只读 `sourceByTf` 元数据；原始私有数据未进 Git。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 13 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
 - **第二阶段（已拆离至独立分支 `wip/gemini-quant-04-stage2`，已从 PR #9 移出）**：#7 原多周期叠 Buff 离线实验留档，待第一阶段验收后另行评估并严格隔离外部 TV 数据入口。
 
 ## 最新改动（`main`，继 PR #6 `4e51259` 合入后）
