@@ -3,10 +3,10 @@
 - **关联任务**：`Refs #7`（本 PR 纯净交付第一阶段「波段过滤器 0822 只读副图」与只读增量前端入口；#7 原第二阶段多周期叠 Buff 离线实验已拆至独立分支 `wip/gemini-quant-04-stage2`，不纳入本 PR 验收）
 - **开发分支**：`gemini/quant-04-shadow`（已合并最新 `origin/main` `c467b8e`，含 #8 `/api/tv-events` 接收端）
 - **边界声明**：
-  1. 仅展示用户合法授权、自有或获许可的本机导出或只读增量数据；**严禁公布或提交原始数据与私人凭证**。
+  1. 仅展示用户合法授权、自有或获许可的私有历史或只读增量数据；**严禁将原始私有数据提交到公开 Git 或打入客户端 JS 包**。
   2. **不声称复刻或逆向任何私有指标算法**；页面只忠实渲染输入数据中的原始字段，严禁根据超买/超卖阈值反推或猜测「波动预警」或「顶底背离」。
-  3. **严禁接入交易、开单决策、评分、仓位、回测、警报推送或生产写入**。
-  4. **未改动 `vercel.json`、`server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档或策略手册**；`api/data.js` 仅在只读 `/api/crypto-klines` 响应中补充逐周期来源字段 `sourceByTf`（3 行纯元数据补充，不改行情源、缓存或任何写路径）；副图默认关闭，开启前对桌面端与移动端零 UI 改动、零额外网络请求。
+  3. **严禁接入交易、开单决策、评分、仓位、回测、警报推送或交易存档写入**。
+  4. **未改动 `server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档或策略手册**；`api/data.js` 仅新增只读 `/api/crypto-klines` `sourceByTf` 元数据与受 `ACCESS_PASSWORD` 鉴权保护的隔离接口 `/api/tv-history`（独立 Redis 键 `wheel_tv_display_history_v1:0822:<exchange>:<symbol>`，`Cache-Control: private, no-store`）。
 
 ---
 
@@ -14,10 +14,10 @@
 
 | 模块 | 路径 | 职责 |
 | --- | --- | --- |
-| 统一模型 / 解析 / 去重与修正 / 来源核验 / 只读客户端 | `src/waveFilter0822.js` | 统一记录结构、双同名 `Plot` / 命名 `plot1,plot2`、显式 `time_utc8` 与多周期（`15m/1H/4H`）块解析、`version` 校验与缺省版本 `versionUnverified` 标注、纯 OHLC 拦截、完全重复 vs 内容修正分离保留、逐周期来源与市场类型硬校验、复盘因果锁与实时双时钟、历史静态 → Webhook 实时衔接摘要（`seam`）、阈值缺口分段、同源 `GET /api/tv-events` 客户端 |
-| 只读副图组件与样式 | `src/WaveFilter0822Subchart.jsx`、`src/waveFilter0822.css` | 桌面与移动端（375/393px）深浅色自适应副图：支持完整 TradingView CSV 与稀疏历史 Plot（仅 `plot1`/`plot2`，对称 `±50` 纵轴与淡 `0` 轴、不虚构阈值线、不对缺口插值、蓝点标出 Webhook 实时柱、琥珀菱形标出无数值 `extreme`）；本机浏览器 `localStorage` 私有持久化（绝不进 Git/不上传服务端）；与主图共用横坐标、复盘强制因果锁、来源不一致停止叠加与 #8 来源边界明示 |
-| 主图只读来源透传与归并隔离 | `api/data.js`、`src/cryptoSnapshot.mjs`、`src/CryptoKlinePanel.jsx` | `/api/crypto-klines` 逐周期返回 `sourceByTf`（前端升 `snapshot=3` 避开旧 CDN 缓存）；`mergeKlines` 仅在同一交易所+同市场类型+同合约时保留已收盘旧前缀，跨源/跨市场切换（如 OKX 永续 → Binance 现货、OKX 永续 → OKX 现货）一律丢弃旧前缀；`图层 → 副图波段过滤器 0822 (只读)`（默认关闭），同步主图视野、十字线与复盘截止时点 |
-| 自动化专项测试 | `check-wave-0822.mjs`（接入 `check-trades.mjs`） | 13 组离线与端到端断言（全部使用合成数据，原始私有数据绝不进 Git），完整覆盖双同名 `Plot`、禁止猜背离、复盘强制因果锁、主副图视野切片、逐周期来源与现货/永续阻断、实时双时钟、CSV 版本与纯 OHLC 拒收、修正冲突与修正前复盘不变、阈值缺口断开、`mergeKlines` 跨源丢弃旧前缀、真实 `api/data.js` `/api/crypto-klines`（`15m/1h/4h` + 混合回退）全链路、以及 `time_utc8,plot1,plot2` 多周期稀疏历史 Plot 与 Webhook 实时增量无缝衔接 |
+| 统一模型 / 解析 / 去重与修正 / 来源核验 / 只读客户端 | `src/waveFilter0822.js` | 统一记录结构、双同名 `Plot` / 命名 `plot1,plot2`、显式 `time_utc8` 与多周期（`15m/1H/4H`）块解析、`version` 校验与缺省版本 `versionUnverified` 标注、纯 OHLC 拦截、完全重复 vs 内容修正分离保留、逐周期来源与市场类型硬校验、复盘因果锁与实时双时钟、历史静态 → Webhook 实时衔接摘要（`seam`）、阈值缺口分段、同源 `GET /api/tv-events` 与私有 `GET/POST /api/tv-history` 客户端 |
+| 只读副图组件与样式 | `src/WaveFilter0822Subchart.jsx`、`src/waveFilter0822.css` | 桌面与移动端（375/393px）深浅色自适应副图，**直接替换主图下方内置副图（零开关、零配置）**：自动加载私有云历史 `/api/tv-history` 并每 30 秒自动轮询 `/api/tv-events`（切周期/切回前台立即同步）；与主图共用横坐标、复盘强制因果锁、移动端未登录单行内联密码解锁 |
+| 主图只读来源透传与归并隔离 | `api/data.js`、`vercel.json`、`src/cryptoSnapshot.mjs`、`src/CryptoKlinePanel.jsx` | `/api/crypto-klines` 逐周期返回 `sourceByTf`；`/api/tv-history` 提供 `ACCESS_PASSWORD` 鉴权私有历史存储；`mergeKlines` 跨源/跨市场切换强制丢弃旧前缀；`CryptoKlinePanel` 永久挂载 `WaveFilter0822Subchart` 替换内置副图并同步主图视野、十字线与复盘截止时点 |
+| 自动化专项测试 | `check-wave-0822.mjs`（接入 `check-trades.mjs`） | 14 组离线与端到端断言（全部使用合成数据，原始私有数据绝不进 Git），覆盖双同名 `Plot`、禁止猜背离、复盘强制因果锁、主副图视野切片、逐周期来源与现货/永续阻断、实时双时钟、CSV 版本与纯 OHLC 拒收、修正冲突保留、阈值缺口断开、`mergeKlines` 跨源丢弃旧前缀、真实 `api/data.js` `/api/crypto-klines` 与私有 `/api/tv-history` 鉴权读写全链路、以及稀疏历史 Plot 与 Webhook 实时增量无缝衔接 |
 
 ---
 

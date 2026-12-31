@@ -1705,6 +1705,151 @@ export async function fetchTvEventsReadOnly({
 }
 
 /**
+ * 构建同源私有 GET /api/tv-history URL（可选 interval；留空拉取该合约全部已存周期）
+ */
+export function buildTvHistoryApiUrl({ symbol, exchange, interval = null }) {
+  const sym = normUpper(symbol);
+  const ex = normUpper(exchange);
+  if (!sym || !ex) {
+    return { ok: false, url: null, reason: 'symbol 与 exchange 均不能为空' };
+  }
+  const qs = new URLSearchParams({ symbol: sym, exchange: ex });
+  if (interval != null && interval !== '') {
+    const ivMin = normalizeIntervalMin(interval);
+    if (!ivMin) return { ok: false, url: null, reason: 'interval 必须为有效分钟数' };
+    qs.set('interval', String(ivMin));
+  }
+  return { ok: true, url: `/api/tv-history?${qs.toString()}`, reason: null };
+}
+
+/**
+ * 读取同源私有云 0822 历史稀疏 Plot（需现有页面私密认证 Bearer）
+ * 返回记录经同一 normalizeWave0822Record / mergeWave0822Records 通道入库，保留未知首见静态属性
+ */
+export async function fetchTvHistoryReadOnly({
+  symbol,
+  exchange,
+  interval = null,
+  token,
+  fetchImpl = typeof fetch === 'function' ? fetch : null,
+  signal = undefined,
+}) {
+  const built = buildTvHistoryApiUrl({ symbol, exchange, interval });
+  if (!built.ok) {
+    return { ok: false, statusLabel: '未连接', reason: built.reason, httpStatus: null, url: null, records: [], updatedAt: null };
+  }
+  const bearer = normStr(token);
+  if (!bearer) {
+    return { ok: false, statusLabel: '未登录', reason: '未检测到页面私密认证凭证', httpStatus: 401, url: built.url, records: [], updatedAt: null };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, statusLabel: '未连接', reason: '当前环境不支持 fetch', httpStatus: null, url: built.url, records: [], updatedAt: null };
+  }
+  try {
+    const res = await fetchImpl(built.url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${bearer}`,
+      },
+      cache: 'no-store',
+      signal,
+    });
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, statusLabel: '未授权', reason: `无权限（HTTP ${res.status}）`, httpStatus: res.status, url: built.url, records: [], updatedAt: null };
+    }
+    if (!res.ok) {
+      return { ok: false, statusLabel: '未连接', reason: `私有历史接口异常（HTTP ${res.status}）`, httpStatus: res.status, url: built.url, records: [], updatedAt: null };
+    }
+    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('application/json') && !ct.includes('+json')) {
+      return { ok: false, statusLabel: '未连接', reason: '服务端未返回 JSON', httpStatus: res.status, url: built.url, records: [], updatedAt: null };
+    }
+    const payload = await res.json();
+    const rawList = Array.isArray(payload?.records) ? payload.records : [];
+    const normalized = [];
+    for (const item of rawList) {
+      const r = normalizeWave0822Record(item, {
+        exchange: normUpper(exchange),
+        symbol: normUpper(symbol),
+        origin: 'private_cloud_history',
+        sourceLabel: item?.sourceLabel || '私有云历史 (0822)',
+      });
+      if (r.ok) normalized.push(r.record);
+    }
+    const merged = mergeWave0822Records([], normalized);
+    return {
+      ok: true,
+      statusLabel: '已同步私有历史',
+      reason: null,
+      httpStatus: res.status,
+      url: built.url,
+      records: merged.records,
+      updatedAt: payload?.updatedAt || null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusLabel: '未连接',
+      reason: err?.name === 'AbortError' ? '请求已取消' : `读取私有历史失败（${err?.message || '网络错误'}）`,
+      httpStatus: null,
+      url: built.url,
+      records: [],
+      updatedAt: null,
+    };
+  }
+}
+
+export async function saveTvHistoryPrivate({
+  symbol,
+  exchange,
+  records = [],
+  mode = 'merge',
+  token,
+  fetchImpl = typeof fetch === 'function' ? fetch : null,
+}) {
+  const sym = normUpper(symbol);
+  const ex = normUpper(exchange);
+  const bearer = normStr(token);
+  if (!sym || !ex || !bearer || typeof fetchImpl !== 'function') {
+    return { ok: false, reason: '缺少认证或参数' };
+  }
+  const payloadRecs = (records || [])
+    .filter((r) => r && r.exchange === ex && r.symbol === sym && r.version === WAVE_0822_VERSION && r.origin !== 'api_tv_events')
+    .map((r) => ({
+      exchange: r.exchange,
+      symbol: r.symbol,
+      interval: r.interval,
+      version: WAVE_0822_VERSION,
+      kind: r.kind,
+      direction: r.direction || 'unknown',
+      barTime: r.barTime,
+      firstSeenAt: r.firstSeenAt ?? null,
+      receivedAt: r.receivedAt ?? null,
+      value: r.value ?? null,
+      fields: r.fields || null,
+      versionUnverified: Boolean(r.versionUnverified),
+      sourceLabel: r.sourceLabel || '私有云历史 (0822)',
+    }));
+  try {
+    const res = await fetchImpl('/api/tv-history', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${bearer}`,
+      },
+      body: JSON.stringify({ exchange: ex, symbol: sym, mode, records: payloadRecs }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, reason: data?.error || `HTTP ${res.status}` };
+    return { ok: true, count: data.count ?? payloadRecs.length, updatedAt: data.updatedAt || null };
+  } catch (err) {
+    return { ok: false, reason: err?.message || '同步失败' };
+  }
+}
+
+/**
  * 生成对齐当前图表可见 K 线的合成测试 CSV（明确标注非真实/非私有数据）
  */
 export function buildSynthetic0822CsvForCandles(candles = [], { interval = 15 } = {}) {

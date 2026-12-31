@@ -2,13 +2,11 @@
 
 最后更新：2026-12-31 · Gemini
 
-## 已上线：QUANT-04 第一阶段（PR #9 已按用户要求合入 `main` 发布，`Refs #7`）
-- **第一阶段（「波段过滤器 0822 只读副图」）**：
-  - 完整包含 Codex PR #9 首轮 7 项、二轮 3 项返工、稀疏历史 Plot（`time_utc8,plot1,plot2` 多周期块）+ Webhook 实时增量无缝衔接、以及主图正下方极简无缝替位 UI：
-    1. **无缝替位原副图 + 极简 UI**：`src/CryptoKlinePanel.jsx` 保持 `showWave0822` 默认关闭（未开启零变化、原副图保留）；开启 `图层 → 副图波段过滤器 0822 (替换副图)` 时自动隐藏内置超买超卖副图并将 0822 无缝贴合挂载于 `.crypto-chart-stage` 正下方（关闭即恢复）；`src/WaveFilter0822Subchart.jsx` 与 `src/waveFilter0822.css` 收口为单行 30px 极简顶栏 + 柔和渐变极值柱/实色圆角帽/右侧彩色胶囊当前值 + 可折叠 `数据` 抽屉与本机浏览器 `localStorage` 持久化。
-    2. **多周期 API `sourceByTf` + `mergeKlines` 跨源丢弃前缀**：`api/data.js` `/api/crypto-klines` 逐周期返回 `sourceByTf`（前端 `snapshot=3`）；`src/cryptoSnapshot.mjs` 跨所/跨市场切换强制丢弃旧前缀。
-    3. **默认严守同源隔离 + 手动开启「跨所时间轴对照」**：默认 `allowCrossExchangePerp = false`（跨所阻断）；支持用户在 `数据 → Webhook` 一键开启同币种永续间跨所时间轴只读对照（如 `BINANCE BTCUSDT.P` 对齐 `OKX BTC-USDT-SWAP` 主图），顶栏显式标 `跨所 BN↔OKX`（仍严禁现货与永续混配），便于立即查看线上已收到的 `#8` 4H/1H 实时 Webhook 推送。
-    4. **严格守边界**：**未改 `vercel.json`、`server/tvEvents.cjs`、`src/cryptoQuant.js`、冻结归档、策略手册或生产提醒**；原始私有数据未进 Git。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 13 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
+## 已上线：QUANT-04 第一阶段（波段过滤器 0822 直接替换主图副图 + 私有历史与 Webhook 全自动同步）
+- **最新改进（`main`）**：
+  - **直接替换主图副图、零开关零配置**：按用户要求在 `src/CryptoKlinePanel.jsx` 中永久由 `WaveFilter0822Subchart` 直接替换内置超买超卖副图，移除 `图层` 中的副图开关；`src/WaveFilter0822Subchart.jsx` 零配置直连 `BINANCE BTCUSDT.P`（开启永续跨所时间轴对照 + 自动拉取历史与实时 Webhook），刷新、切周期或切回前台立即自动更新，每 30 秒自动轮询；移动端未登录时提供单行内联密码解锁并自动记住 `whl-cloud-pwd`。
+  - **私有历史云端存储接口 `GET/POST/DELETE /api/tv-history`（`api/data.js` + `vercel.json`）**：严格受 `ACCESS_PASSWORD` Bearer 鉴权保护（无凭证返回 `401`、`Cache-Control: private, no-store`），独立存储于 Upstash Redis 键 `wheel_tv_display_history_v1:0822:<exchange>:<symbol>`，与交易存档、开单评分、通知系统及 `server/tvEvents.cjs` 彻底隔离，**原始私有数据绝不进 Git 或公开客户端包**。
+  - **第一阶段基线能力保持不变**：多周期 `/api/crypto-klines` 逐周期 `sourceByTf`、`mergeKlines` 跨源丢弃旧前缀、稀疏历史 Plot + Webhook 无缝衔接、复盘因果锁、以及现货/永续硬隔离均保持完整；`server/tvEvents.cjs`、`src/cryptoQuant.js` 与冻结归档零改动。详见 [docs/QUANT-04.md](docs/QUANT-04.md) 与 14 组专项回归 [`check-wave-0822.mjs`](check-wave-0822.mjs)。
 - **第二阶段（保留在独立分支 `wip/gemini-quant-04-stage2`）**：#7 原多周期叠 Buff 离线实验留档，未纳入本次上线。
 
 ## 最新改动（`main`，继 PR #6 `4e51259` 合入后）

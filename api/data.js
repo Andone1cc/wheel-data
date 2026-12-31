@@ -42,7 +42,7 @@ function applySecurityAndCorsHeaders(req, res) {
   res.setHeader('Vary', 'Origin');
   if (origin && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
 }
@@ -3859,6 +3859,210 @@ module.exports = async function handler(req, res) {
 
   if (reqUrl.split('?')[0] === '/api/tv-events') {
     return require('../server/tvEvents.cjs').tvEvents(req, res, requirePassword, readRequestBody);
+  }
+
+  // ══════════════════════════════════════════════════
+  // 私有 0822 历史稀疏 Plot 存储接口（仅个人鉴权只读/写入展示用）
+  // 严格与交易评分、回测、归档、通知及 /api/tv-events 隔离，不进 Git / 客户端包
+  // ══════════════════════════════════════════════════
+  if (reqUrl.split('?')[0] === '/api/tv-history') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.removeHeader('Access-Control-Allow-Origin');
+    if (!['GET', 'POST', 'DELETE'].includes(req.method)) {
+      return res.status(405).json({ error: 'Method not allowed' });
+    }
+    if (!requirePassword('请先登录后访问 0822 私有历史数据')) return;
+
+    const TV_HIST_INTERVALS = new Set([5, 15, 60, 240]);
+    const TV_HIST_KINDS = new Set(['sample', 'extreme', 'volatility', 'divergence']);
+    const TV_HIST_DIRS = new Set(['long', 'short', 'neutral', 'unknown']);
+    const TV_HIST_MAX_RECORDS = 2000;
+
+    const cleanUpper = (v, re, fallback) => {
+      const s = String(v || fallback || '').trim().toUpperCase();
+      return re.test(s) ? s : '';
+    };
+    const safeNum = (v) => {
+      if (v === null || v === undefined || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const sanitizeRecord = (raw, defEx, defSym) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const exchange = cleanUpper(raw.exchange, /^[A-Z0-9_-]{2,20}$/, defEx);
+      const symbol = cleanUpper(raw.symbol, /^[A-Z0-9._-]{3,28}$/, defSym);
+      const interval = Number(raw.interval);
+      const version = String(raw.version || '0822').trim();
+      const kind = String(raw.kind || '').trim().toLowerCase();
+      const direction = TV_HIST_DIRS.has(String(raw.direction || 'unknown').trim().toLowerCase())
+        ? String(raw.direction || 'unknown').trim().toLowerCase()
+        : 'unknown';
+      const barTime = Number(raw.barTime);
+      if (!exchange || !symbol || !TV_HIST_INTERVALS.has(interval) || version !== '0822' || !TV_HIST_KINDS.has(kind)) {
+        return null;
+      }
+      if (!Number.isInteger(barTime) || barTime <= 0 || barTime % (interval * 60) !== 0) return null;
+      const firstSeenAt = raw.firstSeenAt === null || raw.firstSeenAt === undefined || raw.firstSeenAt === ''
+        ? null
+        : (Number.isInteger(Number(raw.firstSeenAt)) ? Number(raw.firstSeenAt) : null);
+      const receivedAt = raw.receivedAt === null || raw.receivedAt === undefined || raw.receivedAt === ''
+        ? null
+        : (Number.isInteger(Number(raw.receivedAt)) ? Number(raw.receivedAt) : null);
+      const value = safeNum(raw.value);
+      let fields = null;
+      if (raw.fields && typeof raw.fields === 'object') {
+        fields = {
+          divergenceLine: safeNum(raw.fields.divergenceLine),
+          overbought: safeNum(raw.fields.overbought),
+          oversold: safeNum(raw.fields.oversold),
+          overbought2: safeNum(raw.fields.overbought2),
+          oversold2: safeNum(raw.fields.oversold2),
+          plot1: safeNum(raw.fields.plot1),
+          plot2: safeNum(raw.fields.plot2),
+        };
+      }
+      return {
+        exchange,
+        symbol,
+        interval,
+        version: '0822',
+        kind,
+        direction,
+        barTime,
+        firstSeenAt,
+        receivedAt,
+        value,
+        fields,
+        versionUnverified: Boolean(raw.versionUnverified),
+        origin: 'private_cloud_history',
+        sourceLabel: String(raw.sourceLabel || '私有云历史 (0822)').slice(0, 64),
+      };
+    };
+
+    const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
+    const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+    const useRedis = Boolean(redisUrl && redisToken);
+    if (!useRedis && process.env.NODE_ENV === 'production') {
+      return res.status(503).json({ error: '私有历史存储未配置' });
+    }
+    if (!globalThis.__tvHistoryMemStore) globalThis.__tvHistoryMemStore = new Map();
+    const readHistKey = async (key) => {
+      if (useRedis) return redisGet(redisUrl, redisToken, key);
+      return globalThis.__tvHistoryMemStore.get(key) || null;
+    };
+    const writeHistKey = async (key, valStr) => {
+      if (useRedis) return redisSet(redisUrl, redisToken, key, valStr);
+      globalThis.__tvHistoryMemStore.set(key, valStr);
+      return true;
+    };
+
+    const parsedUrl = new URL(reqUrl, 'http://localhost');
+    const qExchange = cleanUpper(parsedUrl.searchParams.get('exchange'), /^[A-Z0-9_-]{2,20}$/, 'BINANCE');
+    const qSymbol = cleanUpper(parsedUrl.searchParams.get('symbol'), /^[A-Z0-9._-]{3,28}$/, 'BTCUSDT.P');
+    const qIntervalRaw = parsedUrl.searchParams.get('interval');
+    const qInterval = qIntervalRaw ? Number(qIntervalRaw) : null;
+    if (!qExchange || !qSymbol || (qIntervalRaw && !TV_HIST_INTERVALS.has(qInterval))) {
+      return res.status(400).json({ error: '无效的 exchange / symbol / interval 参数' });
+    }
+    const histKey = `wheel_tv_display_history_v1:0822:${qExchange}:${qSymbol}`;
+
+    if (req.method === 'GET') {
+      try {
+        const rawStr = await readHistKey(histKey);
+        let stored = { updatedAt: null, records: [] };
+        if (rawStr) {
+          try { stored = JSON.parse(rawStr) || stored; } catch {}
+        }
+        const allRecs = Array.isArray(stored.records) ? stored.records : [];
+        const filtered = qInterval ? allRecs.filter((r) => Number(r?.interval) === qInterval) : allRecs;
+        return res.status(200).json({
+          ok: true,
+          exchange: qExchange,
+          symbol: qSymbol,
+          version: '0822',
+          updatedAt: stored.updatedAt || null,
+          count: filtered.length,
+          records: filtered,
+        });
+      } catch (err) {
+        return res.status(503).json({ error: '读取私有历史失败', detail: err.message });
+      }
+    }
+
+    if (req.method === 'DELETE') {
+      try {
+        const updatedAt = Math.floor(Date.now() / 1000);
+        await writeHistKey(histKey, JSON.stringify({ updatedAt, records: [] }));
+        return res.status(200).json({ ok: true, exchange: qExchange, symbol: qSymbol, count: 0, updatedAt });
+      } catch (err) {
+        return res.status(503).json({ error: '清空私有历史失败', detail: err.message });
+      }
+    }
+
+    // POST: 写入/合并私有历史记录
+    let bodyObj;
+    try {
+      const rawBody = typeof req.body === 'string'
+        ? req.body
+        : (req.body && typeof req.body === 'object' ? JSON.stringify(req.body) : await readRequestBody(req, 512 * 1024));
+      bodyObj = JSON.parse(rawBody || '{}');
+    } catch (err) {
+      return res.status(err.statusCode === 413 ? 413 : 400).json({ error: '无效 JSON 请求体' });
+    }
+
+    const bodyEx = cleanUpper(bodyObj?.exchange, /^[A-Z0-9_-]{2,20}$/, qExchange);
+    const bodySym = cleanUpper(bodyObj?.symbol, /^[A-Z0-9._-]{3,28}$/, qSymbol);
+    if (!bodyEx || !bodySym) {
+      return res.status(400).json({ error: '缺少合法 exchange 或 symbol' });
+    }
+    const targetKey = `wheel_tv_display_history_v1:0822:${bodyEx}:${bodySym}`;
+    const incomingRaw = Array.isArray(bodyObj?.records) ? bodyObj.records : [];
+    if (incomingRaw.length > TV_HIST_MAX_RECORDS) {
+      return res.status(400).json({ error: `单次最多写入 ${TV_HIST_MAX_RECORDS} 条记录` });
+    }
+    const sanitized = [];
+    let rejected = 0;
+    for (const item of incomingRaw) {
+      const clean = sanitizeRecord(item, bodyEx, bodySym);
+      if (clean && clean.exchange === bodyEx && clean.symbol === bodySym) sanitized.push(clean);
+      else rejected += 1;
+    }
+
+    const mode = bodyObj?.mode === 'replace' ? 'replace' : 'merge';
+    try {
+      let existing = [];
+      if (mode === 'merge') {
+        const rawStr = await readHistKey(targetKey);
+        if (rawStr) {
+          try {
+            const parsed = JSON.parse(rawStr);
+            if (Array.isArray(parsed?.records)) existing = parsed.records;
+          } catch {}
+        }
+      }
+      const dedup = new Map();
+      const keyOf = (r) => `${r.exchange}|${r.symbol}|${r.interval}|0822|${r.kind}|${r.barTime}|${r.firstSeenAt ?? 'unknown'}`;
+      for (const r of existing) dedup.set(keyOf(r), r);
+      for (const r of sanitized) dedup.set(keyOf(r), r);
+      const nextRecords = [...dedup.values()]
+        .sort((a, b) => a.interval - b.interval || a.barTime - b.barTime || a.kind.localeCompare(b.kind))
+        .slice(-TV_HIST_MAX_RECORDS);
+      const updatedAt = Math.floor(Date.now() / 1000);
+      const saved = await writeHistKey(targetKey, JSON.stringify({ updatedAt, records: nextRecords }));
+      if (!saved) return res.status(503).json({ error: '写入私有历史存储失败' });
+      return res.status(200).json({
+        ok: true,
+        exchange: bodyEx,
+        symbol: bodySym,
+        mode,
+        accepted: sanitized.length,
+        rejected,
+        count: nextRecords.length,
+        updatedAt,
+      });
+    } catch (err) {
+      return res.status(503).json({ error: '保存私有历史失败', detail: err.message });
+    }
   }
 
   // ══════════════════════════════════════════════════

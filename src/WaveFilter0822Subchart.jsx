@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './waveFilter0822.css';
 import {
+  EXISTING_PAGE_AUTH_STORAGE_KEY,
   TF_TO_INTERVAL_MIN,
   WAVE_0822_VERSION,
   buildContiguousThresholdSegments,
@@ -11,6 +12,7 @@ import {
   directionDisplayText,
   extractBaseSymbol,
   fetchTvEventsReadOnly,
+  fetchTvHistoryReadOnly,
   formatDelaySec,
   formatUtc8DateTime,
   mergeWave0822Records,
@@ -19,6 +21,7 @@ import {
   parseWave0822MultiBlockCsv,
   readExistingPageBearerToken,
   resolveActiveChartProvenance,
+  saveTvHistoryPrivate,
   sliceCandlesForVisibleRange,
 } from './waveFilter0822.js';
 
@@ -32,6 +35,7 @@ const KIND_LABELS = {
 const EXCHANGE_OPTIONS = ['BINANCE', 'OKX', 'HYPERLIQUID'];
 const LOCAL_RECORDS_STORAGE_KEY = 'whl-wave0822-local-records-v1';
 const MAX_LOCAL_STORED_RECORDS = 4000;
+const LIVE_FEED_INTERVALS = [15, 60, 240];
 
 function readLocalStoredRecords() {
   if (typeof window === 'undefined') return [];
@@ -61,11 +65,9 @@ function writeLocalStoredRecords(list) {
 }
 
 /**
- * 波段过滤器 0822 只读副图（QUANT-04 第一阶段）
- * - 默认关闭，用户显式开启后挂载于 K 线下方，保留既有副图
- * - 严格本机私有只读：绝不接入开单、自动决策、评分、回测或生产写入
- * - 严格核验当前周期实际交易所、完整合约、市场类型与周期，无法确认或不一致时停止叠加
- * - 支持历史稀疏 Plot（time_utc8,plot1,plot2，中间走势允许省略、缺口不插值）与 Webhook 实时增量无缝衔接
+ * 波段过滤器 0822 只读副图（直接替换主图下方副图，零配置自动加载私有历史 + 实时 Webhook）
+ * - 严格个人私有只读展示：绝不接入开单、自动决策、评分、回测或生产写入
+ * - 自动从私有云 `/api/tv-history` 加载历史稀疏 Plot，并自动轮询 `/api/tv-events` 无缝衔接实时 Webhook
  * - 主图复盘期间强制按复盘时点因果锁定图形、计数、悬浮读数和明细；回实时自动恢复
  * - 与主图共用横坐标（缩放、平移、十字线、触屏逐根对齐，无交集留空，阈值线遇缺口断开）
  */
@@ -91,15 +93,40 @@ export default function WaveFilter0822Subchart({
     [activePayload, timeframe, chartBase]
   );
 
-  const [exchange, setExchange] = useState(() => (chartProvenance.verified ? chartProvenance.exchange : 'BINANCE'));
-  const [tvSymbol, setTvSymbol] = useState(() => defaultTvSymbolForChart(chartBase, chartProvenance.verified ? chartProvenance.marketType : 'perp'));
-  const userCustomizedContextRef = useRef(false);
+  // 零配置默认直连 BINANCE 永续（与 TradingView Webhook 及私有历史一致），允许同币种永续跨所时间轴对照
+  const [exchange, setExchange] = useState('BINANCE');
+  const [tvSymbol, setTvSymbol] = useState(() => defaultTvSymbolForChart(chartBase, 'perp'));
+  const [allowCrossExchangePerp, setAllowCrossExchangePerp] = useState(true);
   const [viewMode, setViewMode] = useState('static_history'); // static_history | causal_only（复盘期间强制因果锁定）
   const [records, setRecords] = useState(() => readLocalStoredRecords());
-  const [activeToolTab, setActiveToolTab] = useState('import');
+  const [activeToolTab, setActiveToolTab] = useState('webhook');
   const [toolsExpanded, setToolsExpanded] = useState(false);
 
-  // 仅保存于用户本机浏览器 localStorage（绝不上传服务端、不进 Git、不碰生产存储）
+  // 页面私密认证凭证（与主看板共用 whl-cloud-pwd，支持移动端内联解锁）
+  const [authToken, setAuthToken] = useState(() => readExistingPageBearerToken());
+  const [authNeedsUnlock, setAuthNeedsUnlock] = useState(false);
+  const [unlockInput, setUnlockInput] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historySyncNote, setHistorySyncNote] = useState('');
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const syncToken = () => {
+      const next = readExistingPageBearerToken();
+      setAuthToken((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener('storage', syncToken);
+    window.addEventListener('focus', syncToken);
+    return () => {
+      window.removeEventListener('storage', syncToken);
+      window.removeEventListener('focus', syncToken);
+    };
+  }, []);
+
+  // 同步缓存到用户本机浏览器 localStorage（加速首屏渲染，真实数据始终以私有云与 Webhook 为准）
   useEffect(() => {
     writeLocalStoredRecords(records);
   }, [records]);
@@ -113,20 +140,13 @@ export default function WaveFilter0822Subchart({
     return () => clearInterval(tick);
   }, []);
 
-  // 当主图来源首次核验通过且用户未手动改选时，自动对齐当前主图交易所与市场类型
-  useEffect(() => {
-    if (!chartProvenance.verified || userCustomizedContextRef.current) return;
-    setExchange(chartProvenance.exchange);
-    setTvSymbol(defaultTvSymbolForChart(chartBase, chartProvenance.marketType));
-  }, [chartProvenance.verified, chartProvenance.exchange, chartProvenance.marketType, chartBase]);
-
   // 切换主图币种时，自动刷新合约名（保持标的同步）
   useEffect(() => {
     setTvSymbol((prev) => {
       if (extractBaseSymbol(prev) === chartBase) return prev;
-      return defaultTvSymbolForChart(chartBase, chartProvenance.verified ? chartProvenance.marketType : 'perp');
+      return defaultTvSymbolForChart(chartBase, 'perp');
     });
-  }, [chartBase, chartProvenance.verified, chartProvenance.marketType]);
+  }, [chartBase]);
 
   // 本地导入状态
   const [importText, setImportText] = useState('');
@@ -162,12 +182,12 @@ export default function WaveFilter0822Subchart({
     setAppendFirstSeenAt(String(aligned + tfSec + 5));
   }, [latestClosedBar?.time, tfSec, chartBase]);
 
-  // 同源只读 GET /api/tv-events（默认关闭，仅用户手动启用后发起）
-  const [apiEnabled, setApiEnabled] = useState(false);
+  // 同源只读 GET /api/tv-events（默认自动启用并每 30 秒同步，无需手动配置）
+  const [apiEnabled, setApiEnabled] = useState(true);
   const [apiStatus, setApiStatus] = useState({
     connected: false,
-    statusLabel: '未启用',
-    reason: '默认关闭；手动启用后按当前标的/来源/周期发起同源只读 GET /api/tv-events',
+    statusLabel: '等待同步',
+    reason: null,
     lastSyncAt: null,
     httpStatus: null,
     added: 0,
@@ -203,7 +223,9 @@ export default function WaveFilter0822Subchart({
     interval: intervalMin,
   }), [chartBase, exchange, tvSymbol, intervalMin]);
 
-  const [allowCrossExchangePerp, setAllowCrossExchangePerp] = useState(false);
+  const isSupportedLiveWebhookFeed = context.exchange === 'BINANCE'
+    && context.symbol === 'BTCUSDT.P'
+    && [5, 15, 60, 240].includes(context.interval);
 
   const isReplayLocked = Number.isFinite(replayCutoffTs);
 
@@ -224,9 +246,67 @@ export default function WaveFilter0822Subchart({
     [context.symbol, context.interval, context.exchange]
   );
 
-  const hasBearerToken = Boolean(readExistingPageBearerToken());
+  const hasBearerToken = Boolean(authToken);
 
-  const pullTvEventsOnce = useCallback(async (abortSignal) => {
+  // 自动拉取私有云历史（GET /api/tv-history：一次拉齐 15m/1H/4H 全部已存历史 Plot）
+  const pullPrivateHistoryOnce = useCallback(async (abortSignal, overrideToken = null) => {
+    const token = overrideToken ?? authToken;
+    if (!token) {
+      setAuthNeedsUnlock(true);
+      return { ok: false, httpStatus: 401 };
+    }
+    setHistoryLoading(true);
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const res = await fetchTvHistoryReadOnly({
+        symbol: context.symbol,
+        exchange: context.exchange,
+        token,
+        signal: abortSignal,
+      });
+      if (!res.ok) {
+        if (res.httpStatus === 401 || res.httpStatus === 403) {
+          setAuthNeedsUnlock(true);
+        }
+        setHistorySyncNote(res.reason || '历史未同步');
+        return res;
+      }
+      setAuthNeedsUnlock(false);
+      if (res.records.length > 0) {
+        setRecords((prev) => mergeWave0822Records(prev, res.records, { nowSec }).records);
+      }
+      setHistorySyncNote(`私有历史 ${res.records.length} 条`);
+      return res;
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [authToken, context.symbol, context.exchange]);
+
+  useEffect(() => {
+    if (!authToken) {
+      setAuthNeedsUnlock(true);
+      return undefined;
+    }
+    const controller = new AbortController();
+    pullPrivateHistoryOnce(controller.signal);
+    return () => controller.abort();
+  }, [authToken, pullPrivateHistoryOnce]);
+
+  const pullTvEventsOnce = useCallback(async (abortSignal, { prewarmAllTfs = false, overrideToken = null } = {}) => {
+    if (!isSupportedLiveWebhookFeed) {
+      setApiStatus({
+        connected: false,
+        statusLabel: '仅 BTC 接入',
+        reason: '当前 Webhook 实时源仅配置了 BINANCE BTCUSDT.P（5m/15m/1H/4H）',
+        lastSyncAt: Math.floor(Date.now() / 1000),
+        httpStatus: null,
+        added: 0,
+        duplicates: 0,
+        revisions: 0,
+        rejected: 0,
+      });
+      return;
+    }
     if (subchartModel.overlayBlocked) {
       setApiStatus({
         connected: false,
@@ -241,25 +321,49 @@ export default function WaveFilter0822Subchart({
       });
       return;
     }
-    const token = readExistingPageBearerToken();
+    const token = overrideToken ?? authToken;
+    if (!token) {
+      setAuthNeedsUnlock(true);
+      setApiStatus({
+        connected: false,
+        statusLabel: '待输入密码',
+        reason: '请输入看板访问密码以自动加载私有历史与实时 Webhook',
+        lastSyncAt: Math.floor(Date.now() / 1000),
+        httpStatus: 401,
+        added: 0,
+        duplicates: 0,
+        revisions: 0,
+        rejected: 0,
+      });
+      return;
+    }
     setApiFetching(true);
     try {
       const nowSec = Math.floor(Date.now() / 1000);
       setLiveNowTs(nowSec);
-      const res = await fetchTvEventsReadOnly({
-        symbol: context.symbol,
-        interval: context.interval,
-        exchange: context.exchange,
-        token,
-        signal: abortSignal,
-      });
-      if (!res.ok) {
+      const targetIntervals = prewarmAllTfs
+        ? [...new Set([context.interval, ...LIVE_FEED_INTERVALS])]
+        : [context.interval];
+      const results = await Promise.all(
+        targetIntervals.map((iv) => fetchTvEventsReadOnly({
+          symbol: context.symbol,
+          interval: iv,
+          exchange: context.exchange,
+          token,
+          signal: abortSignal,
+        }))
+      );
+      const primary = results[0];
+      if (!primary?.ok) {
+        if (primary?.httpStatus === 401 || primary?.httpStatus === 403) {
+          setAuthNeedsUnlock(true);
+        }
         setApiStatus({
           connected: false,
-          statusLabel: res.statusLabel || '未连接',
-          reason: res.reason || '接口未连接',
+          statusLabel: primary?.statusLabel || '未连接',
+          reason: primary?.reason || '接口未连接',
           lastSyncAt: nowSec,
-          httpStatus: res.httpStatus,
+          httpStatus: primary?.httpStatus ?? null,
           added: 0,
           duplicates: 0,
           revisions: 0,
@@ -267,39 +371,46 @@ export default function WaveFilter0822Subchart({
         });
         return;
       }
+      setAuthNeedsUnlock(false);
+      const allIncoming = results.filter((r) => r?.ok).flatMap((r) => r.records || []);
       let addedCount = 0;
-      let dupCount = res.duplicates || 0;
-      let revCount = res.revisions || 0;
-      setRecords((prev) => {
-        const merged = mergeWave0822Records(prev, res.records, { nowSec });
-        addedCount = merged.added;
-        dupCount += merged.duplicates;
-        revCount += merged.revisions;
-        return merged.records;
-      });
+      let dupCount = results.reduce((s, r) => s + (r?.duplicates || 0), 0);
+      let revCount = results.reduce((s, r) => s + (r?.revisions || 0), 0);
+      const rejCount = results.reduce((s, r) => s + (r?.rejected?.length || 0), 0);
+      if (allIncoming.length > 0) {
+        setRecords((prev) => {
+          const merged = mergeWave0822Records(prev, allIncoming, { nowSec });
+          addedCount = merged.added;
+          dupCount += merged.duplicates;
+          revCount += merged.revisions;
+          return merged.records;
+        });
+      }
       setApiStatus({
         connected: true,
-        statusLabel: res.statusLabel,
+        statusLabel: primary.statusLabel,
         reason: null,
         lastSyncAt: nowSec,
-        httpStatus: res.httpStatus,
+        httpStatus: primary.httpStatus,
         added: addedCount,
         duplicates: dupCount,
         revisions: revCount,
-        rejected: res.rejected?.length || 0,
+        rejected: rejCount,
       });
     } finally {
       setApiFetching(false);
     }
-  }, [context.symbol, context.interval, context.exchange, subchartModel.overlayBlocked, subchartModel.blockReason]);
+  }, [authToken, context.symbol, context.interval, context.exchange, isSupportedLiveWebhookFeed, subchartModel.overlayBlocked, subchartModel.blockReason]);
 
-  // 仅在用户手动开启 apiEnabled 时才发起同源只读 GET /api/tv-events
+  // 自动拉取与每 30 秒轮询实时 Webhook（切换周期、恢复前台立即同步）
+  const prewarmedRef = useRef(false);
+  const lastFocusPullRef = useRef(0);
   useEffect(() => {
     if (!apiEnabled) {
-      setApiStatus((prev) => (prev.statusLabel === '未启用' ? prev : {
+      setApiStatus((prev) => (prev.statusLabel === '已暂停' ? prev : {
         connected: false,
-        statusLabel: '未启用',
-        reason: '默认关闭；手动启用后按当前标的/来源/周期发起同源只读 GET /api/tv-events',
+        statusLabel: '已暂停',
+        reason: '已手动暂停 Webhook 自动刷新',
         lastSyncAt: prev.lastSyncAt,
         httpStatus: null,
         added: 0,
@@ -310,19 +421,60 @@ export default function WaveFilter0822Subchart({
       return undefined;
     }
     const controller = new AbortController();
-    let pollTimer = null;
-    const debounceTimer = setTimeout(() => {
+    const shouldPrewarm = !prewarmedRef.current && isSupportedLiveWebhookFeed && Boolean(authToken) && !subchartModel.overlayBlocked;
+    if (shouldPrewarm) prewarmedRef.current = true;
+    pullTvEventsOnce(controller.signal, { prewarmAllTfs: shouldPrewarm });
+
+    const pollTimer = setInterval(() => {
       pullTvEventsOnce(controller.signal);
-      pollTimer = setInterval(() => {
-        pullTvEventsOnce(controller.signal);
-      }, 30000);
-    }, 300);
+    }, 30000);
+
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusPullRef.current < 5000) return;
+      lastFocusPullRef.current = now;
+      pullTvEventsOnce(controller.signal);
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+
     return () => {
-      clearTimeout(debounceTimer);
-      if (pollTimer) clearInterval(pollTimer);
+      clearInterval(pollTimer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
       controller.abort();
     };
-  }, [apiEnabled, pullTvEventsOnce]);
+  }, [apiEnabled, authToken, isSupportedLiveWebhookFeed, subchartModel.overlayBlocked, pullTvEventsOnce]);
+
+  const handleInlineUnlock = async (e) => {
+    e.preventDefault();
+    const pwd = String(unlockInput || '').trim();
+    if (!pwd) return;
+    setUnlockBusy(true);
+    setUnlockError('');
+    try {
+      const res = await fetchTvHistoryReadOnly({
+        symbol: context.symbol,
+        exchange: context.exchange,
+        token: pwd,
+      });
+      if (!res.ok) {
+        setUnlockError(res.httpStatus === 401 ? '访问密码不正确' : (res.reason || '验证失败'));
+        return;
+      }
+      try { window.localStorage?.setItem(EXISTING_PAGE_AUTH_STORAGE_KEY, pwd); } catch {}
+      setAuthToken(pwd);
+      setAuthNeedsUnlock(false);
+      setUnlockInput('');
+      if (res.records.length > 0) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        setRecords((prev) => mergeWave0822Records(prev, res.records, { nowSec }).records);
+      }
+      setHistorySyncNote(`私有历史 ${res.records.length} 条`);
+      pullTvEventsOnce(undefined, { prewarmAllTfs: true, overrideToken: pwd });
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
 
   // 严格按主图可见时间窗切片（读取 fromTime/toTime，无交集时留空，绝不回退到最后 120 根）
   const { renderBars, visibleStartIdx, visibleFromTs, visibleToTs, hasVisibleData } = useMemo(() => {
@@ -511,8 +663,14 @@ export default function WaveFilter0822Subchart({
         emptyMsg = `因果模式已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条历史静态记录`;
       } else if (subchartModel.stats.visibleCount > 0) {
         emptyMsg = `当前视野无 0822 记录`;
+      } else if (historyLoading || apiFetching) {
+        emptyMsg = `正在同步 0822 历史与实时 Webhook…`;
+      } else if (!hasBearerToken || authNeedsUnlock) {
+        emptyMsg = `输入访问密码后自动加载 0822 历史与实时 Webhook`;
+      } else if (!isSupportedLiveWebhookFeed) {
+        emptyMsg = `当前仅接入 BTC 0822 历史与实时 Webhook`;
       } else {
-        emptyMsg = `点击右上「数据」导入 CSV 或启用 Webhook`;
+        emptyMsg = `暂无 0822 记录（Webhook 每 30 秒自动同步）`;
       }
       drawCenteredMessage(emptyMsg, false);
       return;
@@ -1139,9 +1297,37 @@ export default function WaveFilter0822Subchart({
 
   const alignToChartProvenance = () => {
     if (!chartProvenance.verified) return;
-    userCustomizedContextRef.current = false;
     setExchange(chartProvenance.exchange);
     setTvSymbol(defaultTvSymbolForChart(chartBase, chartProvenance.marketType));
+  };
+
+  const handleManualSyncAll = () => {
+    pullPrivateHistoryOnce();
+    pullTvEventsOnce(undefined, { prewarmAllTfs: true });
+  };
+
+  const handleSyncToPrivateCloud = async () => {
+    if (!authToken) {
+      setImportNotice({ ok: false, text: '请先输入看板访问密码后再同步到私有云。' });
+      return;
+    }
+    setCloudSyncing(true);
+    try {
+      const res = await saveTvHistoryPrivate({
+        symbol: context.symbol,
+        exchange: context.exchange,
+        records,
+        mode: 'merge',
+        token: authToken,
+      });
+      if (res.ok) {
+        setImportNotice({ ok: true, text: `已同步到私有云（共 ${res.count} 条历史记录，桌面/手机将自动加载）。` });
+      } else {
+        setImportNotice({ ok: false, text: `私有云同步失败：${res.reason}` });
+      }
+    } finally {
+      setCloudSyncing(false);
+    }
   };
 
   const recentEvents = useMemo(
@@ -1155,7 +1341,7 @@ export default function WaveFilter0822Subchart({
       data-theme={theme}
       aria-label="波段过滤器 0822 只读副图"
     >
-      {/* 极简单行顶栏：0822 标识 + 悬浮/摘要读数 + 静态/因果切 + 数据抽屉开关 */}
+      {/* 极简单行顶栏：0822 标识 + 悬浮/摘要读数 + 静态/因果切 + 刷新 + 可选抽屉 */}
       <div className="wf0822-head">
         <div className="wf0822-title-row">
           <span className="wf0822-title">
@@ -1186,8 +1372,11 @@ export default function WaveFilter0822Subchart({
                 {subchartModel.seam?.hasLiveWebhook && (
                   <span className="is-live">Webhook <b>+{subchartModel.seam.liveBarCount}</b></span>
                 )}
-                {!subchartModel.seam?.hasHistoryStatic && !subchartModel.seam?.hasLiveWebhook && (
-                  <span className="is-muted">{context.exchange} · {timeframe}</span>
+                {(historyLoading || apiFetching) && !subchartModel.seam?.hasHistoryStatic && !subchartModel.seam?.hasLiveWebhook && (
+                  <span className="is-muted">同步中…</span>
+                )}
+                {!historyLoading && !apiFetching && !subchartModel.seam?.hasHistoryStatic && !subchartModel.seam?.hasLiveWebhook && (
+                  <span className="is-muted">{isSupportedLiveWebhookFeed ? `${timeframe}` : `仅 BTC`}</span>
                 )}
               </>
             )}
@@ -1195,21 +1384,6 @@ export default function WaveFilter0822Subchart({
           {isReplayLocked && !subchartModel.overlayBlocked && (
             <span className="wf0822-micro-tag is-warn" title={`复盘因果锁定，截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)}，未知首见与未来记录已自动隔离`}>
               复盘因果
-            </span>
-          )}
-          {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.stats.unknownStaticCount > 0 && viewMode === 'static_history' && (
-            <span className="wf0822-micro-tag" title="含未知首次可见时间的历史静态记录，不进因果复盘">
-              静态历史
-            </span>
-          )}
-          {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.crossExchangeRef && (
-            <span className="wf0822-micro-tag is-warn" title={`跨所时间轴只读对照：主图 ${chartProvenance.exchange} 永续 ↔ 0822 ${context.exchange} 永续（非同源价格）`}>
-              跨所 {context.exchange}↔{chartProvenance.exchange}
-            </span>
-          )}
-          {!isReplayLocked && !subchartModel.overlayBlocked && subchartModel.seam?.hasUnverifiedVersion && viewMode === 'static_history' && (
-            <span className="wf0822-micro-tag is-warn" title="原 CSV 未含 version 列，请确认导出自 0822（不从 Plot 推断背离/预警）">
-              待核0822
             </span>
           )}
         </div>
@@ -1234,19 +1408,50 @@ export default function WaveFilter0822Subchart({
               {isReplayLocked ? '复盘' : '因果'}
             </button>
           </div>
+          {hasBearerToken && isSupportedLiveWebhookFeed && (
+            <button
+              type="button"
+              className="wf0822-refresh-btn"
+              disabled={apiFetching || historyLoading}
+              onClick={handleManualSyncAll}
+              title={apiStatus.lastSyncAt ? `立即同步（上次 ${formatUtc8DateTime(apiStatus.lastSyncAt).slice(11)}，每 30s 自动刷新）` : '立即同步 0822 历史与实时 Webhook'}
+              aria-label="同步 0822 数据"
+            >
+              ↻
+            </button>
+          )}
           <button
             type="button"
             className={`wf0822-toggle-btn${toolsExpanded ? ' active' : ''}`}
             onClick={() => setToolsExpanded((v) => !v)}
-            title="展开本地 CSV 导入、来源设置与 Webhook 接口"
+            title="查看连接明细或导入本地 CSV"
           >
             {toolsExpanded ? '收起' : '数据'}
           </button>
         </div>
       </div>
 
+      {/* 仅在未登录或密码失效时展示单行内联解锁（移动端无需切换页面，输一次自动记住） */}
+      {(!hasBearerToken || authNeedsUnlock) && isSupportedLiveWebhookFeed && (
+        <form className="wf0822-unlock-strip" onSubmit={handleInlineUnlock}>
+          <span>输入访问密码以自动加载 0822 历史与实时 Webhook</span>
+          <input
+            type="password"
+            value={unlockInput}
+            onChange={(e) => setUnlockInput(e.target.value)}
+            placeholder="看板访问密码"
+            autoComplete="current-password"
+            aria-label="看板访问密码"
+          />
+          <button type="submit" disabled={unlockBusy}>
+            {unlockBusy ? '验证中…' : '解锁'}
+          </button>
+          {unlockError && <span className="is-err">{unlockError}</span>}
+        </form>
+      )}
+
       {/* 仅在来源不一致阻断叠加时显示单行紧凑提示与一键对齐 */}
-      {subchartModel.overlayBlocked && (
+      {subchartModel.overlayBlocked && candles.length > 0 && (
         <div className="wf0822-block-strip" role="alert">
           <span className="wf0822-block-msg">{subchartModel.blockReason}</span>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -1286,7 +1491,7 @@ export default function WaveFilter0822Subchart({
         />
       </div>
 
-      {/* 可展开的数据 / 来源 / Webhook 抽屉（收起时主界面零冗余文字） */}
+      {/* 可展开的数据 / 来源 / Webhook 抽屉（默认收起，平时零冗余文字） */}
       {toolsExpanded && (
         <div className="wf0822-tools">
           <div className="wf0822-ctx-bar">
@@ -1297,10 +1502,7 @@ export default function WaveFilter0822Subchart({
               <span>0822</span>
               <select
                 value={exchange}
-                onChange={(e) => {
-                  userCustomizedContextRef.current = true;
-                  setExchange(e.target.value);
-                }}
+                onChange={(e) => setExchange(e.target.value)}
                 aria-label="0822 交易所来源"
               >
                 {EXCHANGE_OPTIONS.map((ex) => (
@@ -1313,10 +1515,7 @@ export default function WaveFilter0822Subchart({
               <input
                 type="text"
                 value={tvSymbol}
-                onChange={(e) => {
-                  userCustomizedContextRef.current = true;
-                  setTvSymbol(e.target.value.toUpperCase());
-                }}
+                onChange={(e) => setTvSymbol(e.target.value.toUpperCase())}
                 placeholder={`${chartBase}USDT.P`}
                 aria-label="0822 合约代码"
               />
@@ -1324,6 +1523,14 @@ export default function WaveFilter0822Subchart({
             <span className="wf0822-ctx-chip">
               匹配 <b>{subchartModel.stats.visibleCount}</b> / {subchartModel.stats.barCount} 柱
             </span>
+            {subchartModel.crossExchangeRef && (
+              <span className="wf0822-ctx-chip" title="同币种永续跨所时间轴只读对照">
+                跨所 {context.exchange}↔{chartProvenance.exchange}
+              </span>
+            )}
+            {historySyncNote && (
+              <span className="wf0822-ctx-chip">{historySyncNote}</span>
+            )}
             {Number.isFinite(visibleFromTs) && Number.isFinite(visibleToTs) && (
               <span className="wf0822-ctx-chip" data-testid="wf0822-visible-range">
                 {formatUtc8DateTime(visibleFromTs).slice(5, 16)} – {formatUtc8DateTime(visibleToTs).slice(5, 16)}
@@ -1339,8 +1546,8 @@ export default function WaveFilter0822Subchart({
 
           <div className="wf0822-tool-tabs" role="tablist">
             {[
+              ['webhook', `实时同步 (${apiStatus.connected ? '已连' : apiStatus.statusLabel})`],
               ['import', 'CSV / JSON 导入'],
-              ['webhook', `Webhook (${apiStatus.connected ? '已连' : '未连'})`],
               ['append', '增量测试'],
             ].map(([id, label]) => (
               <button
@@ -1359,7 +1566,7 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'import' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                仅用于导入用户合法授权、自有或获许可的本机导出数据（仅存用户本机浏览器 <code>localStorage</code>，不上传服务器、不进 Git、不写生产、不声称复刻私有算法）。支持 <code>time_utc8,plot1,plot2</code> 历史稀疏极值表（单周期或多周期 <code>15m/1H/4H</code> 批量粘贴，缺口不插值），也支持完整 TradingView CSV（含 <code>version</code> 校验、纯 OHLC 拒收、双同名 <code>Plot</code> 与独立事件列）；后续新数据可无缝通过 Webhook 实时增量衔接。
+                支持导入 <code>time_utc8,plot1,plot2</code> 稀疏历史极值表（单周期或多周期 <code>15m/1H/4H</code> 批量粘贴，缺口不插值）或完整 TradingView CSV / JSON。所有私有数据仅在个人鉴权下展示，绝不进入公开代码或交易评分。
               </div>
               <div className="wf0822-btn-row">
                 <label className="wf0822-file-btn">
@@ -1369,6 +1576,11 @@ export default function WaveFilter0822Subchart({
                 <button type="button" onClick={() => runLocalImport(importText, '粘贴文本导入')}>
                   解析并合并去重
                 </button>
+                {hasBearerToken && (
+                  <button type="button" disabled={cloudSyncing} onClick={handleSyncToPrivateCloud}>
+                    {cloudSyncing ? '同步中…' : '同步到私有云'}
+                  </button>
+                )}
                 <button type="button" onClick={handleLoadSyntheticSample}>
                   加载合成测试样例
                 </button>
@@ -1378,10 +1590,10 @@ export default function WaveFilter0822Subchart({
                     setRecords([]);
                     setLastHeaderMap(null);
                     writeLocalStoredRecords([]);
-                    setImportNotice({ ok: true, text: '已清空本机副图本地缓存与内存数据。' });
+                    setImportNotice({ ok: true, text: '已清空本机副图本地缓存与内存数据（刷新页面将重新从私有云加载）。' });
                   }}
                 >
-                  清空本机数据
+                  清空本机缓存
                 </button>
               </div>
               <textarea
@@ -1461,25 +1673,7 @@ export default function WaveFilter0822Subchart({
           {activeToolTab === 'webhook' && (
             <div className="wf0822-tool-body">
               <div className="wf0822-legal">
-                同源只读增量入口（对接 #8 服务端 <code>/api/tv-events</code>，不接入交易或回测）。默认关闭，需手动启用后才会携带现有页面私密认证 Bearer 发起请求，与本机导入的历史 Plot 无缝合并去重（缺口不插值）。
-              </div>
-              <div className="wf0822-static-warn">
-                <b>联调来源边界：</b>#8 服务端仅接收 <b>BINANCE 永续（BTCUSDT.P · 5/15/60/240m）</b>；当前主图由 <code>/api/crypto-klines</code> 提供 <b>{chartProvenance.label}</b>。默认严守同源隔离；若主图为同币种永续（如 OKX 永续），可手动启用「跨所时间轴对照」并显式标注 <code>跨所</code> 查看实时 Webhook（绝不混配现货）。
-                {chartBase === 'BTC' && chartProvenance.verified && chartProvenance.marketType === 'perp' && (context.exchange !== 'BINANCE' || !allowCrossExchangePerp) && chartProvenance.exchange !== 'BINANCE' && (
-                  <button
-                    type="button"
-                    className="wf0822-align-btn"
-                    style={{ marginLeft: 8 }}
-                    onClick={() => {
-                      userCustomizedContextRef.current = true;
-                      setExchange('BINANCE');
-                      setTvSymbol('BTCUSDT.P');
-                      setAllowCrossExchangePerp(true);
-                    }}
-                  >
-                    一键对接 #8（BINANCE BTCUSDT.P 跨所对照）
-                  </button>
-                )}
+                已默认自动同步私有历史（<code>/api/tv-history</code>）与 TradingView 实时 Webhook（<code>/api/tv-events</code>，每 30 秒自动刷新），仅用于个人只读展示，不接入交易或回测。
               </div>
               <div className="wf0822-webhook-row">
                 <label className="wf0822-switch">
@@ -1488,20 +1682,21 @@ export default function WaveFilter0822Subchart({
                     checked={apiEnabled}
                     onChange={(e) => setApiEnabled(e.target.checked)}
                   />
-                  <span>手动启用同源只读 <code>GET /api/tv-events</code>（每 30 秒只读刷新）</span>
+                  <span>自动每 30 秒同步 <code>GET /api/tv-events</code></span>
                 </label>
                 <button
                   type="button"
-                  disabled={!apiEnabled || apiFetching}
-                  onClick={() => pullTvEventsOnce()}
+                  disabled={apiFetching || historyLoading}
+                  onClick={handleManualSyncAll}
                 >
-                  {apiFetching ? '拉取中…' : '立即拉取一次'}
+                  {apiFetching || historyLoading ? '同步中…' : '立即同步全部'}
                 </button>
               </div>
               <div className="wf0822-map-info">
                 <div>请求路径：<code>{apiUrlPreview.ok ? apiUrlPreview.url : apiUrlPreview.reason}</code></div>
                 <div>
-                  页面认证凭证：<b>{hasBearerToken ? '已检测到现有页面登录 Bearer（不展示明文）' : '未检测到页面登录凭证（将显示未连接）'}</b>
+                  页面认证凭证：<b>{hasBearerToken ? '已通过现有页面登录认证' : '未登录（请在上方输入看板密码解锁）'}</b>
+                  {historySyncNote ? ` · ${historySyncNote}` : ''}
                 </div>
                 <div>
                   连接状态：<b>{apiStatus.statusLabel}</b>

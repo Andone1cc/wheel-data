@@ -519,9 +519,9 @@ export default function CryptoKlinePanel({
   const [signalsByTf, setSignalsByTf] = useState({});
   const showSignals = signalsByTf[timeframe] ?? true;
   const [showPlanLines, setShowPlanLines] = useState(false); // 默认关：价位在下方卡片，图上按需打开
-  const [showOsc, setShowOsc] = useState(true);
+  const showWave0822 = true; // 副图直接由波段过滤器 0822 替换展示，无需开关
+  const showOsc = false;
   const [showOverview, setShowOverview] = useState(true); // 副图：近 135 根 K 线走势缩略概览
-  const [showWave0822, setShowWave0822] = useState(false); // 副图：波段过滤器 0822 只读副图（默认关闭，开启前零 UI 变化、零额外请求）
   const [visibleTimeRange, setVisibleTimeRange] = useState(null);
   const [showTrades, setShowTrades] = useState(true);
   const [liveTrades, setLiveTrades] = useState(loadLiveTrades);
@@ -3310,15 +3310,7 @@ export default function CryptoKlinePanel({
                     }, !isTieredView, '请先开启「三级 S/A 视图（隔离对照）」'],
                     ['4H 观察点(超买超卖)', showWatchSignals, () => setShowWatchSignals((v) => !v)],
                     ['计划线 SL / T1 / T2', showPlanLines, () => setShowPlanLines((v) => !v)],
-                    ['副图超买超卖', showOsc, () => setShowOsc((v) => !v)],
                     ['副图走势概览(135根)', showOverview, () => setShowOverview((v) => !v)],
-                    ['副图波段过滤器 0822 (替换副图)', showWave0822, () => {
-                      setShowWave0822((prev) => {
-                        const next = !prev;
-                        setShowOsc(!next);
-                        return next;
-                      });
-                    }],
                     ['纵轴自适应', autoFitY, () => setAutoFitY((v) => !v)],
                   ].filter(Boolean).map(([label, on, toggle, disabled, disabledTip]) => (
                     <label key={label} className={disabled ? 'is-disabled' : undefined} title={disabled ? disabledTip : undefined}>

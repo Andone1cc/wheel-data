@@ -11,10 +11,12 @@ import {
   buildContiguousThresholdSegments,
   buildSynthetic0822CsvForCandles,
   buildTvEventsApiUrl,
+  buildTvHistoryApiUrl,
   buildWave0822SubchartModel,
   directionDisplayText,
   directionShortTag,
   fetchTvEventsReadOnly,
+  fetchTvHistoryReadOnly,
   mergeWave0822Records,
   normalizeWave0822Record,
   parseChartSourceString,
@@ -822,4 +824,126 @@ const utc8 = (iso) => Math.floor(Date.parse(iso) / 1000);
   assert.equal(crossSpotBlocked.overlayBlocked, true, '即使开启跨所永续对照，现货主图仍必须严禁叠加永续 0822');
 }
 
-console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、稀疏 Plot(time_utc8) 与 Webhook 实时衔接、跨所永续对照守卫、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');
+// ── 14. 私有 /api/tv-history 鉴权、读写隔离与客户端 fetchTvHistoryReadOnly 无缝合并 ──
+{
+  const require = createRequire(import.meta.url);
+  const apiHandler = require('./api/data.js');
+  const origPwd = process.env.ACCESS_PASSWORD;
+  const origRedisUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const origRedisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const origStore = globalThis.__tvHistoryMemStore;
+
+  const invokeTvHistory = async ({ method = 'GET', url = '/api/tv-history?symbol=BTCUSDT.P&exchange=BINANCE', token = '', body = undefined }) => {
+    let statusCode = 200;
+    let payload = null;
+    const headers = {};
+    const res = {
+      setHeader(k, v) { headers[k.toLowerCase()] = v; },
+      removeHeader(k) { delete headers[k.toLowerCase()]; },
+      status(code) { statusCode = code; return this; },
+      json(obj) { payload = obj; return this; },
+      end() { return this; },
+    };
+    const reqHeaders = token ? { authorization: `Bearer ${token}` } : {};
+    await apiHandler({ method, url, headers: reqHeaders, body, socket: { remoteAddress: '127.0.0.1' } }, res);
+    return { statusCode, payload, headers };
+  };
+
+  try {
+    process.env.ACCESS_PASSWORD = 'test-secret-0822-pwd';
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    globalThis.__tvHistoryMemStore = new Map();
+
+    assert.equal(buildTvHistoryApiUrl({ symbol: 'BTCUSDT.P', exchange: 'BINANCE' }).url, '/api/tv-history?symbol=BTCUSDT.P&exchange=BINANCE');
+
+    // 14a) 未携带凭证必须返回 401，且禁用公开缓存与跨域头
+    const unauth = await invokeTvHistory({ method: 'GET' });
+    assert.equal(unauth.statusCode, 401, '/api/tv-history 未登录必须返回 401');
+    assert.equal(unauth.headers['cache-control'], 'private, no-store');
+    assert.equal(unauth.headers['access-control-allow-origin'], undefined);
+
+    // 14b) 携带正确 Bearer POST 合成历史稀疏 Plot，再 GET 全周期与按周期过滤
+    const bar15 = BASE_TS;
+    const bar60 = BASE_TS + 3600;
+    const postRes = await invokeTvHistory({
+      method: 'POST',
+      url: '/api/tv-history',
+      token: 'test-secret-0822-pwd',
+      body: {
+        exchange: 'BINANCE',
+        symbol: 'BTCUSDT.P',
+        mode: 'replace',
+        records: [
+          {
+            exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15, version: '0822',
+            kind: 'sample', direction: 'unknown', barTime: bar15, firstSeenAt: null,
+            value: null, fields: { plot1: 37.5, plot2: null }, versionUnverified: true,
+          },
+          {
+            exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 60, version: '0822',
+            kind: 'sample', direction: 'unknown', barTime: bar60, firstSeenAt: null,
+            value: null, fields: { plot1: null, plot2: -38.2 }, versionUnverified: true,
+          },
+          // 非法版本应被拒收
+          {
+            exchange: 'BINANCE', symbol: 'BTCUSDT.P', interval: 15, version: '9999',
+            kind: 'sample', direction: 'unknown', barTime: bar15 + 900, firstSeenAt: null,
+          },
+        ],
+      },
+    });
+    assert.equal(postRes.statusCode, 200);
+    assert.equal(postRes.payload.accepted, 2);
+    assert.equal(postRes.payload.rejected, 1);
+    assert.equal(postRes.payload.count, 2);
+
+    const getAll = await invokeTvHistory({ method: 'GET', token: 'test-secret-0822-pwd' });
+    assert.equal(getAll.statusCode, 200);
+    assert.equal(getAll.payload.count, 2);
+
+    const get60 = await invokeTvHistory({
+      method: 'GET',
+      url: '/api/tv-history?symbol=BTCUSDT.P&exchange=BINANCE&interval=60',
+      token: 'test-secret-0822-pwd',
+    });
+    assert.equal(get60.statusCode, 200);
+    assert.equal(get60.payload.count, 1);
+    assert.equal(get60.payload.records[0].fields.plot2, -38.2);
+
+    // 14c) 前端 fetchTvHistoryReadOnly 读取后保留静态属性并可与实时 Webhook 无缝合并
+    const clientHist = await fetchTvHistoryReadOnly({
+      symbol: 'BTCUSDT.P',
+      exchange: 'BINANCE',
+      token: 'test-secret-0822-pwd',
+      fetchImpl: async (u, init) => {
+        const tok = String(init?.headers?.Authorization || '').replace(/^Bearer\s+/i, '');
+        const r = await invokeTvHistory({ method: 'GET', url: u, token: tok });
+        return {
+          ok: r.statusCode >= 200 && r.statusCode < 300,
+          status: r.statusCode,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => r.payload,
+        };
+      },
+    });
+    assert.equal(clientHist.ok, true);
+    assert.equal(clientHist.records.length, 2);
+    assert.equal(clientHist.records.every((r) => r.causalEligible === false), true, '私有历史未带 firstSeenAt 时仍应标为静态历史');
+
+    // 14d) DELETE 清空后返回 0 条
+    const delRes = await invokeTvHistory({ method: 'DELETE', token: 'test-secret-0822-pwd' });
+    assert.equal(delRes.statusCode, 200);
+    assert.equal(delRes.payload.count, 0);
+  } finally {
+    if (origPwd === undefined) delete process.env.ACCESS_PASSWORD;
+    else process.env.ACCESS_PASSWORD = origPwd;
+    if (origRedisUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = origRedisUrl;
+    if (origRedisToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = origRedisToken;
+    globalThis.__tvHistoryMemStore = origStore;
+  }
+}
+
+console.log('✓ QUANT-04 (Stage 1 / 0822): 复盘因果锁、主副图同坐标视野、逐周期 API sourceByTf 集成(15m/1h/4h)、mergeKlines 跨源丢弃前缀、稀疏 Plot(time_utc8) 与 Webhook 实时衔接、私有 /api/tv-history 鉴权与自动同步、跨所永续对照守卫、实时双时钟、CSV版本与纯OHLC拒收、修正冲突保留、阈值缺口断开与/api/tv-events契约全部通过');
