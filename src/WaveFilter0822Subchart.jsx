@@ -601,8 +601,27 @@ export default function WaveFilter0822Subchart({
     return null;
   }, [subchartModel.overlayBlocked, activeHoverIdx, renderBars]);
 
-  // 绘制 Canvas（TradingView 风格 + 共享主图横坐标 + 阈值线缺口断开）
-  const canvasH = mobileMode ? 136 : 152;
+  // 无连续背离线/阈值列时（BTC 超买/超卖专用模式），使用紧凑双轨超买超卖区域带
+  const isCompactObOs = useMemo(() => (
+    !subchartModel.points.some(
+      (p) => p.divergenceLine != null || p.overbought != null || p.oversold != null
+    )
+  ), [subchartModel.points]);
+
+  // 当前视野内超买/超卖计数，用于顶栏简洁摘要
+  const obOsSummary = useMemo(() => {
+    let ob = 0;
+    let os = 0;
+    for (const p of renderBars) {
+      if (p.empty) continue;
+      if (Number.isFinite(p.plot1) && p.plot1 > 0) ob += 1;
+      if (Number.isFinite(p.plot2) && p.plot2 < 0) os += 1;
+    }
+    return { ob, os };
+  }, [renderBars]);
+
+  // 绘制 Canvas（BTC 超买/超卖紧凑双轨带；完整 CSV 仍保留多线模式）
+  const canvasH = isCompactObOs ? (mobileMode ? 52 : 58) : (mobileMode ? 116 : 128);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -632,14 +651,15 @@ export default function WaveFilter0822Subchart({
     const greenBarCol = isLight ? '#10b981' : '#34d399';
     const greenBar2Col = isLight ? '#059669' : '#10b981';
     const volShadeCol = isLight ? 'rgba(100, 116, 139, 0.13)' : 'rgba(148, 163, 184, 0.13)';
+    const liveDotCol = isLight ? '#0284c7' : '#38bdf8';
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
     const { padLeft, plotW, barSpacing, xOfBar } = computePlotGeometry(w);
-    const padTop = 18;
-    const padBot = 18;
-    const plotH = Math.max(44, h - padTop - padBot);
+    const padTop = isCompactObOs ? 4 : 18;
+    const padBot = isCompactObOs ? 4 : 18;
+    const plotH = Math.max(24, h - padTop - padBot);
 
     // 右侧价格轴竖分隔线（与主图右轴无缝衔接）
     ctx.save();
@@ -651,12 +671,25 @@ export default function WaveFilter0822Subchart({
     ctx.stroke();
     ctx.restore();
 
+    const drawCompactAxisLabels = () => {
+      const mid = Math.round(h / 2) + 0.5;
+      ctx.save();
+      ctx.font = '600 9.5px "Noto Sans SC", system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = isLight ? '#e11d48' : '#fb7185';
+      ctx.fillText('超买', padLeft + plotW + 6, Math.round((padTop + mid) / 2));
+      ctx.fillStyle = isLight ? '#059669' : '#34d399';
+      ctx.fillText('超卖', padLeft + plotW + 6, Math.round((mid + h - padBot) / 2));
+      ctx.restore();
+    };
+
     const drawCenteredMessage = (msg, isWarn = false) => {
       ctx.fillStyle = isWarn ? (isLight ? '#b45309' : '#fbbf24') : axisText;
-      ctx.font = '500 11px "Noto Sans SC", system-ui, sans-serif';
+      ctx.font = '500 10.5px "Noto Sans SC", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(msg, padLeft + plotW / 2, padTop + plotH / 2, Math.max(120, plotW - 16));
+      ctx.fillText(msg, padLeft + plotW / 2, h / 2, Math.max(120, plotW - 16));
     };
 
     if (subchartModel.overlayBlocked) {
@@ -666,25 +699,190 @@ export default function WaveFilter0822Subchart({
 
     const activeData = renderBars.filter((p) => !p.empty);
     if (!activeData.length) {
+      if (isCompactObOs) {
+        const mid = Math.round(h / 2) + 0.5;
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(148, 163, 184, 0.22)' : 'rgba(148, 163, 184, 0.14)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padLeft, mid);
+        ctx.lineTo(padLeft + plotW, mid);
+        ctx.stroke();
+        ctx.restore();
+        drawCompactAxisLabels();
+      }
       let emptyMsg;
       if (isReplayLocked && subchartModel.stats.visibleCount === 0 && (subchartModel.excludedUnknownFirstSeen.length > 0 || subchartModel.excludedAfterAsOf.length > 0)) {
         emptyMsg = `复盘截止 ${formatUtc8DateTime(replayCutoffTs).slice(5, 16)} 前无因果记录`;
       } else if (subchartModel.mode === 'causal_only' && subchartModel.excludedUnknownFirstSeen.length > 0 && subchartModel.stats.visibleCount === 0) {
         emptyMsg = `因果模式已隔离 ${subchartModel.excludedUnknownFirstSeen.length} 条历史静态记录`;
       } else if (subchartModel.stats.visibleCount > 0) {
-        emptyMsg = `当前视野无震荡过滤器记录`;
+        emptyMsg = `当前视野无超买/超卖区域`;
       } else if (historyLoading || apiFetching) {
-        emptyMsg = `正在同步震荡过滤器历史与实时 Webhook…`;
+        emptyMsg = `正在同步超买/超卖数据…`;
       } else if (!hasBearerToken || authNeedsUnlock) {
-        emptyMsg = `输入访问密码后自动加载震荡过滤器历史与实时 Webhook`;
+        emptyMsg = `输入访问密码后自动加载震荡过滤器`;
       } else if (!isSupportedLiveWebhookFeed) {
-        emptyMsg = `当前仅接入 BTC 震荡过滤器历史与实时 Webhook`;
+        emptyMsg = `当前仅接入 BTC 震荡过滤器`;
       } else if (context.interval === 15 || context.interval === 5) {
-        emptyMsg = `${timeframe} 仅展示最新实时 Webhook（每 30 秒自动同步）`;
+        emptyMsg = `${timeframe} 等待实时 Webhook 超买/超卖信号`;
       } else {
-        emptyMsg = `暂无震荡过滤器记录（Webhook 每 30 秒自动同步）`;
+        emptyMsg = `暂无超买/超卖记录（每 30 秒自动同步）`;
       }
       drawCenteredMessage(emptyMsg, false);
+      return;
+    }
+
+    // ── 紧凑双轨「超买 / 超卖」区域带（不画趋势曲线，高度精简至 52~58px，区域一目了然） ──
+    if (isCompactObOs) {
+      const n = renderBars.length;
+      const halfStep = Math.max(1, barSpacing / 2);
+      const midY = Math.round(h / 2) + 0.5;
+      const gap = 1.5;
+      const laneH = Math.max(10, midY - padTop - gap);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, 0, plotW, h);
+      ctx.clip();
+
+      // 上下双轨极淡底色（红=超买轨、绿=超卖轨）+ 中轴细分割线
+      ctx.fillStyle = isLight ? 'rgba(244, 63, 94, 0.028)' : 'rgba(251, 79, 104, 0.032)';
+      ctx.fillRect(padLeft, 0, plotW, midY);
+      ctx.fillStyle = isLight ? 'rgba(16, 185, 129, 0.028)' : 'rgba(52, 211, 153, 0.032)';
+      ctx.fillRect(padLeft, midY, plotW, h - midY);
+
+      ctx.strokeStyle = isLight ? 'rgba(148, 163, 184, 0.28)' : 'rgba(148, 163, 184, 0.18)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, midY);
+      ctx.lineTo(padLeft + plotW, midY);
+      ctx.stroke();
+
+      // 1) 连续超买 / 超卖区域高亮背景带（把相邻信号聚成清晰的色块区域）
+      const drawClusterZones = (isUpper) => {
+        let startIdx = -1;
+        const flush = (endIdx) => {
+          if (startIdx < 0) return;
+          const xL = xOfBar(renderBars[startIdx], startIdx) - halfStep;
+          const xR = xOfBar(renderBars[endIdx], endIdx) + halfStep;
+          const zw = Math.max(3, xR - xL);
+          const zy = isUpper ? padTop : (midY + gap);
+          const zh = laneH;
+          ctx.save();
+          ctx.fillStyle = isUpper
+            ? (isLight ? 'rgba(244, 63, 94, 0.14)' : 'rgba(251, 79, 104, 0.16)')
+            : (isLight ? 'rgba(16, 185, 129, 0.14)' : 'rgba(52, 211, 153, 0.16)');
+          if (ctx.roundRect) {
+            ctx.beginPath();
+            ctx.roundRect(xL, zy, zw, zh, isUpper ? [3, 3, 1, 1] : [1, 1, 3, 3]);
+            ctx.fill();
+          } else {
+            ctx.fillRect(xL, zy, zw, zh);
+          }
+          // 区域外沿细高亮边，缩放看长周期也一目了然
+          ctx.fillStyle = isUpper
+            ? (isLight ? 'rgba(225, 29, 72, 0.55)' : 'rgba(251, 113, 133, 0.65)')
+            : (isLight ? 'rgba(5, 150, 105, 0.55)' : 'rgba(52, 211, 153, 0.65)');
+          ctx.fillRect(xL, isUpper ? zy : (zy + zh - 1.5), zw, 1.5);
+          ctx.restore();
+          startIdx = -1;
+        };
+        for (let i = 0; i < n; i += 1) {
+          const p = renderBars[i];
+          const hit = !p.empty && (isUpper
+            ? (Number.isFinite(p.plot1) && p.plot1 > 0)
+            : (Number.isFinite(p.plot2) && p.plot2 < 0));
+          if (hit) {
+            if (startIdx < 0) startIdx = i;
+          } else {
+            flush(i - 1);
+          }
+        }
+        flush(n - 1);
+      };
+      drawClusterZones(true);
+      drawClusterZones(false);
+
+      // 2) 波动预警背景（若有独立事件）
+      for (let i = 0; i < n; i += 1) {
+        const p = renderBars[i];
+        if (!p.volatilityEvents?.length) continue;
+        const cx = xOfBar(p, i);
+        ctx.fillStyle = volShadeCol;
+        ctx.fillRect(cx - halfStep, 0, Math.max(2, barSpacing), h);
+      }
+
+      // 3) 逐根精致超买/超卖信号柱（强度自适应 + 实时 Webhook 蓝点区分）
+      const bw = Math.max(2, Math.min(11, barSpacing - (barSpacing >= 4 ? 1.4 : 0.4)));
+      const drawCompactBar = (cx, val, isUpper, isLive) => {
+        const ratio = Math.min(1, Math.max(0.56, Math.abs(val) / 50));
+        const bh = Math.max(5, Math.round(laneH * ratio));
+        const yTop = isUpper ? (midY - gap - bh) : (midY + gap);
+        ctx.save();
+        ctx.fillStyle = isUpper
+          ? (isLive ? (isLight ? '#e11d48' : '#ff4d6d') : (isLight ? 'rgba(244, 63, 94, 0.72)' : 'rgba(251, 79, 104, 0.74)'))
+          : (isLive ? (isLight ? '#059669' : '#2dd4bf') : (isLight ? 'rgba(16, 185, 129, 0.72)' : 'rgba(52, 211, 153, 0.74)'));
+        if (ctx.roundRect && bw >= 2.5) {
+          ctx.beginPath();
+          ctx.roundRect(cx - bw / 2, yTop, bw, bh, isUpper ? [2, 2, 0, 0] : [0, 0, 2, 2]);
+          ctx.fill();
+        } else {
+          ctx.fillRect(cx - bw / 2, yTop, bw, bh);
+        }
+        if (isLive) {
+          const dotY = isUpper ? Math.max(3, yTop - 2.5) : Math.min(h - 3, yTop + bh + 2.5);
+          ctx.fillStyle = liveDotCol;
+          ctx.beginPath();
+          ctx.arc(cx, dotY, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      };
+
+      for (let i = 0; i < n; i += 1) {
+        const p = renderBars[i];
+        if (p.empty) continue;
+        const cx = xOfBar(p, i);
+        const hasP1 = Number.isFinite(p.plot1) && p.plot1 > 0;
+        const hasP2 = Number.isFinite(p.plot2) && p.plot2 < 0;
+        const isLiveBar = Boolean(p.hasWebhookLive);
+        if (hasP1) drawCompactBar(cx, p.plot1, true, isLiveBar);
+        if (hasP2) drawCompactBar(cx, p.plot2, false, isLiveBar && !hasP1);
+        if (p.extremeEvents?.length && !hasP1 && !hasP2) {
+          const r = 3.5;
+          ctx.save();
+          ctx.fillStyle = isLight ? '#d97706' : '#fbbf24';
+          ctx.strokeStyle = isLiveBar ? liveDotCol : (isLight ? '#92400e' : '#fef3c7');
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(cx, midY - r);
+          ctx.lineTo(cx + r, midY);
+          ctx.lineTo(cx, midY + r);
+          ctx.lineTo(cx - r, midY);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 4) 悬浮/主图同步十字线
+      if (activeHoverIdx >= 0 && activeHoverIdx < n) {
+        const hb = renderBars[activeHoverIdx];
+        const hx = Math.round(xOfBar(hb, activeHoverIdx)) + 0.5;
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.5)' : 'rgba(148, 163, 184, 0.5)';
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.moveTo(hx, 2);
+        ctx.lineTo(hx, h - 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore();
+      drawCompactAxisLabels();
       return;
     }
 
@@ -831,7 +1029,6 @@ export default function WaveFilter0822Subchart({
     // 3) 双同名 Plot / Webhook 极值色柱（渐变柱体 + 实色圆角外端帽）
     const barW1 = Math.max(2.2, Math.min(13, barSpacing - (barSpacing >= 4 ? 1.2 : 0.35)));
     const barW2 = Math.max(1.8, barW1 * 0.68);
-    const liveDotCol = isLight ? '#0284c7' : '#38bdf8';
 
     const drawExtremeCapBar = (cx, val, obRef, osRef, isSecondary, isLiveWebhookBar) => {
       const hasExplicitRef = obRef != null || osRef != null;
@@ -1121,7 +1318,7 @@ export default function WaveFilter0822Subchart({
       ctx.fillText(valTxt, px + pillW / 2, ly + 0.5);
       ctx.restore();
     }
-  }, [renderBars, canvasW, canvasH, theme, mobileMode, subchartModel, context, isReplayLocked, replayCutoffTs, visibleFromTs, visibleToTs, activeHoverIdx, computePlotGeometry]);
+  }, [renderBars, canvasW, canvasH, isCompactObOs, theme, mobileMode, subchartModel, context, timeframe, isReplayLocked, replayCutoffTs, visibleFromTs, visibleToTs, activeHoverIdx, computePlotGeometry, historyLoading, apiFetching, hasBearerToken, authNeedsUnlock, isSupportedLiveWebhookFeed]);
 
   const handlePointerAtClientX = (clientX) => {
     const canvas = canvasRef.current;
@@ -1365,29 +1562,38 @@ export default function WaveFilter0822Subchart({
               <>
                 <span className="is-ts">{formatUtc8DateTime(inspectData.barTime).slice(5, 16)}</span>
                 {inspectData.divergenceLine != null && <span>线 <b>{inspectData.divergenceLine}</b></span>}
-                {inspectData.plot1 != null && <span className="is-up">P1 <b>{Number(inspectData.plot1).toFixed(2)}</b></span>}
-                {inspectData.plot2 != null && <span className="is-dn">P2 <b>{Number(inspectData.plot2).toFixed(2)}</b></span>}
-                {inspectData.extremeEvents?.some((e) => e.value == null) && <span className="is-warn">极值(中性)</span>}
+                {inspectData.plot1 != null && (
+                  <span className="is-up">
+                    超买 <b>{Number.isInteger(inspectData.plot1) ? inspectData.plot1 : Number(inspectData.plot1).toFixed(1)}</b>
+                  </span>
+                )}
+                {inspectData.plot2 != null && (
+                  <span className="is-dn">
+                    超卖 <b>{Number.isInteger(inspectData.plot2) ? inspectData.plot2 : Number(inspectData.plot2).toFixed(1)}</b>
+                  </span>
+                )}
+                {inspectData.extremeEvents?.some((e) => e.value == null) && inspectData.plot1 == null && inspectData.plot2 == null && (
+                  <span className="is-warn">极值(中性)</span>
+                )}
                 {inspectData.volatilityEvents.length > 0 && <span>波动</span>}
                 {inspectData.divergenceEvents.length > 0 && (
                   <span>背离 <b>{inspectData.divergenceEvents.map((e) => directionDisplayText(e.direction)).join('/')}</b></span>
                 )}
                 <span className="is-src">
-                  {inspectData.hasWebhookLive ? 'Webhook' : '静态'}
+                  {inspectData.hasWebhookLive ? '实时' : '历史'}
                 </span>
               </>
             ) : (
               <>
-                {subchartModel.seam?.hasHistoryStatic && (
-                  <span>历史 <b>{subchartModel.seam.historyBarCount}</b></span>
-                )}
+                {obOsSummary.ob > 0 && <span className="is-up">超买 <b>{obOsSummary.ob}</b></span>}
+                {obOsSummary.os > 0 && <span className="is-dn">超卖 <b>{obOsSummary.os}</b></span>}
                 {subchartModel.seam?.hasLiveWebhook && (
-                  <span className="is-live">Webhook <b>+{subchartModel.seam.liveBarCount}</b></span>
+                  <span className="is-live">实时 <b>+{subchartModel.seam.liveBarCount}</b></span>
                 )}
-                {(historyLoading || apiFetching) && !subchartModel.seam?.hasHistoryStatic && !subchartModel.seam?.hasLiveWebhook && (
+                {(historyLoading || apiFetching) && obOsSummary.ob === 0 && obOsSummary.os === 0 && !subchartModel.seam?.hasLiveWebhook && (
                   <span className="is-muted">同步中…</span>
                 )}
-                {!historyLoading && !apiFetching && !subchartModel.seam?.hasHistoryStatic && !subchartModel.seam?.hasLiveWebhook && (
+                {!historyLoading && !apiFetching && obOsSummary.ob === 0 && obOsSummary.os === 0 && !subchartModel.seam?.hasLiveWebhook && (
                   <span className="is-muted">{isSupportedLiveWebhookFeed ? `${timeframe}` : `仅 BTC`}</span>
                 )}
               </>

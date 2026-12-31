@@ -44,10 +44,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px 8px;
-  padding: 5px 10px;
-  min-height: 30px;
-  background: rgba(15, 23, 42, 0.55);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  padding: 2px 10px;
+  min-height: 24px;
+  background: rgba(15, 23, 42, 0.45);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.09);
 }
 
 .wf0822-panel[data-theme="light"] .wf0822-head {
@@ -68,7 +68,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   font-family: 'Noto Sans SC', 'IBM Plex Mono', system-ui, sans-serif;
   letter-spacing: 0.01em;
@@ -83,8 +83,8 @@
 
 .wf0822-live-dot {
   display: inline-block;
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 999px;
   background: #475569;
   flex-shrink: 0;
@@ -98,8 +98,8 @@
 .wf0822-inline-readout {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 11px;
+  gap: 7px;
+  font-size: 10.5px;
   font-family: 'IBM Plex Mono', 'Noto Sans SC', monospace;
   color: #94a3b8;
   white-space: nowrap;
@@ -169,7 +169,7 @@
 
 .wf0822-inline-readout .is-src {
   color: #64748b;
-  font-size: 10px;
+  font-size: 9.5px;
 }
 
 .wf0822-inline-readout .is-muted {
@@ -178,7 +178,7 @@
 
 .wf0822-micro-tag {
   padding: 0 5px;
-  height: 16px;
+  height: 15px;
   display: inline-flex;
   align-items: center;
   border-radius: 4px;
@@ -208,14 +208,14 @@
 .wf0822-head-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
 .wf0822-seg {
   display: inline-flex;
-  border-radius: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
   overflow: hidden;
   background: rgba(15, 23, 42, 0.45);
 }
@@ -226,11 +226,11 @@
 }
 
 .wf0822-seg button {
-  padding: 2px 7px;
+  padding: 1px 6px;
   border: none;
   background: transparent;
   color: #94a3b8;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -258,12 +258,12 @@
 }
 
 .wf0822-toggle-btn {
-  padding: 2px 8px;
-  border-radius: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  background: rgba(30, 41, 59, 0.55);
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(30, 41, 59, 0.5);
   color: #cbd5e1;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
