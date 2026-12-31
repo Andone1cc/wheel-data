@@ -53,6 +53,7 @@
     }
   ],
   "rewrites": [
+    { "source": "/api/tv-events",      "destination": "/api/data" },
     { "source": "/api/cn-options",     "destination": "/api/data" },
     { "source": "/api/cn-futures",     "destination": "/api/data" },
     { "source": "/api/crypto-klines",  "destination": "/api/data" },

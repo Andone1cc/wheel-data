@@ -125,3 +125,8 @@
 ## 下一步
 1. 推送 `main` 后验证线上 `https://wheel-data.vercel.app/m`、`/manifest-crypto.json`、`/api/crypto-notify`、`/api/crypto-alerts` 全部返回 `200`。
 2. 引导用户在 iPhone 17 Pro 打开 `/m` 添加到主屏幕并开启原生推送 / 绑定 Bark，点「发送测试推送」实测锁屏弹窗。
+
+## Codex · 个人副图 Webhook 接收端 · codex/tv-events
+
+- 基于 `8f052bd`，与 Gemini 的副图分支隔离。新增 `/api/tv-events`、`server/tvEvents.cjs`、合成请求测试与 [配置和验收步骤](docs/TV-EVENTS.md)。不改策略、归档、定时或通知。
+- 本地 Node 22 已通过 `node check-tv-events.cjs`、`npm run check` 和 `npm run build`。未上线。生产环境变量、TV 真实投递和移动端对照尚未验证。无直接线上写入。
