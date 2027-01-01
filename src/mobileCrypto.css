@@ -2203,14 +2203,25 @@ html[data-mobile-crypto="1"] body {
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-ai-card {
-    padding: 13px 14px;
+    padding: 14px 15px;
+    gap: 10px;
   }
 
-  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-ai-card:last-child {
+  /* 空间给上方「三周期叠 Buff」放大舒展展示；下方「分批模拟」紧贴不留空白 */
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-ai-card:first-child {
     flex: 1;
   }
 
-  /* 右栏内三周期叠 Buff 自动采用紧凑无折行卡片布局 */
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-ai-card:last-child {
+    flex: 0 0 auto;
+  }
+
+  /* 右栏内三周期叠 Buff 放大字号与行高，三行均分空间且底部自然对齐 */
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-buff-matrix {
+    flex: 1;
+    gap: 8px;
+  }
+
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-head,
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-buff-cell {
     display: none;
@@ -2221,41 +2232,73 @@ html[data-mobile-crypto="1"] body {
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-row {
-    grid-template-columns: 1fr;
-    gap: 4px;
-    padding: 7px 9px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 10px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-tf-tag {
+    font-size: 12px;
+    padding: 2px 8px;
+    min-width: 40px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-buff-pill {
+    font-size: 11.5px;
+    padding: 2px 9px;
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-cell .cbm-k {
     display: inline;
-    width: 28px;
+    width: 32px;
+    font-size: 11.5px;
   }
 
-  /* 右栏内分批模拟表与 SL/T1/T2 紧凑适配，且底部与左侧卡片严丝合缝对齐 */
-  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table {
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-cell .cbm-v {
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cb-pill {
     font-size: 11px;
+    padding: 2px 8px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-buff-summary {
+    margin-top: 2px;
+    padding: 9px 12px;
+    font-size: 12px;
+  }
+
+  /* 右栏内分批模拟表与 SL/T1/T2 紧凑无空白 */
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table {
+    font-size: 11.5px;
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table th,
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table td {
-    padding: 6px 5px;
+    padding: 7px 6px;
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip {
-    margin-top: auto;
-    gap: 6px;
+    margin-top: 2px;
+    gap: 7px;
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip > div {
-    padding: 7px 8px;
+    padding: 8px 9px;
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip b {
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip small {
-    font-size: 10px;
+    font-size: 10.5px;
   }
 }
 
