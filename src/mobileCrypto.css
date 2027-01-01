@@ -2151,5 +2151,96 @@ html[data-mobile-crypto="1"] body {
   opacity: 0.86;
 }
 
+/* ── 宽屏桌面（≥1440px，如 27/32 寸显示器）左右分栏：左主图 + 右侧常驻叠 Buff 与分批模拟，一屏看全；手机端保持原样 ── */
+.crypto-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.crypto-workspace-main,
+.crypto-workspace-side {
+  min-width: 0;
+}
+
+.crypto-shell.is-mobile .crypto-workspace,
+.crypto-shell.is-mobile .crypto-workspace-main,
+.crypto-shell.is-mobile .crypto-workspace-side {
+  display: contents;
+}
+
+@media (min-width: 1440px) {
+  .crypto-shell:not(.is-mobile) .crypto-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(400px, 26vw, 490px);
+    gap: 14px;
+    align-items: start;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side {
+    position: sticky;
+    top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-ai-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-ai-card {
+    padding: 13px 14px;
+  }
+
+  /* 右栏内三周期叠 Buff 自动采用紧凑无折行卡片布局 */
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-head,
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-buff-cell {
+    display: none;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-buff-pill.cbm-mobile-only {
+    display: inline-flex;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+    padding: 7px 9px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .cbm-cell .cbm-k {
+    display: inline;
+    width: 28px;
+  }
+
+  /* 右栏内分批模拟表与 SL/T1/T2 紧凑适配 */
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table {
+    font-size: 11px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table th,
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-tf-summary-table td {
+    padding: 6px 5px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip {
+    gap: 6px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip > div {
+    padding: 7px 8px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip b {
+    font-size: 12.5px;
+  }
+
+  .crypto-shell:not(.is-mobile) .crypto-workspace-side .crypto-plan-strip small {
+    font-size: 10px;
+  }
+}
+
 
 

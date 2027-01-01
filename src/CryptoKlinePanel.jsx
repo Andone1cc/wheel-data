@@ -3236,6 +3236,9 @@ export default function CryptoKlinePanel({
         </div>
       )}
 
+      {/* 宽屏桌面左右分栏容器（≥1440px 左主图右叠Buff+分批模拟；手机端与窄屏保持原纵向流） */}
+      <div className="crypto-workspace">
+      <div className="crypto-workspace-main">
       {/* 主图卡片：TradingView 交互式 K 线 + 关键位置 / 关键信号 / 计划 SL&TP 标注 */}
       <div className="glass-card crypto-chart-card">
         <div className="crypto-chart-toolbar">
@@ -3968,7 +3971,9 @@ export default function CryptoKlinePanel({
         </div>
       )}
 
-      {/* 下方双卡：三周期位置与信号表（4H / 1H / 15m） + 分批控仓（A25 / B25 / C50） */}
+      </div>
+      <div className="crypto-workspace-side">
+      {/* 下方双卡（宽屏桌面移至右侧栏）：三周期叠 Buff + 分批控仓（A25 / B25 / C50） */}
       {(!mobileMode || mobileTab === 'plan') && activeAnalysis && activeEval && activePlan && sizing && (() => {
         const { tf4, tf1, tf15: tf15m } = setup;
         const isShort = activeSide === 'SHORT';
@@ -4242,6 +4247,8 @@ export default function CryptoKlinePanel({
           </>
         );
       })()}
+      </div>
+      </div>
 
       <CryptoAlertSheet
         open={alertSheetOpen}
