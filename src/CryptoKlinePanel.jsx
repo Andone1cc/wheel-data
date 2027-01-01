@@ -2944,6 +2944,103 @@ export default function CryptoKlinePanel({
     selectSymbol(clean);
   };
 
+  const hasLowerDeck = Boolean(
+    (showWatchSignals && watchSignals4h.length > 0)
+    || (showOverview && activeTfObj?.candles?.length >= 20)
+    || (tradesOn && allSymbolTrades.length > 0)
+    || (!mobileMode && tradesOn && showRecords && tradeRecords)
+  );
+  const lowerDeckNode = hasLowerDeck ? (
+    <>
+      {showWatchSignals && watchSignals4h.length > 0 && (
+        <div className="crypto-watch-strip" aria-label="4H 观察信号快捷栏">
+          <span className="cw-strip-label" title="实框★ = 4H关键位+超买超卖共振；近撑/近压 = 距关键位 0.35%–0.65%，仅观察；点击可还原当时关键位并切 1H / 15m 观察">
+            4H 观察{isTieredView ? '（三级）' : ''}
+          </span>
+          <div className="cw-strip-list">
+            {[...watchSignals4h].reverse().slice(0, 12).map((wp) => {
+              const isSel = selectedWatch?.id === wp.id;
+              const wv = resolveWatchView(wp, levelViewMode);
+              const dtShort = formatCrosshairTime(wp.time).slice(5, 16);
+              const hasSmallTf = canWatchInBounds(wp, tf1hBounds) || canWatchInBounds(wp, tf15Bounds);
+              return (
+                <button
+                  key={wp.id}
+                  type="button"
+                  className={`cw-pill ${wp.side === 'BULL' ? 'is-bull' : 'is-bear'}${wv.hasLevel ? ' has-lv' : ' is-pure'}${isSel ? ' active' : ''}`}
+                  onClick={() => jumpToWatch(wp)}
+                  title={`${dtShort} · ${wv.badge} (RSI ${wp.rsi})${hasSmallTf ? ' · 点击复盘并可切 1H/15m' : ' · 点击复盘 4H'}`}
+                >
+                  <span className="cw-pill-badge">{wv.badge}</span>
+                  <span className="cw-pill-dt">{dtShort.slice(0, 5)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {showOverview && activeTfObj?.candles?.length >= 20 && (
+        <CryptoMiniOverview
+          candles={activeTfObj.candles}
+          ema21={activeTfObj.ema21}
+          ema200={activeTfObj.ema200}
+          timeframe={timeframe}
+          symbol={symbol}
+          theme={theme}
+          mobileMode={mobileMode}
+          showEma={showEma}
+          showKeyLevels={showKeyLevels}
+          majorLevels4h={codedDisplayMajor4h}
+          replayInfo={isWatchReplay ? {
+            startTime: selectedWatch.startTime,
+            time: selectedWatch.time,
+            label: formatCrosshairTime(selectedWatch.startTime).slice(5, 16),
+          } : null}
+          highlightLevelPrice={selectedLevelObj?.price ?? selectedWatchView?.hitLevel?.price ?? selectedWatchView?.nearestLevel?.price ?? null}
+          refPrice={nearestLevelSummary.refPrice}
+          trades={tradesOn ? chartTrades : EMPTY_TRADES}
+          tradeTfSec={tradeTfSec}
+          visibleTimeRange={visibleTimeRange}
+          fullDisplayCount={displayCountRef.current || activeTfObj.candles.length}
+          onSelectBarIndex={panChartToDisplayIndex}
+        />
+      )}
+
+      {tradesOn && allSymbolTrades.length > 0 && (
+        <TradeStatsBar
+          stats={filteredStats}
+          selectedId={selectedTrade?.id}
+          onStep={stepTrade}
+          saved={serverRecord === undefined ? '' : serverRecord ? `已存档 ${formatCrosshairTime(Date.parse(serverRecord.updatedAt) / 1000).slice(5)}` : '仅存本机'}
+          savedTitle={serverRecord?.error || (serverRecord ? '新单与止盈止损结果由服务器记录，换设备也一致' : '服务器存档暂不可用')}
+          recordsOpen={mobileMode ? mobileTab === 'records' : showRecords}
+          onToggleRecords={() => (mobileMode ? setMobileTab((t) => (t === 'records' ? 'plan' : 'records')) : setShowRecords((v) => !v))}
+          probeFilter={probeTradeCount > 0 ? {
+            value: visibleFilter,
+            onChange: (mode) => { setTradeFilter(mode); setSelectedTradeId(null); },
+            options: [
+              { key: 'ALL', label: `全部 ${allSymbolTrades.length}`, title: '同时展示正式单（1.0%/0.5%）与独立记录的逆势 0.2% 试探单' },
+              { key: 'FORMAL', label: `正式 ${formalTradeCount}`, title: '仅展示顺势 A/B 级与逆势双满足 0.5% 正式单' },
+              { key: 'PROBE', label: `观察 ${probeTradeCount}`, title: '逆势试探仅记录模拟结果，不计入正式持仓或推送' },
+            ],
+          } : null}
+          archiveSwitch={symbol === 'BTC' ? {
+            value: btcArchiveMode,
+            onChange: (mode) => { setBtcArchiveMode(mode); setTradeFilter('FORMAL'); setSelectedTradeId(null); },
+            options: [
+              { key: 'CAUSAL', label: `严格因果 ${CAUSAL_ARCHIVE_BY_SYMBOL.BTC?.length || 25}`, title: '2026-10-01 至 12-20 逐根 15m 盲扫（含独立逆势 0.2% 试探单，与其余 6 标的同口径）' },
+              { key: 'REVIEW', label: `复盘案例 ${BTC_REVIEW_ARCHIVE_TRADES.length}`, title: '精选 23 笔标准形态复盘案例（含 75 张 4H/1H/15m 复盘图）' },
+            ],
+          } : null}
+        />
+      )}
+      {!mobileMode && tradesOn && showRecords && tradeRecords && (
+        <TradeRecordList trades={filteredTrades} symbol={symbol} selectedId={selectedTrade?.id} onPick={jumpToTrade} />
+      )}
+    </>
+  ) : null;
+
   return (
     <div className={`market-account-shell crypto-shell${mobileMode ? ' is-mobile' : ''}`}>
       {mobileMode ? (
@@ -3777,92 +3874,7 @@ export default function CryptoKlinePanel({
           </div>
         )}
 
-        {showWatchSignals && watchSignals4h.length > 0 && (
-          <div className="crypto-watch-strip" aria-label="4H 观察信号快捷栏">
-            <span className="cw-strip-label" title="实框★ = 4H关键位+超买超卖共振；近撑/近压 = 距关键位 0.35%–0.65%，仅观察；点击可还原当时关键位并切 1H / 15m 观察">
-              4H 观察{isTieredView ? '（三级）' : ''}
-            </span>
-            <div className="cw-strip-list">
-              {[...watchSignals4h].reverse().slice(0, 12).map((wp) => {
-                const isSel = selectedWatch?.id === wp.id;
-                const wv = resolveWatchView(wp, levelViewMode);
-                const dtShort = formatCrosshairTime(wp.time).slice(5, 16);
-                const hasSmallTf = canWatchInBounds(wp, tf1hBounds) || canWatchInBounds(wp, tf15Bounds);
-                return (
-                  <button
-                    key={wp.id}
-                    type="button"
-                    className={`cw-pill ${wp.side === 'BULL' ? 'is-bull' : 'is-bear'}${wv.hasLevel ? ' has-lv' : ' is-pure'}${isSel ? ' active' : ''}`}
-                    onClick={() => jumpToWatch(wp)}
-                    title={`${dtShort} · ${wv.badge} (RSI ${wp.rsi})${hasSmallTf ? ' · 点击复盘并可切 1H/15m' : ' · 点击复盘 4H'}`}
-                  >
-                    <span className="cw-pill-badge">{wv.badge}</span>
-                    <span className="cw-pill-dt">{dtShort.slice(0, 5)}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {showOverview && activeTfObj?.candles?.length >= 20 && (
-          <CryptoMiniOverview
-            candles={activeTfObj.candles}
-            ema21={activeTfObj.ema21}
-            ema200={activeTfObj.ema200}
-            timeframe={timeframe}
-            symbol={symbol}
-            theme={theme}
-            mobileMode={mobileMode}
-            showEma={showEma}
-            showKeyLevels={showKeyLevels}
-            majorLevels4h={codedDisplayMajor4h}
-            replayInfo={isWatchReplay ? {
-              startTime: selectedWatch.startTime,
-              time: selectedWatch.time,
-              label: formatCrosshairTime(selectedWatch.startTime).slice(5, 16),
-            } : null}
-            highlightLevelPrice={selectedLevelObj?.price ?? selectedWatchView?.hitLevel?.price ?? selectedWatchView?.nearestLevel?.price ?? null}
-            refPrice={nearestLevelSummary.refPrice}
-            trades={tradesOn ? chartTrades : EMPTY_TRADES}
-            tradeTfSec={tradeTfSec}
-            visibleTimeRange={visibleTimeRange}
-            fullDisplayCount={displayCountRef.current || activeTfObj.candles.length}
-            onSelectBarIndex={panChartToDisplayIndex}
-          />
-        )}
-
-        {tradesOn && allSymbolTrades.length > 0 && (
-          <TradeStatsBar
-            stats={filteredStats}
-            selectedId={selectedTrade?.id}
-            onStep={stepTrade}
-            saved={serverRecord === undefined ? '' : serverRecord ? `已存档 ${formatCrosshairTime(Date.parse(serverRecord.updatedAt) / 1000).slice(5)}` : '仅存本机'}
-            savedTitle={serverRecord?.error || (serverRecord ? '新单与止盈止损结果由服务器记录，换设备也一致' : '服务器存档暂不可用')}
-            recordsOpen={mobileMode ? mobileTab === 'records' : showRecords}
-            onToggleRecords={() => (mobileMode ? setMobileTab((t) => (t === 'records' ? 'plan' : 'records')) : setShowRecords((v) => !v))}
-            probeFilter={probeTradeCount > 0 ? {
-              value: visibleFilter,
-              onChange: (mode) => { setTradeFilter(mode); setSelectedTradeId(null); },
-              options: [
-                { key: 'ALL', label: `全部 ${allSymbolTrades.length}`, title: '同时展示正式单（1.0%/0.5%）与独立记录的逆势 0.2% 试探单' },
-                { key: 'FORMAL', label: `正式 ${formalTradeCount}`, title: '仅展示顺势 A/B 级与逆势双满足 0.5% 正式单' },
-                { key: 'PROBE', label: `观察 ${probeTradeCount}`, title: '逆势试探仅记录模拟结果，不计入正式持仓或推送' },
-              ],
-            } : null}
-            archiveSwitch={symbol === 'BTC' ? {
-              value: btcArchiveMode,
-              onChange: (mode) => { setBtcArchiveMode(mode); setTradeFilter('FORMAL'); setSelectedTradeId(null); },
-              options: [
-                { key: 'CAUSAL', label: `严格因果 ${CAUSAL_ARCHIVE_BY_SYMBOL.BTC?.length || 25}`, title: '2026-10-01 至 12-20 逐根 15m 盲扫（含独立逆势 0.2% 试探单，与其余 6 标的同口径）' },
-                { key: 'REVIEW', label: `复盘案例 ${BTC_REVIEW_ARCHIVE_TRADES.length}`, title: '精选 23 笔标准形态复盘案例（含 75 张 4H/1H/15m 复盘图）' },
-              ],
-            } : null}
-          />
-        )}
-        {!mobileMode && tradesOn && showRecords && tradeRecords && (
-          <TradeRecordList trades={filteredTrades} symbol={symbol} selectedId={selectedTrade?.id} onPick={jumpToTrade} />
-        )}
+        {mobileMode && lowerDeckNode}
       </div>
 
       {/* 手机端 3-Tab 分栏：三周期&仓位 / 全部开单 / 全7币信号动态 */}
@@ -4249,6 +4261,12 @@ export default function CryptoKlinePanel({
       })()}
       </div>
       </div>
+
+      {!mobileMode && lowerDeckNode && (
+        <div className="glass-card crypto-lower-deck">
+          {lowerDeckNode}
+        </div>
+      )}
 
       <CryptoAlertSheet
         open={alertSheetOpen}
